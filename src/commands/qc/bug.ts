@@ -2,6 +2,7 @@ import { Command } from 'commander';
 import apiClient from '../../services/ApiClient';
 import { extractRecords } from '../../utils/extractRecords';
 import { fmtDateTime } from '../../utils/cliHelpers';
+import { bugGetRequest, bugLabel, describeResolvedBug, resolveBugRef } from './bugRef';
 
 const SEV_ICON: Record<string, string> = {
   blocker: '🔴', critical: '🟠', major: '🟡', minor: '🔵', trivial: '⚪',
@@ -24,6 +25,17 @@ export function buildBugUpdateBody(options: Record<string, string | undefined>):
   if (options.stage)     body.foundStage  = options.stage;
   if (options.source)    body.sourceType  = options.source;
   return body;
+}
+
+const ORG_HELP = 'BUG-12 / 12 写法的查询范围：组织（与 --project 二选一）';
+const PROJECT_HELP = 'BUG-12 / 12 写法的查询范围：项目（与 --org 二选一；都不给则用当前项目/组织，再没有就查个人空间）';
+
+/** Resolve the Bug ref of a write command and tell stderr which Bug a short number landed on. */
+async function resolveForWrite(ref: string, options: { org?: string; project?: string }) {
+  const resolved = await resolveBugRef(ref, options);
+  const note = describeResolvedBug(ref, resolved);
+  if (note) console.error(note);
+  return resolved;
 }
 
 export function registerBugCommands(qcCommand: Command) {
@@ -63,20 +75,20 @@ export function registerBugCommands(qcCommand: Command) {
         if (!bugs.length) { console.log('未找到 Bug。'); return; }
 
         console.log(`\nBug 列表 — 项目 ${projectId}  (共 ${result.total} 条)`);
-        console.log('─'.repeat(108));
+        console.log('─'.repeat(118));
         console.log(
-          'ID'.padEnd(20) +
+          'ID'.padEnd(30) +
           '标题'.padEnd(30) +
           '严重度'.padEnd(12) +
           '状态'.padEnd(10) +
           '模块'.padEnd(18) +
           '创建时间'
         );
-        console.log('─'.repeat(108));
+        console.log('─'.repeat(118));
         bugs.forEach((b: any) => {
           const icon = SEV_ICON[b.severity] ?? ' ';
           console.log(
-            String(b.id).padEnd(20) +
+            (b.displayNo ? `${b.displayNo} ${b.id}` : String(b.id)).padEnd(30) +
             (b.title || '').substring(0, 28).padEnd(30) +
             (icon + ' ' + (b.severity || '')).padEnd(12) +
             (STATUS_CN[b.status] || b.status || '').padEnd(10) +
@@ -84,7 +96,7 @@ export function registerBugCommands(qcCommand: Command) {
             fmtDateTime(b.createdAt, '-')
           );
         });
-        console.log('─'.repeat(108));
+        console.log('─'.repeat(118));
         if (result?.total > bugs.length) {
           console.log(`（第 ${options.page} 页，共 ${result.total} 条）`);
         }
@@ -99,18 +111,21 @@ export function registerBugCommands(qcCommand: Command) {
 
   bugCmd
     .command('get <id>')
-    .description('查看 Bug 详情（含操作历史）')
+    .description('查看 Bug 详情（含操作历史）；<id> 可写长 ID、BUG-12 或 12')
+    .option('--org <orgId>', ORG_HELP)
+    .option('--project <projectId>', PROJECT_HELP)
     .option('--json', '输出 JSON')
     .action(async (id, options) => {
       try {
-        const result = await apiClient.get(`/qc/bugs/${id}`);
+        const { url, params } = bugGetRequest(id, options);
+        const result = await apiClient.get(url, params);
         if (options.json) { console.log(JSON.stringify(result, null, 2)); return; }
 
         const b: any       = result?.bug ?? result;
         const history: any[] = result?.history ?? [];
 
         console.log('\n── Bug 详情 ────────────────────────────────────────');
-        console.log(`ID:           ${b.id}`);
+        console.log(`ID:           ${b.id}${b.displayNo ? `  (${b.displayNo})` : ''}`);
         console.log(`标题:         ${b.title}`);
         console.log(`状态:         ${STATUS_CN[b.status] ?? b.status}  (${b.status})`);
         console.log(`严重度:       ${SEV_ICON[b.severity] ?? ''} ${b.severity}   优先级: ${b.priority}`);
@@ -174,7 +189,8 @@ export function registerBugCommands(qcCommand: Command) {
         const result = await apiClient.post('/qc/bugs', body);
         if (options.json) { console.log(JSON.stringify(result, null, 2)); return; }
         const bugId = result?.id ?? result?.data?.id;
-        console.log(`✓ Bug 已创建  ID: ${bugId}  状态: open`);
+        const no = result?.displayNo ?? result?.data?.displayNo;
+        console.log(`✓ Bug 已创建  ID: ${bugId}${no ? `  (${no})` : ''}  状态: open`);
       } catch (e) {
         console.error('✗ 创建 Bug 失败:', e instanceof Error ? e.message : String(e));
         process.exit(1);
@@ -185,7 +201,9 @@ export function registerBugCommands(qcCommand: Command) {
 
   bugCmd
     .command('transition <id> <target-status>')
-    .description('Bug 状态流转  (in_progress | resolved | closed | reopen | rejected)')
+    .description('Bug 状态流转  (in_progress | resolved | closed | reopen | rejected)；<id> 可写长 ID、BUG-12 或 12')
+    .option('--org <orgId>', ORG_HELP)
+    .option('--project <projectId>', PROJECT_HELP)
     .option('--comment <comment>', '操作说明（打回/拒绝时必填）')
     .option('--reason-type <type>', '原因分类（关闭时必填）')
     .option('--root-cause <cause>', '根本原因（关闭时必填）')
@@ -201,10 +219,11 @@ export function registerBugCommands(qcCommand: Command) {
         if (options.assignTo)   body.assignedTo = parseInt(options.assignTo);
         if (options.developerId) body.developerId = parseInt(options.developerId);
 
-        const result = await apiClient.post(`/qc/bugs/${id}/transition`, body);
+        const resolved = await resolveForWrite(id, options);
+        const result = await apiClient.post(`/qc/bugs/${resolved.id}/transition`, body);
         if (options.json) { console.log(JSON.stringify(result, null, 2)); return; }
         const newStatus = result?.status ?? targetStatus;
-        console.log(`✓ Bug ${id} 状态已更新 → ${STATUS_CN[newStatus] ?? newStatus}  (${newStatus})`);
+        console.log(`✓ Bug ${bugLabel(result?.displayNo ? result : resolved.bug, resolved.id)} 状态已更新 → ${STATUS_CN[newStatus] ?? newStatus}  (${newStatus})`);
       } catch (e) {
         console.error('✗ 状态流转失败:', e instanceof Error ? e.message : String(e));
         process.exit(1);
@@ -215,7 +234,9 @@ export function registerBugCommands(qcCommand: Command) {
 
   bugCmd
     .command('update <id>')
-    .description('修改 Bug 基础信息（含所属产品）；已关闭/已拒绝的 Bug 不可编辑')
+    .description('修改 Bug 基础信息（含所属产品）；已关闭/已拒绝的 Bug 不可编辑；<id> 可写长 ID、BUG-12 或 12')
+    .option('--org <orgId>', ORG_HELP)
+    .option('--project <projectId>', PROJECT_HELP)
     .option('--product-id <id>', '所属产品 ID')
     .option('--title <title>', 'Bug 标题')
     .option('--module <module>', '模块名称')
@@ -232,9 +253,10 @@ export function registerBugCommands(qcCommand: Command) {
           console.error('✗ 至少指定一个要修改的字段（如 --product-id）');
           process.exit(1);
         }
-        const result = await apiClient.put(`/qc/bugs/${id}`, body);
+        const resolved = await resolveForWrite(id, options);
+        const result = await apiClient.put(`/qc/bugs/${resolved.id}`, body);
         if (options.json) { console.log(JSON.stringify(result, null, 2)); return; }
-        console.log(`✓ Bug ${id} 已更新: ${Object.keys(body).join(', ')}`);
+        console.log(`✓ Bug ${bugLabel(result?.displayNo ? result : resolved.bug, resolved.id)} 已更新: ${Object.keys(body).join(', ')}`);
       } catch (e) {
         console.error('✗ 更新 Bug 失败:', e instanceof Error ? e.message : String(e));
         process.exit(1);
@@ -245,7 +267,9 @@ export function registerBugCommands(qcCommand: Command) {
 
   bugCmd
     .command('assign <id>')
-    .description('分配 Bug 给指定人员')
+    .description('分配 Bug 给指定人员；<id> 可写长 ID、BUG-12 或 12')
+    .option('--org <orgId>', ORG_HELP)
+    .option('--project <projectId>', PROJECT_HELP)
     .option('--assigned-to <user-id>', '负责人用户 ID')
     .option('--developer-id <user-id>', '开发人员 ID')
     .option('--tester-id <user-id>', '测试人员 ID')
@@ -256,8 +280,9 @@ export function registerBugCommands(qcCommand: Command) {
         if (options.developerId) body.developerId = parseInt(options.developerId);
         if (options.testerId)    body.testerId    = parseInt(options.testerId);
 
-        await apiClient.post(`/qc/bugs/${id}/assign`, body);
-        console.log(`✓ Bug ${id} 已分配`);
+        const resolved = await resolveForWrite(id, options);
+        await apiClient.post(`/qc/bugs/${resolved.id}/assign`, body);
+        console.log(`✓ Bug ${bugLabel(resolved.bug, resolved.id)} 已分配`);
       } catch (e) {
         console.error('✗ 分配失败:', e instanceof Error ? e.message : String(e));
         process.exit(1);

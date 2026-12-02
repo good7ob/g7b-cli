@@ -605,6 +605,12 @@ good7ob qc bug --help
 good7ob qc testcase --help   # alias: qc tc
 good7ob qc report --help
 
+# Bugs: every command taking <id> accepts a long id, BUG-12 (any case) or 12
+good7ob qc bug get BUG-12 --org 7           # a short number is unique per organization; --project 4 uses that project's organization
+good7ob qc bug get 12                       # no --org/--project: current project/org (pm project use / config), else your personal space
+good7ob qc bug transition BUG-12 in_progress --org 7   # writes look the number up first, then act on the long id (stderr names the Bug)
+good7ob qc bug list 4                       # ID column shows `BUG-12 <long id>`; --json passes bugNo / displayNo / orgId through
+
 # Test case library (prd-0082)
 good7ob qc tc list 12 --status Active --mode Automated
 good7ob qc tc get 345
