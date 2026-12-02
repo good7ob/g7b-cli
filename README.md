@@ -2,6 +2,15 @@
 
 Official command-line interface for the good7ob platform.
 
+## Install
+
+```bash
+npm i -g https://github.com/good7ob/g7b-cli/releases/latest/download/good7ob-cli.tgz
+good7ob --version
+```
+
+Installs the latest GitHub release (a prebuilt tarball; nothing is built on your machine; Node.js `>= 16`). It is not published to npm. A pinned version: `https://github.com/good7ob/g7b-cli/releases/download/v0.3.0/good7ob-cli.tgz`; upgrading is the same command again. Release history: [CHANGELOG.md](CHANGELOG.md). To work on the CLI itself, see [Local development](#local-development).
+
 This repository currently contains the active TypeScript CLI implementation at the repository root (`src/` → `dist/`).
 
 ## Features
@@ -437,7 +446,7 @@ good7ob service uninstall [--profile <name>] [--dry-run]   # stop + remove; the 
 - Linux: `loginctl enable-linger $USER` keeps a user service running while you are logged out.
 - `status` shows whether it runs (pid / last exit code), the last accepted heartbeat (`<profile>/listen-status.json`, written by listen), `这台设备的 Key 已失效，请重新接入` once listen got a 401, and the last log lines. After re-enrolling (`good7ob setup <new token>`) the service is reinstalled and the mark cleared.
 
-Releases: pushing a tag `v<semver>` runs `.github/workflows/release.yml`, which builds, tests and attaches `good7ob-cli.tgz` (+ `.sha256`) to the GitHub release; install with `npm i -g https://github.com/good7ob/g7b-cli/releases/latest/download/good7ob-cli.tgz`. Not published to npm.
+Releases: pushing a tag `v<semver>` runs `.github/workflows/release.yml`, which builds, tests and attaches `good7ob-cli.tgz` (+ `.sha256`) to the GitHub release; install command: see [Install](#install). Not published to npm.
 
 ### `run`
 
