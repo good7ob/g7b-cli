@@ -14,7 +14,7 @@ import configService from '../../services/ConfigService';
 import { dataDir, runnerLogFile } from '../../services/flavor';
 import { activeProfile, readEnvFile } from '../../services/profile';
 import { InputError, collect, parseId } from '../../utils/cliHelpers';
-import { describeRunError, doneBody, stepLost } from '../run/input';
+import { describeRunError, doneBody, failBody, stepLost } from '../run/input';
 import { describeFinish, finishStep, resolveOrg } from '../run/steps';
 import { INTERVAL_MS as HEARTBEAT_INTERVAL_MS, finish as finishHeartbeat, sendBeat } from '../heartbeat';
 import { runLoop } from '../heartbeat/loop';
@@ -51,6 +51,9 @@ import {
 import { updateListenStatus } from './listenStatus';
 import { AgentState, AgentStateStore, IDLE, RunnerRegistration } from './state';
 import { registerUsageCommands } from './usageCommand';
+
+/** Step failure message of `agent done --status blocked` without --summary. */
+const BLOCKED_DEFAULT_MESSAGE = '等待人决定后继续（AI 已停止，未替人决定）';
 
 const EXIT_BUSY = 3;
 const EXIT_EMPTY = 4;
@@ -403,7 +406,7 @@ export function registerAgentCommands(program: Command) {
   agent
     .command('done <taskId>')
     .description('Finish the task and free the local slot. A slot holding a run step reports `run step done` (the run engine moves the task); otherwise the task status is set directly')
-    .option('--status <status>', 'Target status (e.g. awaiting_completion_approval for gated tasks); not used for a run step', 'completed')
+    .option('--status <status>', 'Target status (e.g. awaiting_completion_approval for gated tasks); for a run step only `blocked` is used: the step fails as BLOCKED (waiting on a person)', 'completed')
     .option('--summary <text>', 'Run step: completion summary (≤ 500 chars)')
     .option('--pr <url>', 'Run step: PR link (repeatable)', collect, [])
     .option('--no-step', 'Even when the slot holds a run step, set the task status directly (old path; the run engine follows the task status)')
@@ -421,13 +424,20 @@ export function registerAgentCommands(program: Command) {
       // prd-0137 / design n3 §7: a slot claimed from a scheduler assignment carries its step → report the step.
       if (opts.step !== false && slot.status !== 'idle' && slot.taskId === id && slot.stepId != null && slot.runId != null) {
         try {
-          if (cmd.getOptionValueSource('status') === 'cli') {
+          // --status blocked = waiting on a person (e.g. an open Question, rp-pm-wf-0058): the step fails as BLOCKED so
+          // the run stops and a person can retry it after answering; reporting it done would let the run move on.
+          const blocked = cmd.getOptionValueSource('status') === 'cli' && String(opts.status).trim().toLowerCase() === 'blocked';
+          if (cmd.getOptionValueSource('status') === 'cli' && !blocked) {
             console.error(`! 本地工作槽持有运行 #${slot.runId} 的步骤 #${slot.stepId}：任务状态由运行引擎推进，--status ${opts.status} 未使用（需要直接改任务状态请加 --no-step）`);
           }
           const target = { runId: slot.runId, stepId: slot.stepId, fromSlot: true };
           const orgId = await resolveOrg(apiClient, undefined, slot.orgId ?? undefined);
-          const r = await finishStep(apiClient, store, orgId, target, 'done', doneBody({ summary: opts.summary, pr: opts.pr }));
-          console.log(describeFinish('done', target, r));
+          const kind = blocked ? 'fail' : 'done';
+          const body = blocked
+            ? failBody({ reason: 'BLOCKED', message: opts.summary?.trim() || BLOCKED_DEFAULT_MESSAGE })
+            : doneBody({ summary: opts.summary, pr: opts.pr });
+          const r = await finishStep(apiClient, store, orgId, target, kind, body);
+          console.log(describeFinish(kind, target, r));
         } catch (e) {
           console.error(e instanceof InputError ? `✗ 参数错误: ${e.message}` : `✗ 回报步骤完成失败: ${describeRunError(e)}`);
           if (stepLost(e)) console.error('  该步骤已不属于本机：确认后用 good7ob agent reset --keep-runner 清空本地槽，或加 --no-step 直接改任务状态');

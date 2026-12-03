@@ -199,6 +199,34 @@ describe('good7ob agent status / reset', () => {
 });
 
 describe('good7ob agent done', () => {
+  const heldStep = () => {
+    const store = new AgentStateStore(path.join(tmpHome, '.good7ob'));
+    store.write({ ...busyState({ id: 11, runId: 3, stepId: 45, orgId: 7 } as any, Date.now(), 60) });
+    return store;
+  };
+
+  it('a held run step with --status blocked reports the step failed with code BLOCKED, not done (TC-3374)', async () => {
+    const store = heldStep();
+    const r = await runCli(registerAgentCommands, ['agent', 'done', '11', '--status', 'blocked', '--summary', '等待 Question #5 答复：RP-B 未关联'], ok({ status: 'failed' }));
+    expect(r.exitCode).toBeUndefined();
+    expect(r.http.post).toHaveBeenCalledWith('/api/v1/orgs/7/runs/3/steps/45/fail', { reason: 'BLOCKED', message: '等待 Question #5 答复：RP-B 未关联' });
+    expect(r.http.post).not.toHaveBeenCalledWith(expect.stringMatching(/\/done$/), expect.anything());
+    expect(r.http.put).not.toHaveBeenCalled();
+    expect(store.read()).toEqual({ status: 'idle' });
+  });
+
+  it('a held run step with --status blocked and no summary still sends a reason message', async () => {
+    heldStep();
+    const r = await runCli(registerAgentCommands, ['agent', 'done', '11', '--status', 'blocked'], ok({ status: 'failed' }));
+    expect(r.http.post).toHaveBeenCalledWith('/api/v1/orgs/7/runs/3/steps/45/fail', { reason: 'BLOCKED', message: expect.stringContaining('等待人') });
+  });
+
+  it('a held run step without --status still reports the step done', async () => {
+    heldStep();
+    const r = await runCli(registerAgentCommands, ['agent', 'done', '11'], ok({ status: 'succeeded' }));
+    expect(r.http.post).toHaveBeenCalledWith('/api/v1/orgs/7/runs/3/steps/45/done', {});
+  });
+
   it('surfaces the backend state-machine error verbatim', async () => {
     const r = await runCli(registerAgentCommands, ['agent', 'done', '3'], bizError(400, '需先进入 awaiting_completion_approval'));
     expect(r.http.put).toHaveBeenCalledWith('/progress/tasks/3', { status: 'completed' });
