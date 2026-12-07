@@ -187,7 +187,8 @@ describe('buildImportPayloads', () => {
 
   it('one body per PRD file: prd number + latest doc version, clean names, line numbers and sections', () => {
     const { payloads, warnings } = buildImportPayloads(loadStructure(dirWithVersion()), { tenantId: 7, productId: 10, tool: 't@1', dryRun: false });
-    expect(warnings).toEqual([]);
+    // the fixture has no 文档信息 table, so the version comes from the history table and the output says so
+    expect(warnings).toEqual([expect.stringContaining('prdVersion 用修订历史最高版本 1.0.1')]);
     expect(payloads).toHaveLength(1);
     const { file, payload } = payloads[0];
     expect(file).toBe('user/prd-0004-user-auth.md');
@@ -387,5 +388,30 @@ describe('FP in two files', () => {
 
   it('still refuses an FP with RPs in two files', () => {
     expect(() => loadStructure(twoFiles(true))).toThrow('fun-user-auth-0001 同时出现在');
+  });
+});
+
+describe('prdVersion source', () => {
+  // 2026-11-10 the PRDs renumbered their versions (e.g. 2.2.10 → 1.0.10) and kept the old rows in the history table.
+  const HISTORY = '| 版本 | 日期 | 作者 | 说明 |\n|---|---|---|---|\n| 1.0.10 | 2026-11-10 | PM | 归一为 1.0.10（原 2.2.10） |\n| 2.2.10 | 2026-11-01 | PM | x |\n';
+  const dirWith = (head: string) => {
+    const dir = fixtureDir();
+    fs.renameSync(path.join(dir, 'user/prd-0004.md'), path.join(dir, 'user/prd-0004-a.md'));
+    fs.writeFileSync(path.join(dir, 'user/prd-0004-a.md'), `${head}\n## 修订历史\n\n${HISTORY}\n${PRD}`);
+    return dir;
+  };
+
+  it('takes the 文档信息 version, not the highest history row (owner: platform version = document version)', () => {
+    const parsed = loadStructure(dirWith('## 文档信息\n\n| 项目 | 内容 |\n|---|---|\n| 版本 | 1.0.11 |\n'));
+    const { payloads, warnings } = buildImportPayloads(parsed, { productId: 1, tenantId: 2, tool: 't', dryRun: true });
+    expect(payloads[0].payload.prdVersion).toBe('1.0.11');
+    expect(warnings).toEqual([]);
+  });
+
+  it('falls back to the highest history version when 文档信息 has none, and says so', () => {
+    const { payloads, warnings } = buildImportPayloads(loadStructure(dirWith('# 无文档信息\n')),
+      { productId: 1, tenantId: 2, tool: 't', dryRun: true });
+    expect(payloads[0].payload.prdVersion).toBe('2.2.10');
+    expect(warnings.join('\n')).toContain('user/prd-0004-a.md: 「文档信息」里没有「版本」行，prdVersion 用修订历史最高版本 2.2.10');
   });
 });

@@ -7,6 +7,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { extractDocVersion } from './docInfo';
 
 /** New name first; the legacy name is still accepted (g7b #1496). */
 export const INDEX_FILES = ['prd-0000-requirement-index.md', 'prd-0000-good7ob-requirement-index.md'];
@@ -32,6 +33,8 @@ export interface SkippedRps { file?: string; line: number; funId?: string; rpIds
 export interface ParsedStructure {
   rows: IndexRow[]; prdFps: PrdFp[]; /** PRD file (relative path) → document version */ versions: Record<string, string | undefined>;
   skipped?: SkippedRps[];
+  /** Files whose 文档信息 has no 版本 row, so `versions` holds the highest history version instead. */
+  versionFallbacks?: string[];
 }
 export interface Verified { fpStatus: Record<string, string>; rpImplStatus: Record<string, string> }
 
@@ -157,6 +160,7 @@ export function loadStructure(prdDir: string, onlyFiles?: Set<string>): ParsedSt
   const prdFps: PrdFp[] = [];
   const versions: Record<string, string | undefined> = {};
   const skipped: SkippedRps[] = [];
+  const versionFallbacks: string[] = [];
   for (const file of listMarkdown(prdDir).sort()) {
     const rel = path.relative(prdDir, file);
     if (onlyFiles && !onlyFiles.has(rel) && !onlyFiles.has(path.basename(rel))) continue;
@@ -167,10 +171,13 @@ export function loadStructure(prdDir: string, onlyFiles?: Set<string>): ParsedSt
     try { fps = parsePrd(md, fileSkipped); } catch (e) { throw new Error(`${rel}: ${e instanceof Error ? e.message : e}`); }
     prdFps.push(...fps.map((fp) => ({ ...fp, file: rel })));
     skipped.push(...fileSkipped.map((s) => ({ ...s, file: rel })));
-    versions[rel] = parseDocVersion(md);
+    // owner 2026-12-07: the platform version is the document's 文档信息 version, the same one import-file sends
+    const info = extractDocVersion(md);
+    versions[rel] = info ?? parseDocVersion(md);
+    if (!info) versionFallbacks.push(rel);
   }
   const deduped = dropEmptyDuplicates(prdFps);
-  return { rows, prdFps: deduped.kept, versions, skipped: [...skipped, ...deduped.skipped] };
+  return { rows, prdFps: deduped.kept, versions, skipped: [...skipped, ...deduped.skipped], versionFallbacks };
 }
 
 /**
