@@ -58,10 +58,12 @@ export function runUpdate(root: string, exec: Exec, io: Io): number {
   if (changed.length) {
     const listed = changed.slice(0, MAX_LISTED).map((l) => `    ${l}`);
     if (changed.length > MAX_LISTED) listed.push(`    …共 ${changed.length} 处`);
+    const lockOnly = changed.every((l) => l.trim().endsWith('package-lock.json'));
     return refuse(
       `安装目录有未提交的改动（${root}）：`,
       ...listed,
-      '先提交（git commit）、暂存（git stash）或丢弃这些改动，再重新执行 good7ob update。'
+      '先提交（git commit）、暂存（git stash）或丢弃这些改动，再重新执行 good7ob update。',
+      ...(lockOnly ? ['只有 package-lock.json 时，多半是之前手动 npm install 改的，可以直接丢弃：git checkout -- package-lock.json'] : [])
     );
   }
 
@@ -92,6 +94,12 @@ export function runUpdate(root: string, exec: Exec, io: Io): number {
     if (result.status !== 0) {
       return fail(root, io, git('rev-parse', 'HEAD').stdout.trim(), before, i, result);
     }
+  }
+  // The tree was clean before, so any lockfile change is `npm install`'s own rewrite: drop it, otherwise the next
+  // update would refuse on a "dirty" tree the user never touched. node_modules already matches the installed set.
+  const touched = git('status', '--porcelain', '--untracked-files=no').stdout.split('\n').filter((l) => l.trim());
+  if (touched.length > 0 && touched.every((l) => l.trim().endsWith('package-lock.json'))) {
+    git('checkout', '--', 'package-lock.json');
   }
   const after = readVersion(root);
   const now = git('rev-parse', 'HEAD').stdout.trim();

@@ -16,6 +16,7 @@ let seed: string;
 let root: string;
 let npmCalls: string[];
 let npmFail: string | null;
+let npmRewritesLock: boolean;
 let out: string[];
 let err: string[];
 
@@ -43,6 +44,8 @@ function publish(version: string): void {
 const exec: Exec = (cmd, args, opts): ExecResult => {
   if (cmd !== 'git') {
     npmCalls.push(`${cmd} ${args.join(' ')} @${opts.cwd}`);
+    // a real `npm install` rewrites the lockfile (e.g. its own version field)
+    if (args[0] === 'install' && npmRewritesLock) fs.appendFileSync(path.join(opts.cwd, 'package-lock.json'), ' \n');
     const failed = npmFail !== null && `${cmd} ${args.join(' ')}` === npmFail;
     return { status: failed ? 1 : 0, stdout: '', stderr: '' };
   }
@@ -64,6 +67,7 @@ beforeEach(() => {
   git(tmp, 'clone', '-q', origin, seed);
   git(seed, 'checkout', '-q', '-b', 'main');
   write(seed, 'package.json', pkg('0.3.0'));
+  write(seed, 'package-lock.json', '{"lockfileVersion":3}\n');
   write(seed, '.gitignore', 'dev-env.json\nnode_modules\ndist/\n');
   git(seed, 'add', '.');
   git(seed, 'commit', '-qm', 'v0.3.0');
@@ -71,6 +75,7 @@ beforeEach(() => {
   git(tmp, 'clone', '-q', origin, root);
   npmCalls = [];
   npmFail = null;
+  npmRewritesLock = false;
   out = [];
   err = [];
 });
@@ -85,6 +90,25 @@ describe('good7ob update: git clone install', () => {
     expect(head()).not.toBe(before);
     expect(npmCalls).toEqual([`npm install @${root}`, `npm run build @${root}`]);
     expect(all()).toMatch(/0\.3\.0.*→.*0\.4\.0/);
+  });
+
+  it('leaves the tree clean after npm install rewrote package-lock.json, so the next update is not refused', async () => {
+    publish('0.4.0');
+    npmRewritesLock = true;
+    expect(await run()).toBe(0);
+    expect(git(root, 'status', '--porcelain', '--untracked-files=no')).toBe('');
+    publish('0.5.0');
+    npmRewritesLock = false;
+    expect(await run()).toBe(0);
+    expect(version()).toBe('0.5.0');
+  });
+
+  it('suggests discarding package-lock.json when that is the only change', async () => {
+    publish('0.4.0');
+    fs.appendFileSync(path.join(root, 'package-lock.json'), ' \n');
+    expect(await run()).toBe(1);
+    expect(all()).toContain('git checkout -- package-lock.json');
+    expect(npmCalls).toEqual([]);
   });
 
   it('is a no-op that says so when already up to date', async () => {
