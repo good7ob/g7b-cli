@@ -28,11 +28,6 @@ export const USER_AGENT = `good7ob-cli/${CLI_VERSION}`;
 /** The reinstall command for an install that is not a git clone (README "Install"). */
 export const REINSTALL_COMMAND = 'npm i -g https://github.com/good7ob/g7b-cli/releases/latest/download/good7ob-cli.tgz';
 
-/** What a short reminder tells the user to run: `good7ob update` for a git clone, the reinstall command otherwise. */
-export function upgradeHint(root: string = INSTALL_ROOT): string {
-  return fs.existsSync(path.join(root, '.git')) ? 'good7ob update' : REINSTALL_COMMAND;
-}
-
 /** How to upgrade this install: a git clone pulls and rebuilds, anything else is reinstalled. */
 export function upgradeSteps(root: string = INSTALL_ROOT): string {
   return fs.existsSync(path.join(root, '.git'))

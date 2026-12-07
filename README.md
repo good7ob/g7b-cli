@@ -111,13 +111,13 @@ The backend can also say what the latest release is: normal responses then carry
 (stdout, `--json` output and the exit code are untouched):
 
 ```text
-提示：good7ob CLI 有新版本 0.4.0（当前 0.3.0），升级：good7ob update
+提示：good7ob CLI 有新版本 0.4.0（当前 0.3.0），升级：cd "/path/to/g7b-cli" && git pull && npm install && npm run build
 ```
 
 At most one line per run, for the highest version seen. Nothing is printed when the header is missing or malformed, the
 versions are equal, this CLI is newer, or the version is a pre-release (`0.4.0-rc.1` is never advertised; a pre-release
-CLI counts as older than its own release). `--version` and `--help` make no request, so they never remind. A
-non-git install is pointed at the reinstall command instead of `good7ob update`.
+CLI counts as older than its own release). `--version` and `--help` make no request, so they never remind. The upgrade
+text is the same one the forced-upgrade notice uses (a reinstall command for a non-git install).
 
 ## Time fields
 

@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CLI_VERSION, REINSTALL_COMMAND, USER_AGENT, upgradeHint, upgradeNotice, upgradeSteps } from '../version';
+import { CLI_VERSION, REINSTALL_COMMAND, USER_AGENT, upgradeNotice, upgradeSteps } from '../version';
 
 let root: string;
 beforeEach(() => {
@@ -33,12 +33,6 @@ describe('upgradeNotice', () => {
   it('asks for a reinstall when the install is not a git clone', () => {
     expect(upgradeSteps(root)).toBe(`重新安装最新版本：${REINSTALL_COMMAND}`);
     expect(REINSTALL_COMMAND).toMatch(/^npm i -g https:\/\/github\.com\/good7ob\/g7b-cli\/releases\/latest\/download\/good7ob-cli\.tgz$/);
-  });
-
-  it('upgradeHint points a git clone at `good7ob update` and anything else at the reinstall command', () => {
-    expect(upgradeHint(root)).toBe(REINSTALL_COMMAND);
-    fs.mkdirSync(path.join(root, '.git'));
-    expect(upgradeHint(root)).toBe('good7ob update');
   });
 
   it('still gives a notice when the server sent no minimum', () => {
