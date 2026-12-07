@@ -284,3 +284,108 @@ describe('prd import-structure CLI', () => {
     expect(() => execSync(`npm run cli -- prd import-structure --prd-dir ${fixtureDir()}`, { stdio: 'pipe' })).toThrow();
   });
 });
+
+// Older PRDs (user-story layout, no `## FP-` heading) name the FP on other lines.
+const LEGACY_PRD = `# 旧格式
+
+## 用户故事与验收标准
+
+### 用户故事 1: 登录
+需求ID: \`fun-user-auth-0001\`
+
+#### Rule Points
+
+| RP ID | 规则 | 类型 | 复杂度 |
+|---|---|---|---|
+| \`rp-user-auth-0001\` | 密码校验 | Security | 3 |
+
+### 用户故事 2
+**需求 ID**：\`fun-user-auth-0002\`　规模 M
+
+| \`rp-user-auth-0002\` | 验证码 | Validation | 1 |
+
+## 3. 功能需求
+
+#### Rule Points · \`fun-pay-0001\` 支付
+
+| \`rp-pay-0001\` | 金额 > 0 | Validation | 1 |
+
+#### fun-pay-0002：退款
+
+| \`rp-pay-0002\` | 原路退回 | Business Rule | 2 |
+
+###### 新增 Rule Points
+
+| RP ID | 规则 | 类型 |
+|---|---|---|
+| \`rp-pay-0004\` | 三列表：a \\| b | Data |
+
+## 管理端
+
+#### Rule Points（\`fun-other-0009\` 补充，FP 定义见 prd-0055）
+
+| \`rp-other-0090\` | 补充规则 | Data | 1 |
+
+## 格式不对的行
+
+| \`rp-pay-0003\` | 只有一列 |
+| rp-xxx-0001 | 示例 | … |
+`;
+
+describe('legacy FP anchors', () => {
+  it('reads 需求ID / Rule Points · fun / #### fun： sections like **FP ID** ones', () => {
+    const fps = parsePrd(LEGACY_PRD);
+    expect(fps.map((fp) => [fp.funId, fp.rps.map((r) => [r.rpId, r.type])])).toEqual([
+      ['fun-user-auth-0001', [['rp-user-auth-0001', 'Security']]],
+      ['fun-user-auth-0002', [['rp-user-auth-0002', 'Validation']]],
+      ['fun-pay-0001', [['rp-pay-0001', 'Validation']]],
+      ['fun-pay-0002', [['rp-pay-0002', 'Business Rule'], ['rp-pay-0004', 'Data']]],
+    ]);
+    expect(fps[3].rps[1].text).toBe('三列表：a | b');
+  });
+
+  it('skips cross-PRD supplement blocks and unreadable rows, and says so', () => {
+    const skipped: any[] = [];
+    parsePrd(LEGACY_PRD, skipped);
+    expect(skipped).toEqual([
+      expect.objectContaining({ funId: 'fun-other-0009', rpIds: ['rp-other-0090'], reason: expect.stringContaining('prd-0055') }),
+      expect.objectContaining({ rpIds: ['rp-pay-0003'], reason: expect.stringContaining('表格') }),
+    ]);
+  });
+
+  it('loads a PRD file that has no `## FP-` heading and reports skipped FP / RP counts', () => {
+    const dir = fixtureDir();
+    fs.writeFileSync(path.join(dir, 'user/prd-0004.md'), LEGACY_PRD);
+    const parsed = loadStructure(dir);
+    const { features, warnings, skipped } = buildDesired(parsed);
+    expect(summarize(features).rps).toBe(5);
+    expect(skipped).toEqual({ fps: 1, rps: 2 });
+    expect(warnings.join('\n')).toContain('user/prd-0004.md:');
+    expect(warnings.join('\n')).toContain('rp-other-0090');
+  });
+
+  it('counts an FP that is not in the index as skipped with its RPs', () => {
+    const parsed = loadStructure(fixtureDir());
+    const { skipped } = buildDesired({ ...parsed, rows: parsed.rows.filter((r) => r.funId !== 'fun-user-auth-0001') });
+    expect(skipped).toEqual({ fps: 1, rps: 2 });
+  });
+});
+
+describe('FP in two files', () => {
+  const twoFiles = (secondHasRps: boolean) => {
+    const dir = fixtureDir();
+    fs.writeFileSync(path.join(dir, 'user/old.md'),
+      `### 用户故事\n需求ID: \`fun-user-auth-0001\`\n\n${secondHasRps ? '| `rp-user-auth-0009` | x | Data | 1 |\n' : ''}`);
+    return dir;
+  };
+
+  it('keeps the file with RPs and reports the empty duplicate', () => {
+    const parsed = loadStructure(twoFiles(false));
+    expect(parsed.prdFps.filter((fp) => fp.funId === 'fun-user-auth-0001').map((fp) => fp.file)).toEqual(['user/prd-0004.md']);
+    expect(buildDesired(parsed).warnings.join('\n')).toContain('user/old.md:2  fun-user-auth-0001  同一 FP 在 user/prd-0004.md 有 RP 定义');
+  });
+
+  it('still refuses an FP with RPs in two files', () => {
+    expect(() => loadStructure(twoFiles(true))).toThrow('fun-user-auth-0001 同时出现在');
+  });
+});

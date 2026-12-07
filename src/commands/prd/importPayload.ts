@@ -4,7 +4,7 @@
  * so a file is the natural import unit. Pure — no network — so it can be unit tested.
  */
 
-import { clip, fpStatusFor, mapFpType, mapRpType, NAME_MAX, ParsedStructure, rpImplStatusFor, Verified } from './structure';
+import { clip, fpStatusFor, mapFpType, mapRpType, NAME_MAX, ParsedStructure, rpImplStatusFor, skippedWarnings, Verified } from './structure';
 
 export interface ImportRp { code: string; statement: string; rpType: string; implStatus?: string; section?: string; line: number }
 export interface ImportFp { code: string; name: string; fpType?: string; description?: string; status: string; section?: string; line: number; rps: ImportRp[] }
@@ -23,7 +23,7 @@ export function buildImportPayloads(
   parsed: ParsedStructure, opts: { tenantId?: number; productId?: number; tool: string; dryRun: boolean; confirm?: boolean; verified?: Verified },
 ): { payloads: FilePayload[]; warnings: string[] } {
   const rowByFun = new Map(parsed.rows.map((r) => [r.funId, r]));
-  const warnings: string[] = [];
+  const warnings: string[] = skippedWarnings(parsed);
   const byFile = new Map<string, ImportFe[]>();
 
   for (const prdFp of parsed.prdFps) {

@@ -27,7 +27,12 @@ const RP_IMPL_STATUSES = ['TODO', 'DONE', 'UNVERIFIED'];
 export interface IndexRow { featureId: string; featureName: string; funId: string; desc: string; status: IndexStatus; prdLink?: string }
 export interface PrdRp { rpId: string; text: string; type: string; line: number; section?: string }
 export interface PrdFp { funId: string; fpType?: string; rps: PrdRp[]; line: number; section?: string; file?: string }
-export interface ParsedStructure { rows: IndexRow[]; prdFps: PrdFp[]; /** PRD file (relative path) → document version */ versions: Record<string, string | undefined> }
+/** RP rows the parser saw but does not import; always reported, never dropped silently. funId is set when a whole FP block is skipped. */
+export interface SkippedRps { file?: string; line: number; funId?: string; rpIds: string[]; reason: string }
+export interface ParsedStructure {
+  rows: IndexRow[]; prdFps: PrdFp[]; /** PRD file (relative path) → document version */ versions: Record<string, string | undefined>;
+  skipped?: SkippedRps[];
+}
 export interface Verified { fpStatus: Record<string, string>; rpImplStatus: Record<string, string> }
 
 export interface DesiredRp { key: string; statement: string; rpType: string; implStatus: string }
@@ -54,34 +59,74 @@ export function parseIndex(md: string): IndexRow[] {
 const SUMMARY_HEADER = /^\|\s*FP ID\s*\|\s*名称\s*\|\s*类型\s*\|/;
 const SUMMARY_ROW = /^\|\s*`(fun-[\w-]+)`\s*\|[^|]*\|\s*([^|]+?)\s*\|/;
 const FP_ID_LINE = /^\*\*FP ID\*\*\s*[：:]\s*`(fun-[\w-]+)`/;
+/** Lines that open an FP section. Older PRDs (user-story layout, no `## FP-` heading) use the last three. */
+const FP_ANCHORS = [
+  FP_ID_LINE,
+  /^(?:\*\*)?需求\s?ID(?:\*\*)?\s*[：:]\s*`(fun-[\w-]+)`/, // 需求ID: `fun-x` / **需求 ID**：`fun-x`
+  /^#{3,6}\s+Rule Points\s*·\s*`(fun-[\w-]+)`/, // #### Rule Points · `fun-x` 名称
+  /^#{3,6}\s+`?(fun-[\w-]+)`?\s*[：:]/, // #### fun-x：名称
+];
+/**
+ * `#### Rule Points（`fun-x` 补充，FP 定义见 prd-0055）`: RPs added to an FP that another PRD owns. Skipped: the server
+ * attributes an FP to the PRD that last wrote it and marks a PRD's vanished nodes 已移除 on sync, so sending the FP
+ * from two files would move its owner back and forth.
+ */
+const SUPPLEMENT = /^#{3,6}\s+Rule Points\s*[（(]\s*`(fun-[\w-]+)`\s*补充(?:[^）)]*?(prd-\d{4}))?/;
+/** `| RP ID | 规则 | 类型 |` tables (no 复杂度 column); their rows are read only under such a header. */
+const RP3_HEADER = /^\|\s*RP\s?ID\s*\|\s*规则\s*\|\s*类型\s*\|\s*$/;
+const RP3_ROW = /^\|\s*`(rp-[\w-]+)`\s*\|(.+)\|([^|]+)\|\s*$/;
+/** Any table row starting with an RP code; one that RP_ROW cannot read is reported. rp-xxx-… are format examples. */
+const RP_LIKE_ROW = /^\|\s*`?(rp-[\w-]+?-\d{3,})`?\s*\|/;
+const PLACEHOLDER_RP = /^rp-x+-/;
+const fpAnchor = (line: string) => FP_ANCHORS.map((re) => line.match(re)?.[1]).find(Boolean);
 // Greedy rule text so an escaped "\|" inside it stays in the text; the last two cells are type + complexity.
 const RP_ROW = /^\|\s*`(rp-[\w-]+)`\s*\|(.+)\|([^|]+)\|[^|]*\|\s*$/;
 
-/** One PRD file → its FP sections (FP ID line + Rule Points rows), fpType from the FP summary table. */
-export function parsePrd(md: string): PrdFp[] {
+/**
+ * One PRD file → its FP sections (FP anchor line + Rule Points rows), fpType from the FP summary table.
+ * RP rows it does not import (supplement blocks, unreadable rows) are appended to `skipped`.
+ */
+export function parsePrd(md: string, skipped: SkippedRps[] = []): PrdFp[] {
   const types = new Map<string, string>();
   const fps: PrdFp[] = [];
   let current: PrdFp | undefined;
+  let supplement: SkippedRps | undefined;
+  let threeCol = false;
   let inSummary = false;
   let h1: string | undefined;
   let h2: string | undefined;
   const lines = md.split('\n');
   lines.forEach((line, i) => {
     if (/^#\s/.test(line)) { h1 = line.replace(/^#\s+/, '').trim(); h2 = undefined; }
-    if (/^##\s/.test(line)) { h2 = line.replace(/^##\s+/, '').trim(); current = undefined; inSummary = false; }
+    if (/^##\s/.test(line)) { h2 = line.replace(/^##\s+/, '').trim(); current = undefined; supplement = undefined; inSummary = false; }
     if (SUMMARY_HEADER.test(line)) { inSummary = true; return; }
     if (inSummary) {
       const s = line.match(SUMMARY_ROW);
       if (s) { types.set(s[1], s[2].trim()); return; }
       if (!line.startsWith('|')) inSummary = false;
     }
+    if (RP3_HEADER.test(line)) { threeCol = true; return; }
+    if (!line.startsWith('|')) threeCol = false;
     const section = [h1, h2].filter(Boolean).join(' > ') || undefined;
-    const fpId = line.match(FP_ID_LINE);
-    if (fpId) { current = { funId: fpId[1], rps: [], line: i + 1, section }; fps.push(current); return; }
-    const rp = line.match(RP_ROW);
+    const sup = line.match(SUPPLEMENT);
+    if (sup) {
+      current = undefined;
+      supplement = { line: i + 1, funId: sup[1], rpIds: [], reason: `补充到${sup[2] ? ` ${sup[2]} ` : '其他 PRD '}定义的 FP，按 FP 所在 PRD 导入，此处跳过` };
+      skipped.push(supplement);
+      return;
+    }
+    const funId = fpAnchor(line);
+    if (funId) { current = { funId, rps: [], line: i + 1, section }; supplement = undefined; fps.push(current); return; }
+    const rp = line.match(threeCol ? RP3_ROW : RP_ROW);
+    if (rp && supplement) { supplement.rpIds.push(rp[1]); return; }
     if (rp) {
       if (!current) throw new Error(`第 ${i + 1} 行 ${rp[1]} 不在任何 FP 小节内`);
       current.rps.push({ rpId: rp[1], text: unescapePipes(rp[2]), type: rp[3].trim(), line: i + 1, section });
+      return;
+    }
+    const like = line.match(RP_LIKE_ROW);
+    if (like && !PLACEHOLDER_RP.test(like[1])) {
+      skipped.push({ line: i + 1, rpIds: [like[1]], reason: `表格行格式无法识别（应为 | RP | 规则 | 类型 | 复杂度 |${current ? `，所在 FP ${current.funId}` : ''}），已跳过` });
     }
   });
   return fps.map((fp) => ({ ...fp, fpType: types.get(fp.funId) }));
@@ -111,23 +156,46 @@ export function loadStructure(prdDir: string, onlyFiles?: Set<string>): ParsedSt
   const rows = parseIndex(fs.readFileSync(indexPath, 'utf8'));
   const prdFps: PrdFp[] = [];
   const versions: Record<string, string | undefined> = {};
-  const seen = new Map<string, string>();
+  const skipped: SkippedRps[] = [];
   for (const file of listMarkdown(prdDir).sort()) {
     const rel = path.relative(prdDir, file);
     if (onlyFiles && !onlyFiles.has(rel) && !onlyFiles.has(path.basename(rel))) continue;
     const md = fs.readFileSync(file, 'utf8');
-    if (!/^## FP-/m.test(md)) continue;
+    if (!hasFpSections(md)) continue;
     let fps: PrdFp[];
-    try { fps = parsePrd(md); } catch (e) { throw new Error(`${rel}: ${e instanceof Error ? e.message : e}`); }
-    for (const fp of fps) {
-      if (seen.has(fp.funId)) throw new Error(`${fp.funId} 同时出现在 ${seen.get(fp.funId)} 和 ${rel}`);
-      seen.set(fp.funId, rel);
-    }
+    const fileSkipped: SkippedRps[] = [];
+    try { fps = parsePrd(md, fileSkipped); } catch (e) { throw new Error(`${rel}: ${e instanceof Error ? e.message : e}`); }
     prdFps.push(...fps.map((fp) => ({ ...fp, file: rel })));
+    skipped.push(...fileSkipped.map((s) => ({ ...s, file: rel })));
     versions[rel] = parseDocVersion(md);
   }
-  return { rows, prdFps, versions };
+  const deduped = dropEmptyDuplicates(prdFps);
+  return { rows, prdFps: deduped.kept, versions, skipped: [...skipped, ...deduped.skipped] };
 }
+
+/**
+ * An FP may appear in two files only when one of them has no RP rows (e.g. prd-0047 kept its FP headings after
+ * being merged into prd-0020): the one with RPs wins and the empty ones are reported. Anything else is an error.
+ */
+function dropEmptyDuplicates(fps: PrdFp[]): { kept: PrdFp[]; skipped: SkippedRps[] } {
+  const byFun = new Map<string, PrdFp[]>();
+  fps.forEach((fp) => byFun.set(fp.funId, [...(byFun.get(fp.funId) ?? []), fp]));
+  const dropped = [...byFun.entries()].filter(([, same]) => same.length > 1).flatMap(([funId, same]) => {
+    const withRps = same.filter((fp) => fp.rps.length);
+    if (withRps.length !== 1) throw new Error(`${funId} 同时出现在 ${same.map((fp) => fp.file).join(' 和 ')}`);
+    return same.filter((fp) => fp !== withRps[0]).map((fp) => ({ fp, home: withRps[0].file }));
+  });
+  return {
+    kept: fps.filter((fp) => !dropped.some((d) => d.fp === fp)),
+    skipped: dropped.map(({ fp, home }) => ({ file: fp.file, line: fp.line, funId: fp.funId, rpIds: [],
+      reason: `同一 FP 在 ${home} 有 RP 定义，此处没有 RP，跳过` })),
+  };
+}
+
+const hasFpSections = (md: string) => /^## FP-/m.test(md) || md.split('\n').some((l) => !!fpAnchor(l) || SUPPLEMENT.test(l));
+
+export const skippedWarnings = (parsed: ParsedStructure) => (parsed.skipped ?? []).map((s) =>
+  `${s.file ?? ''}:${s.line}  ${s.funId ? `${s.funId}${s.rpIds.length ? `（${s.rpIds.length} 个 RP：${s.rpIds.join(', ')}）` : ''}` : s.rpIds.join(', ')}  ${s.reason}`);
 
 export function parseVerified(raw: unknown): Verified {
   const bad = (m: string) => new Error(`--verified JSON 格式不正确: ${m}`);
@@ -168,12 +236,20 @@ export function clip(s: string, max: number): string {
   return `${chars.join('')}…`;
 }
 
-export function buildDesired(parsed: ParsedStructure, verified?: Verified): { features: DesiredFeature[]; warnings: string[] } {
+export function buildDesired(parsed: ParsedStructure, verified?: Verified):
+  { features: DesiredFeature[]; warnings: string[]; skipped: { fps: number; rps: number } } {
   const prdByFun = new Map(parsed.prdFps.map((fp) => [fp.funId, fp]));
   const indexed = new Set(parsed.rows.map((r) => r.funId));
   const rpIds = new Set(parsed.prdFps.flatMap((fp) => fp.rps.map((rp) => rp.rpId)));
+  const notIndexed = parsed.prdFps.filter((fp) => !indexed.has(fp.funId));
+  const skippedBlocks = parsed.skipped ?? [];
+  const skipped = {
+    fps: notIndexed.length + skippedBlocks.filter((s) => s.funId).length,
+    rps: notIndexed.reduce((n, fp) => n + fp.rps.length, 0) + skippedBlocks.reduce((n, s) => n + s.rpIds.length, 0),
+  };
   const warnings = [
-    ...parsed.prdFps.filter((fp) => !indexed.has(fp.funId)).map((fp) => `PRD 中的 ${fp.funId} 不在需求索引里，已跳过（含 ${fp.rps.length} 个 RP）`),
+    ...skippedWarnings(parsed),
+    ...notIndexed.map((fp) => `PRD 中的 ${fp.funId} 不在需求索引里，已跳过（含 ${fp.rps.length} 个 RP）`),
     ...Object.keys(verified?.fpStatus ?? {}).filter((id) => !indexed.has(id)).map((id) => `--verified fpStatus 中的 ${id} 不在需求索引里`),
     ...Object.keys(verified?.rpImplStatus ?? {}).filter((id) => !rpIds.has(id)).map((id) => `--verified rpImplStatus 中的 ${id} 在 PRD 中找不到`),
   ];
@@ -198,7 +274,7 @@ export function buildDesired(parsed: ParsedStructure, verified?: Verified): { fe
       })),
     });
   }
-  return { features: [...features.values()], warnings };
+  return { features: [...features.values()], warnings, skipped };
 }
 
 export function summarize(features: DesiredFeature[]) {
