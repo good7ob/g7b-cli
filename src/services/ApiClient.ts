@@ -8,6 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import configService from './ConfigService';
 import { USER_AGENT, upgradeNotice } from './version';
+import { LATEST_VERSION_HEADER, noteLatestVersion } from './updateReminder';
 import { SESSION_HEADER, sessionHeaderValue } from './session';
 import { longSafeTransformResponse } from '../utils/longSafeJson';
 
@@ -90,9 +91,15 @@ export class ApiClient {
 
     // Add response interceptor for error handling
     this.instance.interceptors.response.use(
-      (response) => response,
+      (response) => {
+        // the soft upgrade reminder (updateReminder.ts); the version header is on every normal response
+        noteLatestVersion(response.headers?.[LATEST_VERSION_HEADER]);
+        return response;
+      },
       (error) => {
         const notice = upgradeNotice(error.response);
+        // after the forced-upgrade notice the process exits, and a second reminder would only repeat it
+        if (!notice) noteLatestVersion(error.response?.headers?.[LATEST_VERSION_HEADER]);
         if (notice) {
           // every command would fail the same way: say it once, clearly, and stop
           console.error(notice);

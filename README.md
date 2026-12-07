@@ -104,6 +104,21 @@ with code 1 without running the command:
   升级：cd "/path/to/g7b-cli" && git pull && npm install && npm run build
 ```
 
+### Soft reminder for a newer version
+
+The backend can also say what the latest release is: normal responses then carry `X-Latest-CLI-Version: <x.y.z>`
+(no `v`). When this CLI is behind, the command runs as usual and, after it finishes, one line goes to **stderr**
+(stdout, `--json` output and the exit code are untouched):
+
+```text
+提示：good7ob CLI 有新版本 0.4.0（当前 0.3.0），升级：good7ob update
+```
+
+At most one line per run, for the highest version seen. Nothing is printed when the header is missing or malformed, the
+versions are equal, this CLI is newer, or the version is a pre-release (`0.4.0-rc.1` is never advertised; a pre-release
+CLI counts as older than its own release). `--version` and `--help` make no request, so they never remind. A
+non-git install is pointed at the reinstall command instead of `good7ob update`.
+
 ## Time fields
 
 The CLI sends `X-Time-Format: epoch-ms` on every request.
