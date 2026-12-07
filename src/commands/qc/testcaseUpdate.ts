@@ -52,7 +52,7 @@ export function validateUpdate(o: UpdateOptions, idCount: number): void {
   if (o.tags && (has(o.addTag) || has(o.removeTag))) throw new Error('--tags（整体替换）不能与 --add-tag / --remove-tag 同用');
 }
 
-const splitCsv = (s: string): string[] => s.split(',').map((x) => x.trim()).filter(Boolean);
+export const splitCsv = (s: string): string[] => s.split(',').map((x) => x.trim()).filter(Boolean);
 const dedupe = (a: string[]): string[] => Array.from(new Set(a));
 
 export interface UpdateBody {

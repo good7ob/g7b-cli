@@ -3,6 +3,16 @@
 Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is pushed; the tarball is
 `good7ob-cli.tgz` on the GitHub release (see [README](README.md#install)). The version lives in `package.json`.
 
+## Unreleased
+
+- `qc testcase update <id> <id> ...` with more than one id now sends 200 cases per request to the new
+  `POST /qc/test/cases/batch-update` instead of one request per case, so thousands of cases no longer hit the
+  per-user rate limit; a single id works as before. New `qc testcase update-batch <file>` reads JSON Lines
+  (`{"id":123,"status":"Active"}`, `{"id":123,"add_tags":["x"]}`), validates every line before sending, prints one
+  result per line and can write the failed lines to `--failed-file` for a retry. A 429 waits for the time the server
+  names and resends the batch (3 retries); a server without the endpoint falls back to one-by-one updates
+  (good7ob 生产任务 #15).
+
 ## 0.3.0
 
 First release with a downloadable tarball (0.2.0 had no attachment). Highlights since 0.2.0:
