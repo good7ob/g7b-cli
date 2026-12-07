@@ -8,6 +8,8 @@ Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is 
 - Soft upgrade reminder: when the backend reports a newer release (`X-Latest-CLI-Version`), the CLI prints one line
   to stderr after the command; nothing is blocked and stdout / `--json` / exit codes are unchanged
   (good7ob 生产任务 #8).
+- `good7ob update`: one-step upgrade of a git-clone install (refuses on uncommitted changes, reports the failing step
+  and the directory state); the reminder now says `good7ob update` for git installs (good7ob 生产任务 #9).
 
 ## 0.3.0
 

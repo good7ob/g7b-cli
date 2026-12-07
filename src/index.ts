@@ -54,6 +54,7 @@ import { registerDeliverableCommands } from './commands/deliverable';
 import { registerAutomationCommands } from './commands/automation';
 import { registerUcCommands } from './commands/uc';
 import { registerCompetitorCommands } from './commands/competitor';
+import { registerUpdateCommands } from './commands/update';
 import { CLI_VERSION } from './services/version';
 import { printPendingReminder } from './services/updateReminder';
 
@@ -113,6 +114,7 @@ registerDeliverableCommands(program);
 registerAutomationCommands(program);
 registerUcCommands(program);
 registerCompetitorCommands(program);
+registerUpdateCommands(program);
 
 // Called after the groups are registered so it only affects the root: without it the root
 // swallows a `--version` given after a subcommand (`release create --version 1.2.0` would

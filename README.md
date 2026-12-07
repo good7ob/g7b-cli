@@ -101,7 +101,7 @@ with code 1 without running the command:
 
 ```text
 ✗ good7ob CLI 版本过低：当前 0.3.0，服务端要求最低 0.4.0。命令没有执行。
-  升级：cd "/path/to/g7b-cli" && git pull && npm install && npm run build
+  升级：cd "/path/to/g7b-cli" && git pull --ff-only && npm install && npm run build
 ```
 
 ### Soft reminder for a newer version
@@ -116,8 +116,23 @@ The backend can also say what the latest release is: normal responses then carry
 
 At most one line per run, for the highest version seen. Nothing is printed when the header is missing or malformed, the
 versions are equal, this CLI is newer, or the version is a pre-release (`0.4.0-rc.1` is never advertised; a pre-release
-CLI counts as older than its own release). `--version` and `--help` make no request, so they never remind. The upgrade
-text is the same one the forced-upgrade notice uses (a reinstall command for a non-git install).
+CLI counts as older than its own release). `--version` and `--help` make no request, so they never remind. A non-git install is
+pointed at the reinstall command instead of `good7ob update`.
+
+### `good7ob update`
+
+Upgrades a **git-clone install** in place by running the same steps the forced-upgrade notice prints
+(`git pull --ff-only && npm install && npm run build` in the install directory) and prints the version before and after.
+It makes no backend request.
+
+- Refuses, without touching anything, when tracked files have uncommitted changes (untracked and git-ignored files such as
+  `dev-env.json` do not count and are left alone), when the branch has no upstream, or when the remote cannot be fetched.
+- Already up to date (nothing new upstream): says so and exits 0.
+- If a step fails it says which step it stopped at, what state the directory is in (code updated or not, `node_modules` /
+  `dist` possibly stale) and the commands to continue or to go back; a diverged branch stops at `git pull --ff-only`
+  with the checkout unchanged.
+- A non-git install (npm global install of the release tarball) is not touched; it prints the reinstall command
+  (`npm i -g https://github.com/good7ob/g7b-cli/releases/latest/download/good7ob-cli.tgz`) and exits 1.
 
 ## Time fields
 

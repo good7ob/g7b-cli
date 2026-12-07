@@ -8,7 +8,7 @@
  */
 
 import * as fs from 'fs';
-import { CLI_VERSION, upgradeSteps } from './version';
+import { CLI_VERSION, upgradeHint } from './version';
 
 export const LATEST_VERSION_HEADER = 'x-latest-cli-version';
 
@@ -67,7 +67,7 @@ export function pendingReminder(current: string, upgrade: string): string | null
 
 /** Called once from the process 'exit' handler; the write is synchronous because nothing runs after it. */
 export function printPendingReminder(): void {
-  const text = pendingReminder(CLI_VERSION, upgradeSteps());
+  const text = pendingReminder(CLI_VERSION, upgradeHint());
   if (!text) return;
   try {
     fs.writeSync(2, `${text}\n`);
