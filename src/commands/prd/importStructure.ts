@@ -127,15 +127,41 @@ export function registerImportStructureCommand(prdCommand: Command) {
     });
 }
 
+/** A sync answer that wrote nothing for its file and must stop the run (rp-forge-struct-0067). */
+const isBlocked = (r: ServerReport) => r.status === 'REJECTED' || r.status === 'NEEDS_CONFIRMATION';
+
+/**
+ * Sends one file at a time and stops at the first file the server blocked or failed on, so nothing after it is
+ * written without the user seeing why; `onReport` prints each answer as it arrives.
+ */
+export async function syncFiles(client: { post(url: string, body?: any): Promise<any> }, payloads: FilePayload[],
+  onReport: (file: string, report: ServerReport) => void) {
+  const reports: { file: string; report: ServerReport }[] = [];
+  for (const [i, { file, payload }] of payloads.entries()) {
+    const unsent = () => payloads.slice(i + 1).map((p) => p.file);
+    let report: ServerReport;
+    try {
+      report = await client.post('/forge/structuring/sync', payload);
+    } catch (e) {
+      return { reports, failed: { file, message: e instanceof Error ? e.message : String(e) }, unsent: unsent() };
+    }
+    reports.push({ file, report });
+    onReport(file, report);
+    if (isBlocked(report)) return { reports, unsent: unsent() };
+  }
+  return { reports, unsent: [] as string[] };
+}
+
 /**
  * `good7ob prd sync-structure` — diff sync after a new PRD version is approved (prd-0076 FP-10, path B, free):
  * same input as import-structure, sent to `POST /forge/structuring/sync`. Vanished codes are marked 已移除, never deleted;
  * when tasks / test cases are affected the server answers NEEDS_CONFIRMATION and writes nothing until `--confirm`.
+ * The server only syncs a PRD that is registered on the product and approved; AI employee Keys are denied.
  */
 export function registerSyncStructureCommand(prdCommand: Command) {
   prdCommand
     .command('sync-structure')
-    .description('PRD 新版本批准后按业务编号同步需求树差异：新增/更新/标已移除/恢复；有任务或用例受影响时先列影响，加 --confirm 才写入')
+    .description('PRD 新版本批准后按业务编号同步需求树差异：新增/更新/标已移除/恢复；有任务或用例受影响时先列影响并停下，加 --confirm 才写入（PRD 须已在平台登记且已批准）')
     .requiredOption('--prd-dir <path>', 'docs/prd 目录（含 prd-0000 需求索引）')
     .requiredOption('--product <id>', '目标产品 ID')
     .requiredOption('--tenant <id>', '组织 ID（= tenant_id）')
@@ -145,6 +171,7 @@ export function registerSyncStructureCommand(prdCommand: Command) {
     .option('--confirm', '确认有任务/用例受影响时仍写入')
     .option('--json', '输出 JSON')
     .action(async (o) => {
+      let outcome: Awaited<ReturnType<typeof syncFiles>>;
       try {
         const verified = o.verified ? parseVerified(readJson(o.verified)) : undefined;
         const onlyFiles = o.onlyFiles ? new Set<string>(o.onlyFiles.split(',').map((f: string) => f.trim())) : undefined;
@@ -154,19 +181,22 @@ export function registerSyncStructureCommand(prdCommand: Command) {
           tool: cliTool(), dryRun: !!o.dryRun, confirm: !!o.confirm, verified,
         });
         if (!o.json) warnings.forEach((w) => console.error(`⚠ ${w}`));
-        const reports = await sendAll(apiClient, payloads, '/forge/structuring/sync');
-        const blocked = reports.filter((r) => r.report.status === 'REJECTED' || r.report.status === 'NEEDS_CONFIRMATION');
-        if (o.json) console.log(JSON.stringify({ warnings, reports }, null, 2));
-        else {
-          reports.forEach((r) => {
-            printReport(r.file, r.report);
-            if (r.report.status === 'NEEDS_CONFIRMATION') console.log('  → 以上任务/用例会受影响，确认无误后加 --confirm 重新执行');
-          });
-        }
-        if (blocked.length) process.exit(1);
+        outcome = await syncFiles(apiClient, payloads, (file, report) => {
+          if (o.json) return;
+          printReport(file, report);
+          if (report.status === 'NEEDS_CONFIRMATION') console.log('  → 以上任务/用例会受影响，本文件未写入；确认无误后加 --confirm 重新执行');
+        });
+        if (o.json) console.log(JSON.stringify({ warnings, ...outcome }, null, 2));
       } catch (e: any) {
         console.error('✗ 同步需求结构失败:', e instanceof Error ? e.message : String(e));
         process.exit(1);
       }
+      const stopped = outcome.failed || outcome.reports.some((r) => isBlocked(r.report));
+      if (!o.json) {
+        if (outcome.failed) console.error(`✗ ${outcome.failed.file} 同步失败: ${outcome.failed.message}`);
+        if (outcome.unsent.length) console.log(`\n已停止，未发送：${outcome.unsent.join(', ')}`);
+        if (o.dryRun) console.log('\n（--dry-run，未写入）');
+      }
+      if (stopped) process.exit(1);
     });
 }

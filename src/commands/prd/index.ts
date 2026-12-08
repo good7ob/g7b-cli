@@ -550,6 +550,7 @@ export function registerPrdCommands(program: Command) {
     });
 
   registerImportStructureCommand(prdCommand);
+  registerSyncStructureCommand(prdCommand);
   registerImportFileCommand(prdCommand);
   registerLibraryCommands(prdCommand);
 
