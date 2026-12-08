@@ -631,6 +631,9 @@ good7ob qc tc import e2e/features --product-id 12 --dry-run   # script path = pa
 good7ob qc tc import e2e/features --product-id 12             # re-import updates cases with the same path + scenario
 good7ob qc tc create-batch cases.json --product-id 12 --dry-run   # [{suite:"A/B", title, steps, ...}]
 good7ob qc tc create-batch cases.json --product-id 12             # missing suites are created; --skip N resumes
+good7ob qc tc update 1351 1352 1353 --status Active   # several ids: one batch request per 200 cases (not one per case)
+good7ob qc tc update-batch changes.jsonl --dry-run        # JSON Lines: {"id":123,"status":"Active"} / {"id":124,"add_tags":["x"],"remove_tags":["y"]}
+good7ob qc tc update-batch changes.jsonl --failed-file failed.jsonl   # per-line results; failed lines saved as written, rerun with failed.jsonl; exit 1 if any failed
 good7ob qc tc coverage 12          # uncovered RPs; --all for every RP
 good7ob qc tc suites 12
 ```

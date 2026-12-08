@@ -10,6 +10,7 @@ import configService from './ConfigService';
 import { USER_AGENT, upgradeNotice } from './version';
 import { SESSION_HEADER, sessionHeaderValue } from './session';
 import { longSafeTransformResponse } from '../utils/longSafeJson';
+import { withRetryAfter } from '../utils/retryAfter';
 
 /** Backend common/util/ApiTimes.HEADER / EPOCH_MS. */
 export const TIME_FORMAT_HEADER = 'X-Time-Format';
@@ -354,12 +355,12 @@ export class ApiClient {
       const err: any = new Error(msg);
       err.code = error.response.data.code ?? error.response.status;
       err.status = error.response.status;
-      return err;
+      return withRetryAfter(err, error.response);
     }
     if (error.message) {
       const err: any = new Error(error.message);
       if (error.response?.status) err.status = error.response.status;
-      return err;
+      return withRetryAfter(err, error.response);
     }
     return new Error('An unknown error occurred');
   }

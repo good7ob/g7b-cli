@@ -3,6 +3,7 @@ import path from 'path';
 import apiClient from '../../services/ApiClient';
 import { fmtDateTime } from '../../utils/cliHelpers';
 import { buildUpdateBody, hasChanges, UpdateOptions, validateUpdate } from './testcaseUpdate';
+import { updateFromFile, updateMany, UpdateRow } from './testcaseBatchRun';
 import { collectFeatureFiles, ensureSuitePath, parseStep, planBatches, readBatchFile, SuiteRef } from './testcaseFiles';
 
 /**
@@ -176,7 +177,7 @@ export function registerTestCaseCommands(qcCommand: Command) {
   // ── update ────────────────────────────────────────────────────────────
 
   tc.command('update <ids...>')
-    .description('修改测试用例（读取现有用例，仅改指定字段后整体回写）；可一次改多条，如 update 1351 1352 --add-tag playwright-ready')
+    .description('修改测试用例（读取现有用例，仅改指定字段后整体回写）；可一次改多条（多于 1 条时走批量接口，200 条一批），如 update 1351 1352 --add-tag playwright-ready；成百上千条用 update-batch <file>')
     .option('--title <title>', '标题（仅单条）')
     .option('--precondition <text>', '前置条件')
     .option('--suite <id>', '目录 ID')
@@ -203,8 +204,21 @@ export function registerTestCaseCommands(qcCommand: Command) {
         fail('参数错误', e);
       }
       if (!hasChanges(opts)) return;
-      const results: { id: string; caseNo?: string; ok: boolean; error?: string }[] = [];
-      for (const id of ids) {
+      let results: UpdateRow[] = [];
+      let rest = ids;
+      // several ids go through the batch endpoint (200 per request); one id keeps the read-and-write path
+      if (ids.length > 1) {
+        const many = await updateMany(ids, o);
+        if (!many) return; // --dry-run
+        results = many.rows;
+        rest = many.rest;
+        if (many.batched) {
+          if (o.json) console.log(JSON.stringify(results, null, 2));
+          if (results.some((r) => !r.ok)) process.exit(1);
+          return;
+        }
+      }
+      for (const id of rest) {
         try {
           const current = await apiClient.get(`/qc/test/cases/${id}`);
           const body = buildUpdateBody(current, opts);
@@ -225,6 +239,15 @@ export function registerTestCaseCommands(qcCommand: Command) {
       if (o.json) console.log(JSON.stringify(results, null, 2));
       if (results.some((r) => !r.ok)) process.exit(1);
     });
+
+  // ── update-batch ──────────────────────────────────────────────────────
+
+  tc.command('update-batch <file>')
+    .description('按 JSON Lines 文件批量修改用例（每行一条，200 条一批发送，逐条返回成功或失败）；如 {"id":123,"status":"Active"}、{"id":124,"add_tags":["x"]}')
+    .option('--failed-file <path>', '把失败的行按原样写到这个文件，修正后可直接用它重试')
+    .option('--dry-run', '只校验文件并统计批数，不发送')
+    .option('--json', '输出 JSON（stdout 只有结果）')
+    .action((file: string, o) => updateFromFile(file, o));
 
   // ── import ────────────────────────────────────────────────────────────
 
