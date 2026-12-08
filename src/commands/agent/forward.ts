@@ -80,6 +80,19 @@ export async function forwardWebhook(url: string, secret: string, task: ForwardT
   if (status < 200 || status >= 300) throw new Error(`webhook 返回 HTTP ${status}`);
 }
 
+/** Marks the forwarded session with the step it was handed; `run/sessionUsage.ts` charges session tokens only then. */
+export const SLOT_STEP_ENV = 'GOOD7OB_SLOT_STEP_ID';
+
+/**
+ * Child environment: this process's, the profile's extra variables (model keys), and {@link SLOT_STEP_ENV} for an
+ * assigned step (a marker inherited from a parent is dropped so it never names another step).
+ */
+export function childEnv(task: Pick<ForwardTask, 'stepId'>, extra?: Record<string, string>, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  // fix: BUG-634 review M2 — only the forwarded session may charge its tokens to the step
+  const rest: NodeJS.ProcessEnv = Object.fromEntries(Object.entries({ ...base, ...(extra ?? {}) }).filter(([k]) => k !== SLOT_STEP_ENV));
+  return task.stepId != null ? { ...rest, [SLOT_STEP_ENV]: String(task.stepId) } : rest;
+}
+
 /**
  * Starts the command detached; failure = spawn error or non-zero exit within `watchMs`.
  * `env` = extra variables for the child on top of this process's (a profile's env file: model keys).
@@ -87,7 +100,7 @@ export async function forwardWebhook(url: string, secret: string, task: ForwardT
 export function forwardCommand(template: string, task: ForwardTask, watchMs = 2000, env?: Record<string, string>): Promise<void> {
   const command = renderCommand(template, task);
   return new Promise((resolve, reject) => {
-    const child = spawn(command, { shell: true, detached: true, stdio: 'ignore', env: env ? { ...process.env, ...env } : process.env });
+    const child = spawn(command, { shell: true, detached: true, stdio: 'ignore', env: childEnv(task, env) });
     const timer = setTimeout(() => {
       child.removeAllListeners();
       child.unref();

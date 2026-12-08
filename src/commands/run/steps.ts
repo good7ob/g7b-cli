@@ -10,6 +10,7 @@ import { InputError, parseId } from '../../utils/cliHelpers';
 import { extractRecords } from '../../utils/extractRecords';
 import { resolveOrgId } from '../../utils/resolveOrgId';
 import { AgentStateStore, IDLE } from '../agent/state';
+import { withSessionUsage } from './sessionUsage';
 import { FileItem, STEP_LOG_CAP, StepTarget, chunkLog, diffSummary, logChunkBody, maskSecrets, stepBase } from './input';
 
 export interface Api {
@@ -137,9 +138,22 @@ export interface FinishResult {
   slotFreed: boolean;
 }
 
-/** `POST …/done` or `…/fail`; the slot is freed when it held this step. */
-export async function finishStep(api: Api, store: AgentStateStore, orgId: number, t: StepTarget, kind: 'done' | 'fail', body: Record<string, unknown>): Promise<FinishResult> {
-  const data = await api.post(`${stepBase(orgId, t)}/${kind}`, body);
+/**
+ * `POST …/done` or `…/fail`; the slot is freed when it held this step. For the slot's step without `tokens` the
+ * session usage since the claim is added (and written as a work record on the step) first.
+ */
+export async function finishStep(
+  api: Api,
+  store: AgentStateStore,
+  orgId: number,
+  t: StepTarget,
+  kind: 'done' | 'fail',
+  body: Record<string, unknown>,
+  warn: (m: string) => void = (m) => console.error(m)
+): Promise<FinishResult> {
+  // fix: BUG-634 (good7ob dev, id 2127743062239444993) Runner steps reported 0 tokens — see sessionUsage.ts
+  const report = await withSessionUsage(api, store, t, body, warn);
+  const data = await api.post(`${stepBase(orgId, t)}/${kind}`, report);
   const slotFreed = t.fromSlot ? await releaseSlotStep(store, t.stepId) : false;
   return { data, slotFreed };
 }
