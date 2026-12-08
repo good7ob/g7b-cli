@@ -41,12 +41,36 @@ export function fmtSeconds(sec: number | null | undefined): string {
   return [h ? `${h} 小时` : '', h || m ? `${m} 分` : '', `${s} 秒`].filter(Boolean).join(' ');
 }
 
-export function startBody(sessionId: string) {
-  return { sessionId };
+/** g7b #83: `--estimate <hours>` = the AI's own estimate, (0, 1000]. */
+export function parseEstimate(raw: string | undefined): number | undefined {
+  if (raw == null) return undefined;
+  const n = Number(String(raw).trim());
+  if (!String(raw).trim() || !Number.isFinite(n) || n <= 0 || n > 1000) throw new InputError('--estimate 须是大于 0 且不超过 1000 的小时数');
+  return n;
 }
 
-export function endBody(sessionId: string | undefined, force: boolean) {
-  return { ...(sessionId ? { sessionId } : {}), ...(force ? { force: true } : {}) };
+export function startBody(sessionId: string, estimatedHours?: number) {
+  return { sessionId, ...(estimatedHours != null ? { estimatedHours } : {}) };
+}
+
+export type EndOutcome = { outcome: 'done' | 'blocked'; summary?: string };
+
+/** g7b #83: `--done [--summary]` / `--blocked <reason>`; both or a blank reason are input errors. */
+export function parseOutcome(opts: { done?: boolean; blocked?: string; summary?: string }): EndOutcome | undefined {
+  const summary = opts.summary?.trim() || undefined;
+  if (opts.done && opts.blocked != null) throw new InputError('--done 与 --blocked 只能选一个');
+  if (opts.blocked != null) {
+    const reason = opts.blocked.trim();
+    if (!reason) throw new InputError('--blocked 须写明受阻原因');
+    return { outcome: 'blocked', summary: reason };
+  }
+  if (opts.done) return { outcome: 'done', ...(summary ? { summary } : {}) };
+  if (summary) throw new InputError('--summary 只与 --done 一起使用');
+  return undefined;
+}
+
+export function endBody(sessionId: string | undefined, force: boolean, outcome?: EndOutcome) {
+  return { ...(sessionId ? { sessionId } : {}), ...(force ? { force: true } : {}), ...(outcome ?? {}) };
 }
 
 export const execPath = (taskId: number, action: 'start' | 'end') => `/progress/tasks/${taskId}/agent-exec/${action}`;
@@ -59,10 +83,16 @@ export function describeStart(r: any): string {
   return `✓ 任务 #${r.taskId} ${verb}（${r.subStatus ?? '-'}）\n  执行者: ${r.display ?? '-'}  开始: ${fmtDateTime(r.startedAt)}`;
 }
 
+const TASK_STATUS_TEXT: Record<string, string> = {
+  awaiting_completion_approval: '待验收',
+  blocked: '受阻',
+};
+
 export function describeEnd(r: any): string {
-  if (!r?.endReason) return `任务 #${r?.taskId} 当前没有执行占用，无需结束`;
+  const status = r?.taskStatus ? `\n  任务状态: ${TASK_STATUS_TEXT[r.taskStatus] ?? r.taskStatus}` : '';
+  if (!r?.endReason) return `任务 #${r?.taskId} 当前没有执行占用，无需结束${status}`;
   const why = r.endReason === 'FORCE' ? '（强制释放）' : '';
-  return `✓ 任务 #${r.taskId} 已结束执行${why}\n  本次: ${fmtSeconds(r.durationSeconds)}  累计: ${fmtSeconds(r.agentExecSeconds)}`;
+  return `✓ 任务 #${r.taskId} 已结束执行${why}\n  本次: ${fmtSeconds(r.durationSeconds)}  累计: ${fmtSeconds(r.agentExecSeconds)}${status}`;
 }
 
 /** The 409 holder of an AgentExecConflictException, or null for any other error. */

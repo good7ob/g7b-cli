@@ -177,3 +177,44 @@ describe('good7ob agent end', () => {
     expect(r.stderr).toContain('仅任务负责人或项目管理员可强制释放');
   });
 });
+
+describe('g7b #83: agent start --estimate / agent end --done | --blocked', () => {
+  const ended = { taskId: 2857, endReason: 'END', durationSeconds: 20, agentExecSeconds: 65 };
+
+  it('start --estimate sends estimatedHours', async () => {
+    const r = await runCli(registerAgentCommands, ['agent', 'start', '2857', '--session', SID, '--estimate', '2.5'], ok(started));
+    expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/2857/agent-exec/start', { sessionId: SID, estimatedHours: 2.5 });
+  });
+
+  it('start --estimate outside (0, 1000] errors out without a request', async () => {
+    for (const bad of ['0', '-1', 'abc', '1001']) {
+      const r = await runCli(registerAgentCommands, ['agent', 'start', '2857', '--session', SID, '--estimate', bad], ok(started));
+      expect(r.exitCode).toBe(1);
+      expect(noHttpCalls(r)).toBe(true);
+    }
+  });
+
+  it('end --done --summary sends outcome done and prints the task status', async () => {
+    const r = await runCli(
+      registerAgentCommands,
+      ['agent', 'end', '2857', '--session', SID, '--done', '--summary', 'PR #12 已合并'],
+      ok({ ...ended, taskStatus: 'awaiting_completion_approval' }),
+    );
+    expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/2857/agent-exec/end', { sessionId: SID, outcome: 'done', summary: 'PR #12 已合并' });
+    expect(r.stdout).toContain('任务状态: 待验收');
+  });
+
+  it('end --blocked <reason> sends outcome blocked with the reason as summary', async () => {
+    const r = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID, '--blocked', '缺测试账号'], ok({ ...ended, taskStatus: 'blocked' }));
+    expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/2857/agent-exec/end', { sessionId: SID, outcome: 'blocked', summary: '缺测试账号' });
+    expect(r.stdout).toContain('任务状态: 受阻');
+  });
+
+  it('--done with --blocked, a blank reason or --summary alone are input errors', async () => {
+    for (const args of [['--done', '--blocked', 'x'], ['--blocked', ' '], ['--summary', 'x']]) {
+      const r = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID, ...args], ok(ended));
+      expect(r.exitCode).toBe(1);
+      expect(noHttpCalls(r)).toBe(true);
+    }
+  });
+});
