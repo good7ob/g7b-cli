@@ -3,6 +3,27 @@
 Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is pushed; the tarball is
 `good7ob-cli.tgz` on the GitHub release (see [README](README.md#install)). The version lives in `package.json`.
 
+## 0.4.0
+
+### PRD
+- `prd import-file` sends the document version: `--version <x.y.z>`, or by default the 「文档信息 / 版本」 line of the
+  file, so the platform version follows the document (#141).
+- `prd sync-structure` is registered: diff sync of the requirement tree (marks ids that left the document as removed),
+  one file at a time; it stops on `NEEDS_CONFIRMATION` or an error unless `--confirm` is given (#140).
+- `prd import-structure` / `prd sync-structure` read the RPs of old-format PRDs (files without a `## FP-` heading,
+  `需求ID:` lines, three-column RP tables) and list every skipped FP / RP instead of dropping it silently (#139).
+- `prd import-structure` / `prd sync-structure` take `prdVersion` from 「文档信息 / 版本」, the same value
+  `import-file` writes (#142).
+- New batch commands for the review flow: `prd analyze` (AI analysis, uses Credits), `prd gate-ignore --reason`
+  and `prd proposal submit` (uses Credits). They accept PRD numbers, ranges (`prd-0001..prd-0138`) and `--file`
+  lists, support `--dry-run` and `--json`, and print one result line per PRD (#143).
+
+### Agent
+- `agent start <taskId> --estimate <hours>`; `agent end <taskId> --done [--summary]` / `--blocked <reason>` (#145).
+- Step reports read the Claude Code session and report step-level token usage (BUG-634, #144).
+- The default hand-over prompt asks the task owner a Question and stops; `agent done --status blocked` reports
+  BLOCKED for a run step (#135).
+
 ## 0.3.0
 
 First release with a downloadable tarball (0.2.0 had no attachment). Highlights since 0.2.0:
