@@ -389,3 +389,135 @@ describe('log save ↔ run step', () => {
     expect(r.stderr).toContain('--step-id 必须属于 --task-id 的任务');
   });
 });
+
+// fix: BUG-634 (good7ob dev, id 2127743062239444993) Runner steps reported 0 tokens: the held step's tokens now come
+// from the Claude Code session transcript, as a work record on the step (priced) plus the step's self-report.
+describe('step done / fail report the session usage of a held step (BUG-634)', () => {
+  const SID = '11111111-2222-3333-4444-555555555555';
+  const saved = { cc: process.env.CLAUDE_CODE_SESSION_ID, g7b: process.env.G7B_SESSION_ID, off: process.env.GOOD7OB_STEP_USAGE };
+  const tline = (id: string, ts: string, u: [number, number, number, number]) =>
+    JSON.stringify({ type: 'assistant', timestamp: ts, message: { id, model: 'claude-sonnet-5-5', usage: { input_tokens: u[0], output_tokens: u[1], cache_read_input_tokens: u[2], cache_creation_input_tokens: u[3] } } });
+  // slot claimed 2026-10-29T00:00:00Z: m0 is before the claim; m1 is written twice (one line per content block)
+  const writeTranscript = (dir = 'some-project-dir') => {
+    const d = path.join(tmpHome, '.claude', 'projects', dir);
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(
+      path.join(d, `${SID}.jsonl`),
+      [
+        tline('m0', '2026-10-28T23:59:00Z', [999, 999, 999, 999]),
+        tline('m1', '2026-10-29T00:01:00Z', [100, 20, 1000, 50]),
+        tline('m1', '2026-10-29T00:01:00Z', [100, 20, 1000, 50]),
+        tline('m2', '2026-10-29T00:02:00Z', [10, 5, 0, 0]),
+      ].join('\n')
+    );
+  };
+  const TOKENS = { input: 110, output: 25, cacheRead: 1000, cacheWrite: 50 };
+  const RECORD = {
+    summary: '运行 #3 步骤 #45 DEV 的 token 用量（读取 Claude Code 会话自动上报）',
+    aiAgent: 'claude-code',
+    outputPath: 'runs/3/steps/45',
+    status: 'success',
+    result: 'completed',
+    source: 'CLI',
+    completedAt: expect.any(String),
+    taskId: 11,
+    runId: 3,
+    stepId: 45,
+    nodeCode: 'DEV',
+    sessionId: SID,
+    modelVersion: 'claude-sonnet-5-5',
+    inputTokens: 110,
+    outputTokens: 25,
+    cacheReadTokens: 1000,
+    cacheWriteTokens: 50,
+    tokenUsage: 1185,
+    durationMs: 60_000,
+  };
+  const route = (m: string, url: string) => (url === '/forge/ai-work-record' ? ok({ id: 900, stepId: 45 }) : ok({ status: 'succeeded' }));
+
+  beforeEach(() => {
+    process.env.CLAUDE_CODE_SESSION_ID = SID;
+    delete process.env.G7B_SESSION_ID;
+    delete process.env.GOOD7OB_STEP_USAGE;
+  });
+  afterEach(() => {
+    for (const [k, v] of [['CLAUDE_CODE_SESSION_ID', saved.cc], ['G7B_SESSION_ID', saved.g7b], ['GOOD7OB_STEP_USAGE', saved.off]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  it('agent done: writes a work record on the step (4 kinds + model, since the claim), then reports done with the tokens', async () => {
+    store().write(slot());
+    writeTranscript();
+    const r = await runCli(cli, ['agent', 'done', '11', '--summary', '完成'], route);
+    expect(r.exitCode).toBeUndefined();
+    expect(posts(r)).toEqual([
+      ['/forge/ai-work-record', RECORD],
+      [`${STEP}/done`, { summary: '完成', tokens: TOKENS }],
+    ]);
+    expect(store().read()).toEqual({ status: 'idle' });
+  });
+
+  it('finds the transcript by session id whatever the project directory (the agent may have cd-ed into a clone)', async () => {
+    store().write(slot());
+    writeTranscript('-Users-x-profile-work-repo');
+    const r = await runCli(cli, ['run', 'step', 'done'], route);
+    expect(posts(r)[1]).toEqual([`${STEP}/done`, { tokens: TOKENS }]);
+  });
+
+  it('agent done --status blocked and run step fail carry the tokens on the fail report too', async () => {
+    store().write(slot());
+    writeTranscript();
+    const b = await runCli(cli, ['agent', 'done', '11', '--status', 'blocked', '--summary', '等 Q#5'], route);
+    expect(posts(b)).toEqual([['/forge/ai-work-record', RECORD], [`${STEP}/fail`, { reason: 'BLOCKED', message: '等 Q#5', tokens: TOKENS }]]);
+    store().write(slot());
+    const f = await runCli(cli, ['run', 'step', 'fail', '--reason', 'TEST_FAILED'], route);
+    expect(posts(f)[1]).toEqual([`${STEP}/fail`, { reason: 'TEST_FAILED', tokens: TOKENS }]);
+  });
+
+  it('explicit --tokens wins: no transcript read, no work record', async () => {
+    store().write(slot());
+    writeTranscript();
+    const r = await runCli(cli, ['run', 'step', 'done', '--tokens', '7'], route);
+    expect(posts(r)).toEqual([[`${STEP}/done`, { tokens: { input: 7 } }]]);
+  });
+
+  it('a step that is not the slot\'s is left alone', async () => {
+    store().write(slot());
+    writeTranscript();
+    const r = await runCli(cli, ['run', 'step', 'done', '--run', '3', '--step', '46'], route);
+    expect(posts(r)).toEqual([['/api/v1/orgs/58/runs/3/steps/46/done', {}]]);
+  });
+
+  it('GOOD7OB_STEP_USAGE=off turns it off', async () => {
+    process.env.GOOD7OB_STEP_USAGE = 'off';
+    store().write(slot());
+    writeTranscript();
+    const r = await runCli(cli, ['agent', 'done', '11'], route);
+    expect(posts(r)).toEqual([[`${STEP}/done`, {}]]);
+  });
+
+  it('no session id / no transcript: the step is still reported, with a hint on stderr', async () => {
+    delete process.env.CLAUDE_CODE_SESSION_ID;
+    store().write(slot());
+    const a = await runCli(cli, ['agent', 'done', '11'], route);
+    expect(posts(a)).toEqual([[`${STEP}/done`, {}]]);
+    expect(a.stderr).toContain('未自动上报 token');
+    process.env.CLAUDE_CODE_SESSION_ID = SID;
+    store().write(slot());
+    const b = await runCli(cli, ['agent', 'done', '11'], route);
+    expect(posts(b)).toEqual([[`${STEP}/done`, {}]]);
+    expect(b.stderr).toContain('未自动上报 token');
+  });
+
+  it('a failed work record does not block the step: the tokens still go with done, with a warning', async () => {
+    store().write(slot());
+    writeTranscript();
+    const r = await runCli(cli, ['agent', 'done', '11'], (m, url) => (url === '/forge/ai-work-record' ? bizError(1001, 'stepId 不存在') : ok({ status: 'succeeded' })));
+    expect(r.exitCode).toBeUndefined();
+    expect(posts(r)[1]).toEqual([`${STEP}/done`, { tokens: TOKENS }]);
+    expect(r.stderr).toContain('token 工作记录写入失败');
+    expect(store().read()).toEqual({ status: 'idle' });
+  });
+});
