@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import axios from 'axios';
-import { forwardCommand, forwardWebhook, renderCommand, sign, validateCommandTemplate } from '../forward';
+import { childEnv, forwardCommand, forwardWebhook, renderCommand, sign, validateCommandTemplate } from '../forward';
 import { resolveAgentConfig, requireForward, withAgentValue } from '../config';
 
 const task = { id: 42, taskNo: 'T42', name: 'a; rm -rf /', projectId: 3, claimedAtMs: 1700000000123 };
@@ -84,5 +84,16 @@ describe('agent config', () => {
     const cfg = resolveAgentConfig({ slots: 3, envTags: ['prod'], agentKind: 'CUSTOM', hostId: 'box' });
     expect(cfg).toMatchObject({ slots: 3, envTags: ['prod'], agentKind: 'CUSTOM', hostId: 'box' });
     expect(resolveAgentConfig({})).toMatchObject({ slots: undefined, envTags: undefined, agentKind: undefined });
+  });
+});
+
+// fix: BUG-634 review M2 — only the forwarded session may charge its tokens to the step it was handed
+describe('childEnv', () => {
+  it('marks the forwarded session with the step it works on, on top of the base and profile env', () => {
+    expect(childEnv({ ...task, stepId: 45 }, { K: 'v' }, { PATH: '/bin' })).toEqual({ PATH: '/bin', K: 'v', GOOD7OB_SLOT_STEP_ID: '45' });
+  });
+
+  it('a free-pool task (no step) gets no marker, and a stale marker from the parent is dropped', () => {
+    expect(childEnv({ ...task, stepId: null }, undefined, { PATH: '/bin', GOOD7OB_SLOT_STEP_ID: '9' })).toEqual({ PATH: '/bin' });
   });
 });

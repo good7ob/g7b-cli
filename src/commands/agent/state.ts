@@ -25,6 +25,8 @@ export interface SlotTask {
   logSeq?: number;
   /** ISO time the heartbeat told us to stop this step (the backend released it already). */
   stopRequestedAt?: string;
+  /** BUG-634: ISO time the step's session-usage work record was written; a re-run report does not write it again. */
+  usageRecordedAt?: string;
 }
 
 export type BusyState = { status: 'busy' | 'timeout' } & SlotTask;
