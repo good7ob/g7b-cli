@@ -6,6 +6,7 @@ import { currentProjectId } from '../../utils/resolveProjectId';
 import { registerImportStructureCommand, registerSyncStructureCommand } from './importStructure';
 import { registerImportFileCommand } from './importFile';
 import { registerLibraryCommands } from './library';
+import { registerReviewCommands } from './reviewCommands';
 
 /**
  * PRD approval (g7b #1061-D, good7ob/backend#282). `<document-id>` is a forge_prd_documents.id,
@@ -552,6 +553,7 @@ export function registerPrdCommands(program: Command) {
   registerImportStructureCommand(prdCommand);
   registerImportFileCommand(prdCommand);
   registerLibraryCommands(prdCommand);
+  registerReviewCommands(prdCommand);
 
   return prdCommand;
 }
