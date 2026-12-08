@@ -9,11 +9,11 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-const INSTALL_ROOT = path.resolve(__dirname, '..', '..');
+export const INSTALL_ROOT = path.resolve(__dirname, '..', '..');
 
 export const UPGRADE_REQUIRED = 426;
 
-function readVersion(root: string): string {
+export function readVersion(root: string): string {
   try {
     const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf-8')).version;
     return typeof version === 'string' && version ? version : '0.0.0';
@@ -25,11 +25,35 @@ function readVersion(root: string): string {
 export const CLI_VERSION: string = readVersion(INSTALL_ROOT);
 export const USER_AGENT = `good7ob-cli/${CLI_VERSION}`;
 
+/** The reinstall command for an install that is not a git clone (README "Install"). */
+export const REINSTALL_COMMAND = 'npm i -g https://github.com/good7ob/g7b-cli/releases/latest/download/good7ob-cli.tgz';
+
+/**
+ * What upgrading a git clone runs, in order, inside the install directory. `good7ob update` executes exactly these and
+ * upgradeSteps() prints them. --ff-only: an install never gets a merge commit; local commits that diverged are the
+ * user's to reconcile.
+ */
+export const GIT_UPGRADE_STEPS: ReadonlyArray<readonly string[]> = [
+  ['git', 'pull', '--ff-only'],
+  ['npm', 'install'],
+  ['npm', 'run', 'build'],
+];
+
+/** True for a git clone install (the only kind `good7ob update` can upgrade). */
+export function isGitInstall(root: string = INSTALL_ROOT): boolean {
+  return fs.existsSync(path.join(root, '.git'));
+}
+
+/** What a short reminder tells the user to run: `good7ob update` for a git clone, the reinstall command otherwise. */
+export function upgradeHint(root: string = INSTALL_ROOT): string {
+  return isGitInstall(root) ? 'good7ob update' : REINSTALL_COMMAND;
+}
+
 /** How to upgrade this install: a git clone pulls and rebuilds, anything else is reinstalled. */
 export function upgradeSteps(root: string = INSTALL_ROOT): string {
-  return fs.existsSync(path.join(root, '.git'))
-    ? `cd ${JSON.stringify(root)} && git pull && npm install && npm run build`
-    : '重新安装最新版本的 good7ob CLI';
+  return isGitInstall(root)
+    ? `cd ${JSON.stringify(root)} && ${GIT_UPGRADE_STEPS.map((step) => step.join(' ')).join(' && ')}`
+    : `重新安装最新版本：${REINSTALL_COMMAND}`;
 }
 
 /** The notice for a "CLI too old" answer, or null for any other response. */
