@@ -92,13 +92,14 @@ export function registerImportStructureCommand(prdCommand: Command) {
         const verified = o.verified ? parseVerified(readJson(o.verified)) : undefined;
         const onlyFiles = o.onlyFiles ? new Set<string>(o.onlyFiles.split(',').map((f: string) => f.trim())) : undefined;
         const parsedStructure = loadStructure(path.resolve(o.prdDir), onlyFiles);
-        const { features, warnings: parseWarnings } = buildDesired(parsedStructure, verified);
+        const { features, warnings: parseWarnings, skipped } = buildDesired(parsedStructure, verified);
         const parsed = summarize(features);
 
         if (o.parseOnly) {
-          if (o.json) { console.log(JSON.stringify({ parsed, warnings: parseWarnings }, null, 2)); return; }
+          if (o.json) { console.log(JSON.stringify({ parsed, skipped, warnings: parseWarnings }, null, 2)); return; }
           parseWarnings.forEach((w) => console.error(`⚠ ${w}`));
           console.log(`解析结果   Feature ${parsed.features}   FP ${parsed.fps}   RP ${parsed.rps}`);
+          console.log(`已跳过     FP ${skipped.fps}   RP ${skipped.rps}${skipped.rps || skipped.fps ? '（明细见上方 ⚠）' : ''}`);
           console.log(`FP 状态    ${dist(parsed.fpStatus)}`);
           console.log(`RP 实现    ${dist(parsed.rpImplStatus)}`);
           return;
