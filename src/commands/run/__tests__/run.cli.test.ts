@@ -394,9 +394,10 @@ describe('log save ↔ run step', () => {
 // from the Claude Code session transcript, as a work record on the step (priced) plus the step's self-report.
 describe('step done / fail report the session usage of a held step (BUG-634)', () => {
   const SID = '11111111-2222-3333-4444-555555555555';
-  const saved = { cc: process.env.CLAUDE_CODE_SESSION_ID, g7b: process.env.G7B_SESSION_ID, off: process.env.GOOD7OB_STEP_USAGE };
-  const tline = (id: string, ts: string, u: [number, number, number, number]) =>
-    JSON.stringify({ type: 'assistant', timestamp: ts, message: { id, model: 'claude-sonnet-5-5', usage: { input_tokens: u[0], output_tokens: u[1], cache_read_input_tokens: u[2], cache_creation_input_tokens: u[3] } } });
+  const ENV_KEYS = ['CLAUDE_CODE_SESSION_ID', 'G7B_SESSION_ID', 'GOOD7OB_STEP_USAGE', 'GOOD7OB_SLOT_STEP_ID'] as const;
+  const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  const tline = (id: string, ts: string, u: [number, number, number, number], model = 'claude-sonnet-5-5') =>
+    JSON.stringify({ type: 'assistant', timestamp: ts, message: { id, model, usage: { input_tokens: u[0], output_tokens: u[1], cache_read_input_tokens: u[2], cache_creation_input_tokens: u[3] } } });
   // slot claimed 2026-10-29T00:00:00Z: m0 is before the claim; m1 is written twice (one line per content block)
   const writeTranscript = (dir = 'some-project-dir') => {
     const d = path.join(tmpHome, '.claude', 'projects', dir);
@@ -424,7 +425,6 @@ describe('step done / fail report the session usage of a held step (BUG-634)', (
     runId: 3,
     stepId: 45,
     nodeCode: 'DEV',
-    sessionId: SID,
     modelVersion: 'claude-sonnet-5-5',
     inputTokens: 110,
     outputTokens: 25,
@@ -437,13 +437,14 @@ describe('step done / fail report the session usage of a held step (BUG-634)', (
 
   beforeEach(() => {
     process.env.CLAUDE_CODE_SESSION_ID = SID;
+    process.env.GOOD7OB_SLOT_STEP_ID = '45'; // set by `agent listen` for the forwarded session
     delete process.env.G7B_SESSION_ID;
     delete process.env.GOOD7OB_STEP_USAGE;
   });
   afterEach(() => {
-    for (const [k, v] of [['CLAUDE_CODE_SESSION_ID', saved.cc], ['G7B_SESSION_ID', saved.g7b], ['GOOD7OB_STEP_USAGE', saved.off]] as const) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
+    for (const k of ENV_KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
     }
   });
 
@@ -498,12 +499,12 @@ describe('step done / fail report the session usage of a held step (BUG-634)', (
     expect(posts(r)).toEqual([[`${STEP}/done`, {}]]);
   });
 
-  it('no session id / no transcript: the step is still reported, with a hint on stderr', async () => {
+  it('no session id (not Claude Code, e.g. Codex) is silent; a Claude Code session without its transcript gets a hint', async () => {
     delete process.env.CLAUDE_CODE_SESSION_ID;
     store().write(slot());
     const a = await runCli(cli, ['agent', 'done', '11'], route);
     expect(posts(a)).toEqual([[`${STEP}/done`, {}]]);
-    expect(a.stderr).toContain('未自动上报 token');
+    expect(a.stderr).not.toContain('token');
     process.env.CLAUDE_CODE_SESSION_ID = SID;
     store().write(slot());
     const b = await runCli(cli, ['agent', 'done', '11'], route);
@@ -519,5 +520,66 @@ describe('step done / fail report the session usage of a held step (BUG-634)', (
     expect(posts(r)[1]).toEqual([`${STEP}/done`, { tokens: TOKENS }]);
     expect(r.stderr).toContain('token 工作记录写入失败');
     expect(store().read()).toEqual({ status: 'idle' });
+  });
+
+  it('done failing once and run again writes the work record only once (review M1)', async () => {
+    store().write(slot());
+    writeTranscript();
+    let doneCalls = 0;
+    const flaky = (m: string, url: string) => {
+      if (url === '/forge/ai-work-record') return ok({ id: 900 });
+      return ++doneCalls === 1 ? bizError(5000, '网关超时') : ok({ status: 'succeeded' });
+    };
+    const first = await runCli(cli, ['agent', 'done', '11'], flaky);
+    expect(first.exitCode).toBe(1);
+    expect(store().read()).toMatchObject({ status: 'busy', stepId: 45, usageRecordedAt: expect.any(String) });
+    const second = await runCli(cli, ['agent', 'done', '11'], flaky);
+    expect(second.exitCode).toBeUndefined();
+    expect(posts(second)).toEqual([[`${STEP}/done`, { tokens: TOKENS }]]);
+    expect([...posts(first), ...posts(second)].filter(([u]) => u === '/forge/ai-work-record')).toHaveLength(1);
+  });
+
+  it('another Claude Code session reporting the step (no / other GOOD7OB_SLOT_STEP_ID) does not charge its own tokens (review M2)', async () => {
+    writeTranscript();
+    for (const v of [undefined, '46']) {
+      if (v === undefined) delete process.env.GOOD7OB_SLOT_STEP_ID;
+      else process.env.GOOD7OB_SLOT_STEP_ID = v;
+      store().write(slot());
+      const r = await runCli(cli, ['run', 'step', 'fail', '--reason', 'AGENT_ERROR'], route);
+      expect(posts(r)).toEqual([[`${STEP}/fail`, { reason: 'AGENT_ERROR' }]]);
+      expect(r.stderr).toContain('GOOD7OB_SLOT_STEP_ID');
+    }
+  });
+
+  it('adds the subagent transcripts (<session>/subagents/*.jsonl) since the claim (review S1)', async () => {
+    store().write(slot());
+    writeTranscript();
+    const sub = path.join(tmpHome, '.claude', 'projects', 'some-project-dir', SID, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(
+      path.join(sub, 'agent-a1.jsonl'),
+      [tline('s0', '2026-10-28T23:00:00Z', [9, 9, 9, 9], 'claude-haiku-5-5'), tline('s1', '2026-10-29T00:01:30Z', [5, 5, 100, 10], 'claude-haiku-5-5')].join('\n')
+    );
+    const r = await runCli(cli, ['agent', 'done', '11'], route);
+    expect(posts(r)).toEqual([
+      ['/forge/ai-work-record', { ...RECORD, inputTokens: 115, outputTokens: 30, cacheReadTokens: 1100, cacheWriteTokens: 60, tokenUsage: 1305 }],
+      [`${STEP}/done`, { tokens: { input: 115, output: 30, cacheRead: 1100, cacheWrite: 60 } }],
+    ]);
+  });
+
+  it('looks the transcript up by CLAUDE_CODE_SESSION_ID even when G7B_SESSION_ID (window id) is set (review S2)', async () => {
+    process.env.G7B_SESSION_ID = 'orca-window-1';
+    store().write(slot());
+    writeTranscript();
+    const r = await runCli(cli, ['agent', 'done', '11'], route);
+    expect(posts(r)[1]).toEqual([`${STEP}/done`, { tokens: TOKENS }]);
+  });
+
+  it('a session id that is not a plain id (../x) is never used as a path', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = '../x';
+    store().write(slot());
+    writeTranscript();
+    const r = await runCli(cli, ['agent', 'done', '11'], route);
+    expect(posts(r)).toEqual([[`${STEP}/done`, {}]]);
   });
 });
