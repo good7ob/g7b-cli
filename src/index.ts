@@ -55,6 +55,7 @@ import { registerAutomationCommands } from './commands/automation';
 import { registerUcCommands } from './commands/uc';
 import { registerCompetitorCommands } from './commands/competitor';
 import { CLI_VERSION } from './services/version';
+import { printPendingReminder } from './services/updateReminder';
 
 const program = new Command();
 
@@ -117,6 +118,9 @@ registerCompetitorCommands(program);
 // swallows a `--version` given after a subcommand (`release create --version 1.2.0` would
 // print the CLI version and exit). `good7ob --version` / `-V` still work.
 program.enablePositionalOptions();
+
+// The soft "newer version available" line (stderr, after the command's own output, exit code untouched)
+process.on('exit', printPendingReminder);
 
 // Parse command line arguments
 program.parse(process.argv);
