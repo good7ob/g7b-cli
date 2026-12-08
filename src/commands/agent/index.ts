@@ -27,6 +27,8 @@ import {
   describeStart,
   endBody,
   execPath,
+  parseEstimate,
+  parseOutcome,
   holderOf,
   requireSessionId,
   resolveSessionId,
@@ -463,14 +465,15 @@ export function registerAgentCommands(program: Command) {
 
   agent
     .command('start <taskId>')
-    .description(`Mark the task as executed by this agent session (agent-exec lease; exit ${EXIT_HELD}: another session holds it). The task must be in_progress; same session again = renew`)
+    .description(`Mark the task as executed by this agent session (agent-exec lease; exit ${EXIT_HELD}: another session holds it). A not_started task moves to in_progress first; same session again = renew`)
     .option('--session <uuid>', 'Session id of this agent window (default: env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID)')
+    .option('--estimate <hours>', 'Your own estimate of the work in hours; fills the task\'s estimate and planned end date when they are empty')
     .option('--json', 'Output as JSON')
     .action(async (taskId, opts) => {
       let r;
       try {
         const id = parseId(taskId, 'taskId');
-        r = await apiClient.post(execPath(id, 'start'), startBody(requireSessionId(opts.session)));
+        r = await apiClient.post(execPath(id, 'start'), startBody(requireSessionId(opts.session), parseEstimate(opts.estimate)));
       } catch (e) {
         return failExec('开始执行失败', e, opts.json, false);
       }
@@ -482,12 +485,15 @@ export function registerAgentCommands(program: Command) {
     .description(`End this session's execution of the task (nothing held = no-op; exit ${EXIT_HELD}: another session holds it)`)
     .option('--session <uuid>', 'Session id of this agent window (default: env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID; none = match on user + AI employee)')
     .option('--force', 'End somebody else\'s execution (task owner or project admin only)')
+    .option('--done', 'The work is finished: the task goes to awaiting acceptance (an AI never completes a task itself)')
+    .option('--blocked <reason>', 'The work is stuck: the task goes to blocked with this reason')
+    .option('--summary <text>', 'With --done: what was delivered')
     .option('--json', 'Output as JSON')
     .action(async (taskId, opts) => {
       let r;
       try {
         const id = parseId(taskId, 'taskId');
-        r = await apiClient.post(execPath(id, 'end'), endBody(resolveSessionId(opts.session), !!opts.force));
+        r = await apiClient.post(execPath(id, 'end'), endBody(resolveSessionId(opts.session), !!opts.force, parseOutcome(opts)));
       } catch (e) {
         return failExec('结束执行失败', e, opts.json, !opts.force);
       }
