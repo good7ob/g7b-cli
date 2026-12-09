@@ -199,6 +199,53 @@ describe('design create', () => {
     expect(r.http.get).not.toHaveBeenCalled();
   });
 
+  describe('when the POST may have reached the server', () => {
+    // A transport failure as axios rejects it: no response body, only a message (and a string code the ApiClient drops).
+    const transport = (message: string, code?: string): Envelope =>
+      ({ __httpError: { message, code } } as unknown as Envelope);
+    const create = (name: string, response: Responder) =>
+      design(['create', '--product', '10', '--type', 'arc', '--title', 't', '--file', file(name, 'abc')], response);
+
+    it.each([
+      ['client timeout', 'timeout of 30000ms exceeded', 'ECONNABORTED'],
+      ['gateway timeout', 'Request failed with status code 504'],
+      ['bad gateway', 'Request failed with status code 502'],
+      ['connection reset after sending', 'read ECONNRESET', 'ECONNRESET'],
+    ])('%s: tells the user to run design list before retrying, keeps the cause, exits 1', async (_n, message, code) => {
+      const r = await create(`t-${_n.replace(/ /g, '-')}.md`, (m) => (m === 'post' ? transport(message, code) : ok(detail())));
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain('创建设计文档失败');
+      expect(r.stderr).toContain(message);
+      expect(r.stderr).toContain('good7ob design list --product 10');
+      expect(r.stderr).toContain('重复的草稿');
+      expect(r.http.get).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['DNS failure', 'getaddrinfo ENOTFOUND api.example.invalid', 'ENOTFOUND'],
+      ['connection refused', 'connect ECONNREFUSED 127.0.0.1:443', 'ECONNREFUSED'],
+      ['connect timeout', 'connect ETIMEDOUT 10.0.0.1:443', 'ETIMEDOUT'],
+    ])('%s (request never reached the server): no list hint', async (_n, message, code) => {
+      const r = await create(`n-${_n.replace(/ /g, '-')}.md`, (m) => (m === 'post' ? transport(message, code) : ok(detail())));
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain(message);
+      expect(r.stderr).not.toContain('design list');
+    });
+
+    it('a business error from the server gets no list hint', async () => {
+      const r = await create('n-biz.md', bizError(1007, '产品已归档，设计文档只读'));
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).not.toContain('design list');
+    });
+
+    it('a timeout of the read-back keeps its own message (document saved, numbered), without the list hint', async () => {
+      const r = await create('n-readback.md', (m) => (m === 'get' ? transport('timeout of 30000ms exceeded', 'ECONNABORTED') : ok(detail())));
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain('arc-0003 已保存');
+      expect(r.stderr).not.toContain('design list');
+    });
+  });
+
   it('shows 1001 (bad type / title) from the server', async () => {
     const f = file('c9.md', 'abc');
     const r = await design(['create', '--product', '10', '--type', 'arc', '--title', 't', '--file', f], bizError(1001, '标题不能为空'));

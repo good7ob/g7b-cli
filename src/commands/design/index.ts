@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import apiClient from '../../services/ApiClient';
 import {
   ErrorCodeMap, checkMaxLength, dash, emit, fmtDateTime, guarded, parseIntInRange, renderTable, requireOneOf, requireText,
-  resolveProductId, stripControl,
+  resolveProductId, stripControl, withTimeoutHint,
 } from '../../utils/cliHelpers';
 import { extractRecords, extractTotal } from '../../utils/extractRecords';
 import { DOC_STATUSES, DOC_TYPES, currentVersion, parseDocNo, readMarkdown, verifyReadback } from './source';
@@ -40,6 +40,10 @@ const PROPOSE_CODES: ErrorCodeMap = {
   ...COMMON_CODES,
   1007: '不能提交修改提议：只有已发布的文档可以提议（草稿请用 `good7ob design update` 直接改）；评审中请等审批结果；已归档或产品已归档为只读',
 };
+
+/** Numbers are assigned by the server and the POST has no idempotency key, so a blind retry after a timeout can create a second draft. */
+const createTimeoutHint = (productId: number) =>
+  `请求可能已到达服务端，草稿不一定没建出来：重试前先运行 good7ob design list --product ${productId} 确认是否已创建，直接重试可能建出重复的草稿`;
 
 const url = (productId: number, docNo?: string, tail = '') => `/forge/products/${productId}/designs${docNo ? `/${docNo}` : ''}${tail}`;
 
@@ -109,7 +113,8 @@ export function registerDesignCommands(program: Command): void {
       const docType = requireOneOf(o.type, DOC_TYPES, '--type');
       const title = requireText(o.title, MAX_TITLE, '--title');
       const content = readMarkdown(o.file);
-      const created = await apiClient.post(url(productId), { docType, title, contentMd: content });
+      const created = await apiClient.post(url(productId), { docType, title, contentMd: content })
+        .catch((err: unknown) => { throw withTimeoutHint(err, createTimeoutHint(productId)); });
       await verifyReadback(url(productId, created.docNo), created.docNo, content);
       emit(o.json, { ...created, verified: true }, () => [
         `✓ 已创建设计文档草稿 ${created.docNo}  ${created.title ?? title}`,

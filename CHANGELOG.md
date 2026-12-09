@@ -10,6 +10,8 @@ Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is 
   body) / `create` / `update` / `submit-review` / `propose` / `versions`. `create` and `update` read the document back
   and compare the body with the local file character by character, and exit non-zero on any difference. `update` on a
   published document points to `design propose`. There is no delete command.
+- `design create`: when the create request times out (client timeout, 502 / 503 / 504, connection reset) the error now
+  tells you to run `design list` before retrying, since the draft may already exist and a retry can create a duplicate.
 
 ## 0.4.0
 
