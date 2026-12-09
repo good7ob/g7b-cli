@@ -520,6 +520,24 @@ good7ob schema import --org 58 --file schema.json
 
 A table already registered under a different module is skipped and listed: table names are unique per org, and the API can't move a table between modules.
 
+### `design`
+
+Design documents of a product (`/forge/products/{productId}/designs`): upload Markdown, read it back, send it to review, and propose changes to a published document. `--product <id>` defaults to `GOOD7OB_PRODUCT_ID`. A document number is `<type>-<4+ digits>` (`arc-0003`, `api-0012`, `db-0001`, `other-0002`); the platform assigns it on `create`. There is **no delete command**.
+
+```bash
+good7ob design list --product 10 [--type arc|api|db|other] [--status draft|reviewing|published|archived] [-k <text>] [--page n] [--limit n]
+good7ob design get arc-0003 --product 10 [--out arc-0003.md] [--json]   # body included; --out saves it byte for byte
+good7ob design create --product 10 --type arc --title "总体架构" --file arc.md   # draft; prints the number
+good7ob design update arc-0003 --product 10 --file arc.md [--title "新标题"]       # drafts only
+good7ob design submit-review arc-0003 --product 10 [--note "请评审"]             # prints the approval ID
+good7ob design propose api-0001 --product 10 --file api.md [--note "补充错误码"]   # published documents only
+good7ob design versions api-0001 --product 10
+```
+
+Life cycle: `create` makes a draft → `update` edits it in place → `submit-review` opens a `DESIGN_DOC` approval, and approving it publishes version 1.0.z. A published document changes only through `propose` (a `DESIGN_PROPOSAL` approval; approving it merges the change as a new version). `update` on a published document is refused (code 1007) with a hint to use `propose`.
+
+The file is sent exactly as it is on disk (UTF-8, no trimming, no newline conversion, BOM kept). An empty file, invalid UTF-8 or a NUL character is refused before any request. After `create` and `update` the CLI fetches the document again and compares the body with the local file character by character; a difference prints the document number (it **is** saved) and exits 1. `--note` is the approver note (max 2000 characters) on `submit-review` and the change summary (max 500) on `propose`.
+
 ## Quick examples
 
 ### Project management

@@ -3,6 +3,14 @@
 Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is pushed; the tarball is
 `good7ob-cli.tgz` on the GitHub release (see [README](README.md#install)). The version lives in `package.json`.
 
+## Unreleased
+
+### Design documents
+- New `design` command group for the platform's design documents: `design list` / `get` (`--out <file>` saves the
+  body) / `create` / `update` / `submit-review` / `propose` / `versions`. `create` and `update` read the document back
+  and compare the body with the local file character by character, and exit non-zero on any difference. `update` on a
+  published document points to `design propose`. There is no delete command.
+
 ## 0.4.0
 
 ### PRD
