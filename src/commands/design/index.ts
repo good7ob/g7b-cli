@@ -45,6 +45,17 @@ const PROPOSE_CODES: ErrorCodeMap = {
 const createTimeoutHint = (productId: number) =>
   `请求可能已到达服务端，草稿不一定没建出来：重试前先运行 good7ob design list --product ${productId} 确认是否已创建，直接重试可能建出重复的草稿`;
 
+/**
+ * A 502 / 503 / 504 reached the gateway, so the outcome is unknown whatever the body is. ApiClient turns a JSON body into
+ * a numeric `code` (= the HTTP status), which the shared withTimeoutHint reads as a business error, so check `status` first.
+ */
+function withCreateHint(error: unknown, productId: number): unknown {
+  const status = (error as { status?: unknown } | null)?.status;
+  if (status !== 502 && status !== 503 && status !== 504) return withTimeoutHint(error, createTimeoutHint(productId));
+  const message = error instanceof Error ? error.message : String(error);
+  return new Error(`${message}（${message.includes(String(status)) ? '' : `HTTP ${status}；`}${createTimeoutHint(productId)}）`);
+}
+
 const url = (productId: number, docNo?: string, tail = '') => `/forge/products/${productId}/designs${docNo ? `/${docNo}` : ''}${tail}`;
 
 function renderList(records: any[]): string {
@@ -114,7 +125,7 @@ export function registerDesignCommands(program: Command): void {
       const title = requireText(o.title, MAX_TITLE, '--title');
       const content = readMarkdown(o.file);
       const created = await apiClient.post(url(productId), { docType, title, contentMd: content })
-        .catch((err: unknown) => { throw withTimeoutHint(err, createTimeoutHint(productId)); });
+        .catch((err: unknown) => { throw withCreateHint(err, productId); });
       await verifyReadback(url(productId, created.docNo), created.docNo, content);
       emit(o.json, { ...created, verified: true }, () => [
         `✓ 已创建设计文档草稿 ${created.docNo}  ${created.title ?? title}`,

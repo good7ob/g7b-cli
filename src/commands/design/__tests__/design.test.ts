@@ -3,7 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerDesignCommands } from '../index';
-import { Envelope, Responder, bizError, noHttpCalls, ok, runCli } from '../../../utils/__tests__/cliHarness';
+import { Envelope, Responder, bizError, httpError, noHttpCalls, ok, runCli } from '../../../utils/__tests__/cliHarness';
 
 const design = (args: string[], response: Responder = ok(null)) => runCli(registerDesignCommands, ['design', ...args], response);
 
@@ -219,6 +219,33 @@ describe('design create', () => {
       expect(r.stderr).toContain('good7ob design list --product 10');
       expect(r.stderr).toContain('重复的草稿');
       expect(r.http.get).not.toHaveBeenCalled();
+    });
+
+    // The gateway answers 502 / 503 / 504 with a JSON body: ApiClient turns it into a numeric `code` (= the HTTP status).
+    it.each([
+      [502, { message: 'Bad Gateway' }],
+      [503, { msg: 'Service Unavailable' }],
+      [504, { message: 'Endpoint request timed out' }],
+    ])('HTTP %i with a JSON body: still tells the user to run design list, keeps the cause, exits 1', async (status, body) => {
+      const r = await create(`t-json-${status}.md`, (m) => (m === 'post' ? httpError(status, body) : ok(detail())));
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain('创建设计文档失败');
+      expect(r.stderr).toContain(Object.values(body)[0]);
+      expect(r.stderr).toContain('good7ob design list --product 10');
+      expect(r.stderr).toContain('重复的草稿');
+      expect(r.stderr).toContain(`HTTP ${status}`);
+      expect(r.http.get).not.toHaveBeenCalled();
+    });
+
+    it('a client error (HTTP 400 with a JSON body) or a business error 1001 gets no list hint', async () => {
+      const bad = await create('n-400.md', (m) => (m === 'post' ? httpError(400, { message: '参数错误' }) : ok(detail())));
+      expect(bad.exitCode).toBe(1);
+      expect(bad.stderr).toContain('参数错误');
+      expect(bad.stderr).not.toContain('design list');
+      const biz = await create('n-1001.md', bizError(1001, '标题不能为空'));
+      expect(biz.exitCode).toBe(1);
+      expect(biz.stderr).toContain('标题不能为空');
+      expect(biz.stderr).not.toContain('design list');
     });
 
     it.each([
