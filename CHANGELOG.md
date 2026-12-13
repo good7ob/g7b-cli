@@ -3,7 +3,7 @@
 Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is pushed; the tarball is
 `good7ob-cli.tgz` on the GitHub release (see [README](README.md#install)). The version lives in `package.json`.
 
-## Unreleased
+## 0.4.1
 
 ### Design documents
 - New `design` command group for the platform's design documents: `design list` / `get` (`--out <file>` saves the
