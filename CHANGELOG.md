@@ -3,6 +3,25 @@
 Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is pushed; the tarball is
 `good7ob-cli.tgz` on the GitHub release (see [README](README.md#install)). The version lives in `package.json`.
 
+## 0.5.0
+
+### Task progress (`pm task`) (#150)
+Needs a backend that has the task-progress API (production has it since 2026-12-16). Against an older backend the
+progress source is simply not shown and the other commands behave as before.
+- `pm task update <task> --progress <0-100|auto>`: a number sets the manual progress, `auto` clears it so the
+  progress is estimated / rolled up again; leaving the flag out does not touch the progress.
+- `pm task create --progress <0-100>` sets the progress when the task is created (`auto` is not accepted there).
+  The value is checked locally (integer 0–100, or `auto` for update); an invalid value is a usage error and no
+  request is sent.
+- `pm task get` / `list` show the effective progress and where it comes from: `30%（估）` for an estimate,
+  `（汇总）` for a roll-up, a plain number for manual / completed. `--json` passes `progressSource` /
+  `manualProgress` through unchanged; `list --csv` appends `Progress,ProgressSource` columns.
+- `pm task create` prints the `hints` the backend returns, one line each after the result (known codes add the
+  `pm task update <id> …` command that fills the gap). `--json` does not print hint text; the backend's `hints` stay in
+  the JSON as they are. No hints from the backend, nothing printed.
+- Help text spells out the formats of `--deadline` (`YYYY-MM-DD` means 23:59, or give a time) and
+  `--planned-*-date` (`YYYY-MM-DD` only).
+
 ## 0.4.1
 
 ### Design documents
