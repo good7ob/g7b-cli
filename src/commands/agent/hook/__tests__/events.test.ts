@@ -378,3 +378,60 @@ describe('renderHookStdout', () => {
     expect(renderHookStdout('UserPromptSubmit', undefined)).toBe('');
   });
 });
+
+describe('signal.outcome=FAILED（后端内部异常，HTTP 200）按临时故障处理，同以前的 500', () => {
+  const failed = (kind: string) => ({ signal: { taskId: 165, taskNo: '41-5', source: 'HOOK', kind, outcome: 'FAILED', reason: 'INTERNAL_ERROR', message: '内部错误' } });
+  const heldDeps = () => {
+    const d = fakeDeps({ branch: 'feat/83-x' });
+    d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    return d;
+  };
+  it('续期（session-start / prompt）：保留会话状态，不重新识别，不注入，日志记失败', async () => {
+    for (const run of [
+      (d: Fake) => onSessionStart({ session_id: 's1', cwd: '/r', source: 'resume' }, d),
+      (d: Fake) => onPrompt({ session_id: 's1', cwd: '/r', prompt: '继续' }, d),
+    ]) {
+      const d = heldDeps();
+      d.http.post.mockResolvedValue(failed('RENEW'));
+      const o = await run(d);
+      expect(o).toMatchObject({ taskId: 165, outcome: 'FAILED/INTERNAL_ERROR', err: 'signal FAILED' });
+      expect(o.additionalContext).toBeUndefined();
+      expect(d.http.post).toHaveBeenCalledTimes(1);
+      expect(d.store.read('s1')).toEqual({ taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    }
+  });
+  it('续期 FAILED 之后会话结束：照常发结束信号', async () => {
+    const d = heldDeps();
+    d.http.post.mockResolvedValueOnce(failed('RENEW')).mockResolvedValueOnce({ signal: { taskId: 165, source: 'HOOK', outcome: 'RELEASED' } });
+    await onPrompt({ session_id: 's1', cwd: '/r', prompt: '继续' }, d);
+    const o = await onSessionEnd({ session_id: 's1', cwd: '/r' }, d);
+    expect(d.http.post).toHaveBeenLastCalledWith('/progress/tasks/165/agent-exec/end', expect.anything(), d.budget);
+    expect(o).toMatchObject({ taskId: 165, outcome: 'RELEASED' });
+  });
+  it('开始（session-start / prompt）：不写会话状态，不注入，日志记失败', async () => {
+    for (const run of [
+      (d: Fake) => onSessionStart({ session_id: 's1', cwd: '/r' }, d),
+      (d: Fake) => onPrompt({ session_id: 's1', cwd: '/r', prompt: '继续' }, d),
+    ]) {
+      const d = fakeDeps({ branch: 'feat/165-x' });
+      d.http.post.mockResolvedValue(failed('START'));
+      const o = await run(d);
+      expect(o).toMatchObject({ taskId: 165, outcome: 'FAILED/INTERNAL_ERROR', err: 'signal FAILED' });
+      expect(o.additionalContext).toBeUndefined();
+      expect(d.store.read('s1')).toBeUndefined();
+    }
+  });
+  it('session-end：与抛 500 时一样删掉状态文件，日志记失败', async () => {
+    const answers = [
+      (d: Fake) => d.http.post.mockResolvedValue(failed('END')),
+      (d: Fake) => d.http.post.mockRejectedValue(new HookHttpError('http', 'boom', { status: 500 })),
+    ];
+    for (const answer of answers) {
+      const d = heldDeps();
+      answer(d);
+      const o = await onSessionEnd({ session_id: 's1', cwd: '/r' }, d);
+      expect(o.err).toBeTruthy();
+      expect(d.store.read('s1')).toBeUndefined();
+    }
+  });
+});

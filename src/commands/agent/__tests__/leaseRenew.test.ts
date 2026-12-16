@@ -182,6 +182,19 @@ describe('leaseRenew', () => {
       await t.tick();
       expect(t.api.post).toHaveBeenCalledTimes(1);
     });
+    it('续期回 FAILED：临时故障，不停止，下次心跳就重试，同一错误只记一次', async () => {
+      const t = setup();
+      t.api.post.mockResolvedValue({ signal: { outcome: 'FAILED' } });
+      await t.tick();
+      await t.tick(1);
+      expect(t.api.post).toHaveBeenCalledTimes(2);
+      expect(t.log).toHaveBeenCalledTimes(1);
+      expect(t.log.mock.calls[0][0]).toContain('续期失败');
+      t.api.post.mockResolvedValue({ signal: { outcome: 'RENEWED' } });
+      await t.tick(1);
+      await t.tick(1); // renewed: back to the 20-minute interval
+      expect(t.api.post).toHaveBeenCalledTimes(3);
+    });
     it('续期回 RELEASED / IGNORED：停止，不再发', async () => {
       for (const outcome of ['RELEASED', 'IGNORED']) {
         const t = setup();

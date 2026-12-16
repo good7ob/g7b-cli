@@ -97,6 +97,17 @@ function ignoredText(s: SignalResult, idSource: IdSource): string | undefined {
   return describeSignal(s);
 }
 
+const outcomeText = (s: SignalResult) => `${s.outcome}${s.reason ? `/${s.reason}` : ''}`;
+
+/**
+ * FAILED = the server hit an internal error on a HOOK signal (HTTP 200 since backend 12-16, a 500 before): a passing
+ * fault, handled exactly like a request that threw. Only the log says so; nothing is injected and nothing is decided
+ * about the task, unlike IGNORED. Undefined for every other outcome.
+ */
+function failedSignal(s: SignalResult | undefined, taskId: number): HookOutcome | undefined {
+  return s?.outcome === 'FAILED' ? { taskId, outcome: outcomeText(s), err: 'signal FAILED' } : undefined;
+}
+
 /** Resolves the ref (display number → id via by-no) and sends the HOOK start signal. */
 async function startFrom(
   ref: TaskRef,
@@ -142,23 +153,30 @@ async function startFrom(
     d.store.write(ctx.sid, { taskId, displayNo, startedAt: at, renewedAt: at });
     return { taskId, outcome: 'NO_SIGNAL' };
   }
+  const failed = failedSignal(signal, taskId);
+  if (failed) return failed;
   if (!isSuccessOutcome(signal.outcome)) {
-    return { additionalContext: ignoredText(signal, ref.idSource), taskId, outcome: `${signal.outcome}${signal.reason ? `/${signal.reason}` : ''}` };
+    return { additionalContext: ignoredText(signal, ref.idSource), taskId, outcome: outcomeText(signal) };
   }
   const id = signal.taskId ?? taskId;
   d.store.write(ctx.sid, { taskId: id, displayNo: signal.taskNo ?? displayNo, startedAt: at, renewedAt: at });
   return { additionalContext: `${describeSignal(signal)}\n${endHint(id)}`, taskId: id, outcome: signal.outcome };
 }
 
-/** RENEW of the held task. `dropped` = the server says it is no longer ours (IGNORED): the state is forgotten. */
+/**
+ * RENEW of the held task. `dropped` = the server says it is no longer ours (IGNORED): the state is forgotten. A FAILED
+ * renewal keeps it, so session-end still sends the end signal.
+ */
 async function renew(held: SessionTask, sid: string, cwd: string, hookEvent: HookEventName, d: HookDeps): Promise<HookOutcome & { dropped?: boolean }> {
   const trigger: SignalTrigger = { type: hookEvent === 'UserPromptSubmit' ? 'PROMPT' : 'SESSION', hookEvent };
   try {
     const r = await d.http.post(startPath(held.taskId), { sessionId: sid, source: 'HOOK', trigger, client: client(d, cwd) }, d.budget);
     const signal: SignalResult | undefined = r?.signal;
+    const failed = failedSignal(signal, held.taskId);
+    if (failed) return failed;
     if (signal && !isSuccessOutcome(signal.outcome)) {
       d.store.remove(sid);
-      return { taskId: held.taskId, outcome: `${signal.outcome}${signal.reason ? `/${signal.reason}` : ''}`, dropped: true };
+      return { taskId: held.taskId, outcome: outcomeText(signal), dropped: true };
     }
     d.store.write(sid, { ...held, renewedAt: new Date(d.now()).toISOString() });
     return { taskId: held.taskId, outcome: signal?.outcome ?? 'NO_SIGNAL' };
@@ -279,7 +297,7 @@ export async function onSessionEnd(i: SessionEndInput, d: HookDeps): Promise<Hoo
       { sessionId: sid, source: 'HOOK', trigger: { type: 'SESSION', hookEvent: 'SessionEnd' }, client: client(d, cwd) },
       d.budget
     );
-    return { taskId: held.taskId, outcome: r?.signal?.outcome ?? 'NO_SIGNAL' };
+    return failedSignal(r?.signal, held.taskId) ?? { taskId: held.taskId, outcome: r?.signal?.outcome ?? 'NO_SIGNAL' };
   } catch (e) {
     return { taskId: held.taskId, err: errText(e) };
   }

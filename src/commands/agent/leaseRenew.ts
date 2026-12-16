@@ -129,9 +129,11 @@ export function createLeaseRenewer(d: {
         { sessionId: slot.sessionId, source: 'SKILL', ...(d.client ? { client: d.client } : {}) },
         { timeout: LEASE_RENEW_TIMEOUT_MS }
       );
+      const outcome = r?.signal?.outcome;
+      // an internal error of the server in a 200 answer: not renewed, retried on the next beat like a 500
+      if (outcome === 'FAILED') throw new Error('平台回复 FAILED');
       last.at = now();
       lastError = '';
-      const outcome = r?.signal?.outcome;
       if (outcome === 'RELEASED' || outcome === 'IGNORED') stop(`平台回复 ${outcome}`, slot.taskId);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
