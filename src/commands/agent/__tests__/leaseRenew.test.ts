@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { LEASE_RENEW_INTERVAL_MS, createLeaseRenewer, runnerSessionId } from '../leaseRenew';
+import { LEASE_RENEW_INTERVAL_MS, createChildTracker, createLeaseRenewer, runnerSessionId } from '../leaseRenew';
 import { AgentStateStore, IDLE, busyState } from '../state';
 import { SessionStateStore } from '../hook/sessionState';
 import { SESSION_SHAPE, session10Of } from '../../../services/session';
@@ -135,6 +135,24 @@ describe('leaseRenew', () => {
       expect(t.api.post).toHaveBeenCalledTimes(1);
       expect(t.log).toHaveBeenCalledTimes(1);
       expect(t.log.mock.calls[0][0]).toContain('子进程');
+    });
+    it('N8 槽里标了子进程已退出（childExitedAt）：不再续期，也不看 pid', async () => {
+      const t = setup({ childPid: 4242, childExitedAt: '2026-12-16T00:01:00.000Z' });
+      await t.tick();
+      expect(t.api.post).not.toHaveBeenCalled();
+      expect(t.alive).not.toHaveBeenCalled();
+      expect(t.log.mock.calls[0][0]).toContain('子进程');
+    });
+    it('N8 childTracker：本进程转交的按 exit 事件判断；不认识的 pid（listen 重启后）才查进程', () => {
+      const probe = vi.fn(() => true);
+      const c = createChildTracker(probe);
+      c.started(11);
+      expect(c.alive(11)).toBe(true);
+      c.exited(11);
+      expect(c.alive(11)).toBe(false);
+      expect(probe).not.toHaveBeenCalled();
+      expect(c.alive(22)).toBe(true);
+      expect(probe).toHaveBeenCalledWith(22);
     });
     it('会话状态文件出现过、后来被删（agent end / session-end）：不再续期', async () => {
       const t = setup();

@@ -49,6 +49,28 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
+export interface ChildTracker {
+  started(pid: number): void;
+  exited(pid: number): void;
+  alive(pid: number): boolean;
+}
+
+/**
+ * N8: children this listen process handed over are known by their exit event; only a pid it does not know (a child
+ * started before listen was restarted) is probed with `kill(pid, 0)`.
+ */
+export function createChildTracker(probe: (pid: number) => boolean = pidAlive): ChildTracker {
+  const known = new Map<number, 'running' | 'exited'>();
+  return {
+    started: (pid) => void (known.get(pid) !== 'exited' && known.set(pid, 'running')),
+    exited: (pid) => void known.set(pid, 'exited'),
+    alive: (pid) => {
+      const s = known.get(pid);
+      return s ? s === 'running' : probe(pid);
+    },
+  };
+}
+
 /**
  * One call per heartbeat beat (not awaited by the beat); renews when the busy slot's session was last renewed (or
  * claimed) ≥ interval ago. Stops for the slot's session once the forwarded child is gone, the session state file it
@@ -90,6 +112,7 @@ export function createLeaseRenewer(d: {
     const key = `${slot.taskId}:${slot.sessionId}:${slot.claimedAt}`;
     if (last?.key !== key) last = { key, at: Date.parse(slot.claimedAt) || now(), seenState: false, stopped: false };
     if (last.stopped) return;
+    if (slot.childExitedAt) return stop(`子进程 ${slot.childPid ?? ''} 已退出`, slot.taskId);
     if (slot.childPid != null && !alive(slot.childPid)) return stop(`子进程 ${slot.childPid} 已退出`, slot.taskId);
     try {
       const state = (d.sessions ?? new SessionStateStore()).read(session10Of(slot.sessionId));

@@ -31,6 +31,8 @@ export interface SlotTask {
   sessionId?: string | null;
   /** pid of the forwarded command while it runs (12-16 review M4): the lease is renewed only while it lives. */
   childPid?: number | null;
+  /** N8: the forwarded command ended (noted by listen's exit listener): no more lease renewals. */
+  childExitedAt?: string | null;
 }
 
 export type BusyState = { status: 'busy' | 'timeout' } & SlotTask;

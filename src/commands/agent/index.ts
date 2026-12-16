@@ -60,7 +60,7 @@ import { registerUsageCommands } from './usageCommand';
 import { registerHookCommands } from './hook';
 import { registerHooksCommands } from './hooks';
 import { reportSlotStep, slotHoldsStep } from './slotStep';
-import { createLeaseRenewer } from './leaseRenew';
+import { createChildTracker, createLeaseRenewer } from './leaseRenew';
 import { SessionStateStore } from './hook/sessionState';
 import { installedSkillVersion } from './hook/versionCheck';
 import { describeResolved, resolveTaskRefForSync } from '../pm/task/ref';
@@ -307,9 +307,24 @@ export function registerAgentCommands(program: Command) {
         }
       };
       const { url, secret, command } = cfg.forward;
+      // N8: the exit of a child this process started is known by its event, not by a pid check
+      const children = createChildTracker();
+      const onChildExit = (pid: number, taskId: number) => {
+        children.exited(pid);
+        store
+          .withLock(async () => {
+            const cur = store.read();
+            if (cur.status !== 'idle' && cur.taskId === taskId) store.write({ ...cur, childExitedAt: new Date().toISOString() });
+          })
+          .catch(() => undefined); // the in-process mark is enough for the renewer
+      };
       const forward = url
         ? (t: ForwardTask) => forwardWebhook(url, secret as string, t)
-        : (t: ForwardTask) => forwardCommand(command as string, t, undefined, childEnv);
+        : async (t: ForwardTask) => {
+            const pid = await forwardCommand(command as string, t, undefined, childEnv, (p) => onChildExit(p, t.id));
+            if (pid != null) children.started(pid);
+            return pid;
+          };
       const log = (m: string) => {
         const line = stamp(m);
         console.log(line);
@@ -372,7 +387,7 @@ export function registerAgentCommands(program: Command) {
       let lastBeatFailure = '';
       let beatKeyRejected = false;
       // prd-0192 (arc-0008 §8.11): a busy slot's agent-exec lease is renewed every 20 minutes on this heartbeat
-      const renewLease = createLeaseRenewer({ api: apiClient, store, log, client: clientInfo(CLI_VERSION, null) });
+      const renewLease = createLeaseRenewer({ api: apiClient, store, log, client: clientInfo(CLI_VERSION, null), alive: children.alive });
       const beat = async () => {
         // not awaited: a slow renewal (≤ 3 s, never two at once) must not hold up the heartbeat
         void renewLease().catch(() => undefined);

@@ -114,14 +114,26 @@ export function childEnv(task: Pick<ForwardTask, 'id' | 'stepId' | 'sessionId'>,
  * Resolves with the child's pid when it is still running after `watchMs` (listen renews the lease only while it
  * lives, 12-16 review M4); a command that already exited 0 (it backgrounded the agent itself) gives undefined.
  */
-export function forwardCommand(template: string, task: ForwardTask, watchMs = 2000, env?: Record<string, string>): Promise<number | undefined> {
+/**
+ * N8: `onExit` keeps listening after the hand-over, so listen knows at once when the child it started ends (a pid
+ * check alone can be fooled by a reused pid). The child is unref'd: it never keeps listen's process alive.
+ */
+export function forwardCommand(
+  template: string,
+  task: ForwardTask,
+  watchMs = 2000,
+  env?: Record<string, string>,
+  onExit?: (pid: number) => void
+): Promise<number | undefined> {
   const command = renderCommand(template, task);
   return new Promise((resolve, reject) => {
     const child = spawn(command, { shell: true, detached: true, stdio: 'ignore', env: childEnv(task, env) });
     const timer = setTimeout(() => {
       child.removeAllListeners();
+      const pid = child.pid;
+      if (onExit && pid != null) child.once('exit', () => onExit(pid));
       child.unref();
-      resolve(child.pid);
+      resolve(pid);
     }, watchMs);
     child.once('error', (e) => {
       clearTimeout(timer);

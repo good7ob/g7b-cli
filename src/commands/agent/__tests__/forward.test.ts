@@ -61,6 +61,14 @@ describe('forwardCommand', () => {
     expect(typeof pid).toBe('number');
     expect(() => process.kill(pid as number, 0)).not.toThrow();
   });
+  it('N8 转交后子进程退出：exit 监听还在，回调给出 pid', async () => {
+    const onExit = vi.fn();
+    const pid = await forwardCommand('sleep 0.4', task, 100, undefined, onExit);
+    expect(typeof pid).toBe('number');
+    expect(onExit).not.toHaveBeenCalled();
+    for (let i = 0; i < 50 && !onExit.mock.calls.length; i++) await new Promise((r) => setTimeout(r, 50));
+    expect(onExit).toHaveBeenCalledWith(pid);
+  });
 });
 
 describe('agent config', () => {
