@@ -257,6 +257,15 @@ describe('prd-0192: agent start / end with display numbers, source SKILL and the
     expect(r.stdout).toContain('已开始 #41-5《信号统一处理》');
     expect(sessions().read('aaaaaaaaaa')).toMatchObject({ taskId: 165, displayNo: '41-5' });
   });
+  it('L3 SKILL 来源的 client.rulesVersion 是已安装 skill 的版本（start 与 end）', async () => {
+    const dir = path.join(tmpHome, '.claude', 'skills', 'good7ob-task-sync');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: good7ob-task-sync\nversion: 3\n---\n\nbody\n');
+    const a = await runCli(registerAgentCommands, ['agent', 'start', '2857', '--session', SID], ok(started));
+    expect(a.http.post).toHaveBeenCalledWith('/progress/tasks/2857/agent-exec/start', expect.objectContaining({ client: { cliVersion: CLI_VERSION, rulesVersion: 3 } }));
+    const b = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID], ok({ taskId: 2857, endReason: 'END' }));
+    expect(b.http.post).toHaveBeenCalledWith('/progress/tasks/2857/agent-exec/end', expect.objectContaining({ client: { cliVersion: CLI_VERSION, rulesVersion: 3 } }));
+  });
   it('#41-5 写法同样按显示号', async () => {
     process.env.GOOD7OB_PROJECT_ID = '1';
     const r = await runCli(registerAgentCommands, ['agent', 'start', '#41-5', '--session', SID], (m) => (m === 'get' ? ok({ id: 165, name: 'n', projectId: 1 }) : ok(started)));

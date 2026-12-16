@@ -8,6 +8,7 @@
 
 import { Command } from 'commander';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import apiClient from '../../services/ApiClient';
 import configService from '../../services/ConfigService';
@@ -61,6 +62,7 @@ import { registerHooksCommands } from './hooks';
 import { reportSlotStep, slotHoldsStep } from './slotStep';
 import { createLeaseRenewer } from './leaseRenew';
 import { SessionStateStore } from './hook/sessionState';
+import { installedSkillVersion } from './hook/versionCheck';
 import { describeResolved, resolveTaskRefForSync } from '../pm/task/ref';
 import { session10Of } from '../../services/session';
 import { clientInfo, describeSignal } from '../../services/taskSync';
@@ -112,9 +114,10 @@ async function resolveExecTask(ref: string): Promise<{ id: number; ref: string; 
   return { id: parseId(resolved.id, 'task'), ref: raw, displayNo };
 }
 
+// the rules version a SKILL call follows is the installed skill's (project first, then user), as in the hook
 const skillExtra = (ref: string): SignalExtra => ({
   trigger: { type: 'MANUAL_CMD', idSource: 'EXPLICIT', ref },
-  client: clientInfo(CLI_VERSION, null),
+  client: clientInfo(CLI_VERSION, installedSkillVersion(process.cwd(), os.homedir())),
 });
 
 /** signal.outcome IGNORED (e.g. NO_PERMISSION / SEAT): the call went through but nothing changed → exit 1. */
