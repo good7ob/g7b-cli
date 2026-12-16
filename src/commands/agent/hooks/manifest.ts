@@ -12,6 +12,12 @@ export interface InstallManifest {
   version: 1;
   created: string[];
   agentsSep: Record<string, string>;
+  /** file → its text before the first install; uninstall writes it back when the result means the same (M5) */
+  original?: Record<string, string>;
+  /** settings file → managed events that were there before the first install (e.g. install-hook's Stop): kept (M5) */
+  keptEvents?: Record<string, string[]>;
+  /** repository root → good7ob.projectId before the first install that wrote it (null = none): restored (M5) */
+  projectMap?: Record<string, { prev: string | null }>;
 }
 
 const empty = (): InstallManifest => ({ version: 1, created: [], agentsSep: {} });
@@ -23,11 +29,16 @@ export class ManifestStore {
     try {
       const v = JSON.parse(fs.readFileSync(this.file, 'utf-8'));
       if (!v || typeof v !== 'object') return empty();
-      return {
+      const obj = (x: unknown) => (x && typeof x === 'object' && !Array.isArray(x) ? (x as Record<string, any>) : undefined);
+      const m: InstallManifest = {
         version: 1,
         created: Array.isArray(v.created) ? v.created.filter((x: unknown) => typeof x === 'string') : [],
-        agentsSep: v.agentsSep && typeof v.agentsSep === 'object' ? v.agentsSep : {},
+        agentsSep: obj(v.agentsSep) ?? {},
       };
+      if (obj(v.original)) m.original = obj(v.original);
+      if (obj(v.keptEvents)) m.keptEvents = obj(v.keptEvents);
+      if (obj(v.projectMap)) m.projectMap = obj(v.projectMap);
+      return m;
     } catch {
       return empty();
     }

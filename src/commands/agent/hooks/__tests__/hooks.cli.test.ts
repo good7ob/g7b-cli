@@ -53,6 +53,14 @@ describe('good7ob agent hooks', () => {
     expect(fs.existsSync(path.join(tmpHome, '.claude'))).toBe(false);
     expect(fs.existsSync(path.join(tmpHome, '.codex'))).toBe(false);
   });
+  it('M5 仓库已映射项目：install 不再提示未关联', async () => {
+    const { execFileSync } = await import('child_process');
+    execFileSync('git', ['init', '-q', tmpCwd]);
+    execFileSync('git', ['-C', tmpCwd, 'config', '--local', 'good7ob.projectId', '5']);
+    const r = await runCli(registerAgentCommands, ['agent', 'hooks', 'install']);
+    expect(r.stdout).toMatch(/仓库项目映射  无需改动  .*  项目 5/);
+    expect(r.stdout).not.toContain(UNLINKED_HINT);
+  });
   it('任一部件失败 → 退出 1，其余照做', async () => {
     fs.mkdirSync(path.join(tmpHome, '.claude'));
     fs.writeFileSync(path.join(tmpHome, '.claude/settings.json'), '{ broken');

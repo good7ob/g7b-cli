@@ -135,6 +135,48 @@ describe('installTaskSync', () => {
     installTaskSync(opts(), { ...realGitDeps, configuredProjectId: () => 3 });
     expect(gitProjectId(cwd)).toBe(3);
   });
+  it('M5 安装前就有的 Stop hook（install-hook 装的）：卸载时保留，settings 逐字节还原', () => {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    const original = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'good7ob agent report-usage --hook', timeout: 30 }] }] } }, null, 2) + '\n';
+    fs.writeFileSync(path.join(home, '.claude/settings.json'), original);
+    installTaskSync(opts(), deps);
+    expect(JSON.parse(read(home, '.claude/settings.json')).hooks.SessionStart).toBeDefined();
+    uninstallTaskSync(opts(), deps);
+    expect(read(home, '.claude/settings.json')).toBe(original);
+  });
+  it('M5 安装前就有 good7ob.projectId：install 显示「无需改动 项目 N」不提示未关联，卸载不删；--project 改了它则卸载时恢复原值', () => {
+    execFileSync('git', ['init', '-q', cwd]);
+    execFileSync('git', ['-C', cwd, 'config', '--local', 'good7ob.projectId', '5']);
+    const r = installTaskSync(opts(), realGitDeps);
+    expect(r.find((x) => x.part === 'project-map')).toMatchObject({ action: 'unchanged', version: '5' });
+    uninstallTaskSync(opts(), realGitDeps);
+    expect(gitProjectId(cwd)).toBe(5);
+    installTaskSync(opts({ projectId: 9 }), realGitDeps);
+    expect(gitProjectId(cwd)).toBe(9);
+    uninstallTaskSync(opts(), realGitDeps);
+    expect(gitProjectId(cwd)).toBe(5);
+  });
+  it('M5 原文格式特殊（单行 JSON、CRLF 的 AGENTS.md）：卸载后语义没变就写回原文，逐字节还原', () => {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    const settings = '{"model":"sonnet","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}';
+    fs.writeFileSync(path.join(home, '.claude/settings.json'), settings);
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    const agents = '# mine\r\n\r\nrules\r\n\n\n';
+    fs.writeFileSync(path.join(home, '.codex/AGENTS.md'), agents);
+    installTaskSync(opts(), deps);
+    uninstallTaskSync(opts(), deps);
+    expect(read(home, '.claude/settings.json')).toBe(settings);
+    expect(read(home, '.codex/AGENTS.md')).toBe(agents);
+  });
+  it('M5 安装后用户改了别的设置：不写回原文，只删我们的', () => {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude/settings.json'), '{"model":"sonnet"}');
+    installTaskSync(opts(), deps);
+    const f = path.join(home, '.claude/settings.json');
+    fs.writeFileSync(f, read(f).replace('"sonnet"', '"opus"'));
+    uninstallTaskSync(opts(), deps);
+    expect(JSON.parse(read(f))).toEqual({ model: 'opus' });
+  });
   it('--dry-run 什么都不写', () => {
     const r = installTaskSync(opts({ dryRun: true }), deps);
     expect(r.slice(0, 3).map((x) => x.action)).toEqual(['installed', 'installed', 'installed']);

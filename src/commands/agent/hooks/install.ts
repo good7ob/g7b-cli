@@ -128,6 +128,30 @@ function cleanupCreated(m: InstallManifest): void {
   }
 }
 
+/** Keeps the text a file had before our first install (later installs do not overwrite it). */
+function rememberOriginal(m: InstallManifest, file: string, raw: string | null): void {
+  if (raw == null) return;
+  m.original ??= {};
+  if (!(file in m.original)) m.original[file] = raw;
+}
+
+function forgetOriginal(m: InstallManifest, file: string): string | undefined {
+  const raw = m.original?.[file];
+  if (m.original) delete m.original[file];
+  return raw;
+}
+
+const sameJson = (raw: string, value: unknown): boolean => {
+  try {
+    return JSON.stringify(JSON.parse(raw)) === JSON.stringify(value);
+  } catch {
+    return false;
+  }
+};
+
+/** Text equality that ignores line endings and trailing blank lines (what removing our block may change). */
+const sameText = (a: string, b: string) => a.replace(/\r\n/g, '\n').replace(/\s+$/, '') === b.replace(/\r\n/g, '\n').replace(/\s+$/, '');
+
 // ---- parts -------------------------------------------------------------------------------------------------------
 
 function installClaude(o: HooksOptions, m: InstallManifest): PartResult {
@@ -135,8 +159,16 @@ function installClaude(o: HooksOptions, m: InstallManifest): PartResult {
   try {
     const cur = readSettings(file);
     const { settings, changed } = withManagedHooks(cur.value, o.cli, SESSION_EVENTS, o.scope);
+    if (!o.dryRun) {
+      // M5: what was ours before this install (install-hook's Stop) stays when uninstalling
+      m.keptEvents ??= {};
+      if (!(file in m.keptEvents)) m.keptEvents[file] = SESSION_EVENTS.filter((e) => hasManagedHooks(cur.value, o.cli, [e]));
+    }
     if (!changed && cur.exists) return { part: 'claude', path: file, action: 'unchanged' };
-    if (!o.dryRun) writeTracked(file, serializeLike(cur.raw, settings), m);
+    if (!o.dryRun) {
+      rememberOriginal(m, file, cur.raw);
+      writeTracked(file, serializeLike(cur.raw, settings), m);
+    }
     return { part: 'claude', path: file, action: cur.exists && hasAny(cur.value, o.cli) ? 'updated' : 'installed' };
   } catch (e) {
     return { part: 'claude', path: file, action: 'failed', note: msgOf(e) };
@@ -152,14 +184,18 @@ function uninstallClaude(o: HooksOptions, m: InstallManifest): PartResult {
   try {
     const cur = readSettings(file);
     if (!cur.exists) return { part: 'claude', path: file, action: 'absent' };
-    const { settings, changed } = withoutManagedHooks(cur.value, o.cli, SESSION_EVENTS);
+    const kept = m.keptEvents?.[file] ?? [];
+    const { settings, changed } = withoutManagedHooks(cur.value, o.cli, SESSION_EVENTS.filter((e) => !kept.includes(e)));
     if (!changed) return { part: 'claude', path: file, action: 'absent' };
     if (!o.dryRun) {
+      const original = forgetOriginal(m, file);
+      if (m.keptEvents) delete m.keptEvents[file];
       if (m.created.includes(file) && Object.keys(settings ?? {}).length === 0) {
         fs.rmSync(file, { force: true });
         forget(m, file);
       } else {
-        fs.writeFileSync(file, serializeLike(cur.raw, settings), 'utf-8');
+        // M5: unchanged in meaning → the original bytes (its own formatting), else our serialization
+        fs.writeFileSync(file, original != null && sameJson(original, settings) ? original : serializeLike(cur.raw, settings), 'utf-8');
       }
     }
     return { part: 'claude', path: file, action: 'removed' };
@@ -238,6 +274,7 @@ function installCodex(o: HooksOptions, m: InstallManifest): PartResult {
     const up = upsertAgentsBlock(cur ?? '', block);
     if (!up.changed && cur != null) return { part: 'codex', path: file, action: 'unchanged', version };
     if (!o.dryRun) {
+      if (!hadBlock) rememberOriginal(m, file, cur);
       writeTracked(file, up.content, m);
       // the separator is only ours when this install put the block in; replacing a block keeps the recorded one
       if (!hadBlock) m.agentsSep[file] = up.sepAdded;
@@ -256,11 +293,12 @@ function uninstallCodex(o: HooksOptions, m: InstallManifest): PartResult {
   if (!r.changed) return { part: 'codex', path: file, action: 'absent' };
   try {
     if (!o.dryRun) {
+      const original = forgetOriginal(m, file);
       if (m.created.includes(file) && r.content === '') {
         fs.rmSync(file, { force: true });
         forget(m, file);
       } else {
-        fs.writeFileSync(file, r.content, 'utf-8');
+        fs.writeFileSync(file, original != null && sameText(original, r.content) ? original : r.content, 'utf-8');
       }
       delete m.agentsSep[file];
     }
@@ -293,30 +331,41 @@ function mappedProject(o: HooksOptions, d: HooksDeps): string | undefined {
   return r.status === 0 ? r.stdout.trim() || undefined : undefined;
 }
 
-function installProjectMap(o: HooksOptions, d: HooksDeps): PartResult {
+function installProjectMap(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
   const root = repoRootOf(o, d);
   if (!root) return { part: 'project-map', path: o.cwd, action: 'skipped', note: '不是 git 仓库' };
+  const cur = mappedProject(o, d);
+  // M5: an existing mapping wins over the `pm project use` default; only --project changes it
+  if (o.projectId == null && cur) return { part: 'project-map', path: root, action: 'unchanged', version: cur };
   const projectId = o.projectId ?? d.configuredProjectId();
   if (projectId == null) return { part: 'project-map', path: root, action: 'skipped', note: '未指定项目' };
-  const cur = mappedProject(o, d);
   if (cur === String(projectId)) return { part: 'project-map', path: root, action: 'unchanged', version: projectId };
   if (!o.dryRun) {
     const r = d.git(['config', '--local', 'good7ob.projectId', String(projectId)], o.cwd);
     if (r.status !== 0) return { part: 'project-map', path: root, action: 'failed', note: 'git config 失败' };
+    m.projectMap ??= {};
+    if (!(root in m.projectMap)) m.projectMap[root] = { prev: cur ?? null };
   }
   return { part: 'project-map', path: root, action: cur ? 'updated' : 'installed', version: projectId };
 }
 
-function uninstallProjectMap(o: HooksOptions, d: HooksDeps): PartResult {
+function uninstallProjectMap(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
   const root = repoRootOf(o, d);
   if (!root) return { part: 'project-map', path: o.cwd, action: 'skipped', note: '不是 git 仓库' };
   const cur = mappedProject(o, d);
   if (!cur) return { part: 'project-map', path: root, action: 'absent' };
+  const rec = m.projectMap?.[root];
+  // M5: a mapping this tool did not write stays
+  if (!rec) return { part: 'project-map', path: root, action: 'skipped', note: '安装前已有，保留', version: cur };
   if (!o.dryRun) {
-    const r = d.git(['config', '--local', '--unset', 'good7ob.projectId'], o.cwd);
-    if (r.status !== 0) return { part: 'project-map', path: root, action: 'failed', note: 'git config --unset 失败' };
+    const args = rec.prev != null ? ['config', '--local', 'good7ob.projectId', rec.prev] : ['config', '--local', '--unset', 'good7ob.projectId'];
+    const r = d.git(args, o.cwd);
+    if (r.status !== 0) return { part: 'project-map', path: root, action: 'failed', note: 'git config 失败' };
+    delete m.projectMap![root];
   }
-  return { part: 'project-map', path: root, action: 'removed', version: cur };
+  return rec.prev != null
+    ? { part: 'project-map', path: root, action: 'updated', version: rec.prev, note: `恢复为安装前的项目 ${rec.prev}` }
+    : { part: 'project-map', path: root, action: 'removed', version: cur };
 }
 
 function statusProjectMap(o: HooksOptions, d: HooksDeps): PartResult {
@@ -347,7 +396,7 @@ export function installTaskSync(o: HooksOptions, d: HooksDeps = realHooksDeps())
     if (o.claude) r.push(installClaude(o, m));
     if (o.skill) r.push(installSkill(o, m));
     if (o.codex) r.push(installCodex(o, m));
-    r.push(installProjectMap(o, d));
+    r.push(installProjectMap(o, d, m));
     return r;
   });
 }
@@ -358,7 +407,7 @@ export function uninstallTaskSync(o: HooksOptions, d: HooksDeps = realHooksDeps(
     if (o.claude) r.push(uninstallClaude(o, m));
     if (o.skill) r.push(uninstallSkill(o, m));
     if (o.codex) r.push(uninstallCodex(o, m));
-    r.push(uninstallProjectMap(o, d));
+    r.push(uninstallProjectMap(o, d, m));
     if (!o.dryRun) cleanupCreated(m);
     return r;
   });
