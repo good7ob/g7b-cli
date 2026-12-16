@@ -30,4 +30,15 @@ describe('AGENTS.md block (TS-29)', () => {
     }
     expect(removeAgentsBlock('# x\n', '\n')).toEqual({ content: '# x\n', changed: false });
   });
+  it('L4 卸载后不多留换行：区块后只剩空白行也一并去掉', () => {
+    const up = upsertAgentsBlock('# 我的规则\n', block);
+    expect(removeAgentsBlock(`${up.content}\n\n`, up.sepAdded).content).toBe('# 我的规则\n');
+  });
+  it('L4 区块后又被加了内容：安装时加的空行也去掉', () => {
+    const up = upsertAgentsBlock('# 我的规则\n', block);
+    expect(removeAgentsBlock(`${up.content}## 后来加的\n`, up.sepAdded).content).toBe('# 我的规则\n## 后来加的\n');
+  });
+  it('L4 不是我们加在中间的区块：前后两行照旧连着，不粘成一行', () => {
+    expect(removeAgentsBlock(`top\n${block}bottom\n`, '\n').content).toBe('top\nbottom\n');
+  });
 });

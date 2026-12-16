@@ -29,13 +29,21 @@ export function upsertAgentsBlock(content: string, block: string): { content: st
   return { content: `${cur}${sepAdded}${block}`, sepAdded, changed: true };
 }
 
-/** Removes our block and the separator the install put in front of it (default '\n'). */
+/**
+ * Removes our block and the separator the install put in front of it (default '\n'), leaving no extra blank line:
+ * blank lines that only follow the block go too, and with text after it the separator is dropped as long as the
+ * two sides still meet on a line break (a block that sat between two lines never glues them into one).
+ */
 export function removeAgentsBlock(content: string, sepAdded: string = '\n'): { content: string; changed: boolean } {
   const cur = content ?? '';
   const m = BLOCK.exec(cur);
   if (!m) return { content: cur, changed: false };
   let before = cur.slice(0, m.index);
-  const after = cur.slice(m.index + m[0].length);
-  if (!after && sepAdded && before.endsWith(sepAdded)) before = before.slice(0, before.length - sepAdded.length);
+  let after = cur.slice(m.index + m[0].length);
+  if (/^\s*$/.test(after)) after = '';
+  if (sepAdded && before.endsWith(sepAdded)) {
+    const cut = before.slice(0, before.length - sepAdded.length);
+    if (!after || cut === '' || cut.endsWith('\n')) before = cut;
+  }
   return { content: before + after, changed: true };
 }
