@@ -52,16 +52,16 @@ export function describePart(r: PartResult): string {
 
 const toJson = (rows: PartResult[]) => rows.map((r) => ({ part: r.part, path: r.path, action: r.action, version: r.version }));
 
-/** rulesVersion of the platform, quietly (no ApiClient: it prints and exits on 401 / 426); null = unreachable. */
-async function platformRulesVersion(): Promise<number | null> {
+/** rulesVersion of the platform as shown by status, quietly (no ApiClient: it prints and exits on 401 / 426). */
+async function platformRulesText(): Promise<string> {
   const budget = createBudget({ deadlineMs: 3000 });
   try {
     const http = createHookHttp();
-    if (!http.hasKey()) return null;
+    if (!http.hasKey()) return '未知（未登录）';
     const rules = await http.get(RULES_PATH, {}, budget);
-    return typeof rules?.rulesVersion === 'number' ? rules.rulesVersion : null;
+    return typeof rules?.rulesVersion === 'number' ? String(rules.rulesVersion) : '未知（平台不可达）';
   } catch {
-    return null;
+    return '未知（平台不可达）';
   } finally {
     budget.dispose();
   }
@@ -120,7 +120,6 @@ export function registerHooksCommands(agent: Command, deps: () => HooksDeps = re
       }
       if (opts.json) return console.log(JSON.stringify(toJson(rows), null, 2));
       rows.forEach((r) => console.log(describePart(r)));
-      const rules = await platformRulesVersion();
-      console.log(`CLI 版本: ${CLI_VERSION}  平台规则版本: ${rules ?? '未知（平台不可达）'}`);
+      console.log(`CLI 版本: ${CLI_VERSION}  平台规则版本: ${await platformRulesText()}`);
     });
 }

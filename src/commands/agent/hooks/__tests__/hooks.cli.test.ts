@@ -47,7 +47,7 @@ describe('good7ob agent hooks', () => {
     const s = await runCli(registerAgentCommands, ['agent', 'hooks', 'status']);
     expect(s.stdout).toContain('已安装');
     expect(s.stdout).toMatch(/CLI 版本: \d+\.\d+\.\d+/);
-    expect(s.stdout).toContain('规则版本');
+    expect(s.stdout).toContain('平台规则版本: 未知（未登录）'); // no key in this home: not "unreachable"
     const u = await runCli(registerAgentCommands, ['agent', 'hooks', 'uninstall']);
     expect(u.stdout).toContain('已删除');
     expect(fs.existsSync(path.join(tmpHome, '.claude'))).toBe(false);
