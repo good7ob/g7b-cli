@@ -32,6 +32,7 @@
 - [org ai-employee — AI 员工 Key 与档案](#org-ai-employee--ai-员工-key-与档案)
 - [heartbeat — 本地 Agent 在线心跳](#heartbeat--本地-agent-在线心跳)
 - [run — 自动化运行与步骤回报](#run--自动化运行与步骤回报)
+- [agent hooks — 任务状态同步](#agent-hooks--任务状态同步)
 - [worktree — 本机 worktree 占用登记](#worktree--本机-worktree-占用登记)
 - [test-run — 测试运行上传](#test-run--测试运行上传)
 - [uc — 用户用例](#uc--用户用例)
@@ -1518,9 +1519,26 @@ prd-0137（想法 #188，任务 #2226），后端 #992：`/api/v1/orgs/{orgId}/r
 **与既有命令的衔接**
 
 - `agent done <taskId>`：槽是该任务且带 `stepId` 时改为 `run step done`（可带 `--summary` / `--pr`），不再 `PUT /progress/tasks/{id}`（任务状态由运行引擎推进；`--status` 此时不使用并提示）；`--no-step` 保留旧路径（后端按任务状态兜底推进步骤）。回报失败时不清槽。
+- `agent end <task> --done [--summary] / --blocked <原因>`（prd-0192 DD13）：槽持有该任务的步骤时先回报步骤（`--done` → `run step done`，`--blocked` → `run step fail` `BLOCKED`，原因作说明），再发不带结果的 `agent-exec/end` 释放占用；回报失败退出 1，不发 end。槽里没有步骤时照旧发带结果的 end，并清空同一任务的工作槽。Runner 默认提示词改用 `agent end`。
 - `log save`：新增 `--run-id / --step-id / --node-code`；都不给时，若槽带步骤且 `--task-id` 未给或等于槽里的任务，自动带上槽里的 `runId / stepId / nodeCode`（未给 `--task-id` 时同时带 `taskId`），stderr 提示；`--no-run-link` 关闭。后端校验步骤属于该任务（否则 `1001`）。
 
 **错误码**：`2718` 步骤回报只接受 AI 员工 Key；`2000 STEP_NOT_HELD` 步骤不是本员工持有（已改派 / 租约收回，提示 `agent reset --keep-runner`）；`2000 RUN_NOT_VISIBLE` 无权查看；`2719` 步骤结束超过 10 分钟；`2722` 单步日志超过 50 MB；`2703` AI 员工 Key 不能操作运行；`2723` version 冲突；`2720 / 2721` 不能重跑 / 达到重试上限；`2725` 只有已暂停的运行可放弃；`2727` 产物类型不在闭集。
+
+## agent hooks — 任务状态同步
+
+prd-0192（arc-0008 / api-0004 §6.6）：AI 会话开工、续期、结束时自动给平台任务发信号。
+
+| 命令 | 说明 |
+|---|---|
+| `agent hooks install [--scope user\|project] [--no-claude] [--no-codex] [--no-skill] [--project <id>] [--cli <name>] [--dry-run] [--json]` | 安装四个部件：`claude`（settings.json 的 `SessionStart` / `UserPromptSubmit` / `SessionEnd` hook，timeout 5，加上用量 `Stop` hook，timeout 30）、`skill`（`.claude/skills/good7ob-task-sync/SKILL.md`）、`codex`（`AGENTS.md` 区块 `<!-- good7ob:task-sync:begin v1 -->`）、`project-map`（`git config --local good7ob.projectId`）。user 级写 `~/.claude`、`~/.codex/AGENTS.md`，project 级写 `./.claude`、`./AGENTS.md`，会话 hook 命令带 ` --scope project`。幂等；别人的 hook 保持原值和顺序；settings 不是合法 JSON 时该部件失败、文件不动，其余照装，退出 1。每个部件一行 `<部件>  <动作>  <路径>`；`--json` 为 `[{part, path, action, version}]`。user 级且仓库未关联时末尾提示如何关联 |
+| `agent hooks uninstall [同上]` | 只删安装加上的内容；安装时新建的文件和目录一并删除（清单 `<dataDir>/task-sync/install-manifest.json`），原有文件逐字节还原 |
+| `agent hooks status [--scope] [--json]` | 每个部件 已安装 / 未装 / 版本落后；末行 CLI 版本与平台规则版本（`GET /progress/task-sync/rules`，3 秒，不可达写「未知（平台不可达）」） |
+| `agent hook session-start \| prompt \| session-end [--scope user\|project]` | Claude Code 调用，stdin 为其 JSON。总预算 3 秒（自进程启动 2.8 秒），永远退出 0，没有 Key 直接退出。任务号：env `GOOD7OB_TASK_ID` → 提示词（`#41-5` 显示号、链接 `taskId=`，仅 prompt）→ 分支名；多个任务时提示确认。开始 / 续期 `POST /progress/tasks/{id}/agent-exec/start` `{sessionId: <前 10 位>, source: HOOK, trigger, client}`；session-end 发不带结果的 end。user 级只在已关联仓库发信号，未关联时不调任何接口，同一仓库一天最多提示一次。会话状态 `<dataDir>/task-sync/sessions/<session10>.json`（与 `agent start / end` 共用），日志 `<dataDir>/task-sync/hook.log`（不记提示词和 Key，1 MB 滚动）；session-start 比对平台规则版本（缓存 24 小时），过低时提示升级 |
+| `agent install-hook` | 兼容别名：只装 `Stop` hook，并提示「已并入 good7ob agent hooks install」 |
+
+`agent start / end <task>`：`<task>` 接受内部 id 与显示号（`41-5` / `#41-5`，作用域 `git config good7ob.projectId` → `GOOD7OB_PROJECT_ID` → `pm project use` → 组织，没有作用域时不发请求）；请求体加 `source: SKILL`、`trigger {type: MANUAL_CMD, idSource: EXPLICIT, ref}`、`client`；响应里的 `signal` 打印一行，`IGNORED`（如无编辑权限、非开发席位）退出 1；HTTP 403 `SEAT_PERMISSION_DENIED` 说明是席位问题。
+
+Runner：注册过的 Runner 领取时带 `sessionId=rnr<runnerId>t<taskId>`，槽位记下会话号；转交的子进程有 `GOOD7OB_TASK_ID` 与 `G7B_SESSION_ID`；`agent listen` 在工作槽忙时每 20 分钟随心跳续期一次（`source: SKILL`，失败只记日志）。`setup` 在 MCP 之后把 hooks 装进配置档 work 目录（`--scope project`，`--no-hooks` 跳过，失败只警告）；`whoami` 在未安装时末尾提示一行（`--json` 不提示）。
 
 ## worktree — 本机 worktree 占用登记
 
