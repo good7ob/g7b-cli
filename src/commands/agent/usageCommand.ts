@@ -13,9 +13,10 @@ import * as path from 'path';
 import apiClient from '../../services/ApiClient';
 import { describeError, InputError, parseId } from '../../utils/cliHelpers';
 import { buildEffortBody } from '../pm/task/time';
+import { withManagedHooks } from './hooks/settingsHooks';
 import { AgentStateStore } from './state';
 import {
-  findLatestTranscript, parseTranscript, toEffortOptions, traceTasks, UsageMemo, UsageTarget, usageSessionKey, withStopHook,
+  findLatestTranscript, parseTranscript, toEffortOptions, traceTasks, UsageMemo, UsageTarget, usageSessionKey,
 } from './usage';
 
 const readStdin = (): string => {
@@ -125,7 +126,7 @@ export function registerUsageCommands(agent: Command) {
             throw new Error(`${file} 不是合法 JSON，未修改: ${(e as Error).message}`);
           }
         }
-        const { settings, changed } = withStopHook(current, command);
+        const { settings, changed } = withManagedHooks(current, opts.cli, ['Stop']);
         if (!changed) return void console.log(`✓ 已安装，无需改动（${file}）`);
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n', 'utf-8');
