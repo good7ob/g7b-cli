@@ -33,9 +33,14 @@ afterAll(() => {
   server.closeAllConnections?.();
   server.close();
 });
+let finish: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
   tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-cli-'));
   (globalThis as { __agentTestHome?: string }).__agentTestHome = tmpHome;
+  // the real finish writes stdout and exits the process; here it only prints
+  finish = vi.spyOn(hookIo, 'finish').mockImplementation((out: string) => {
+    if (out) console.log(out);
+  });
 });
 afterEach(() => {
   if (savedProfile === undefined) delete process.env.GOOD7OB_PROFILE;
@@ -139,6 +144,26 @@ describe('good7ob agent hook (command level)', () => {
     await runCli(registerWith(() => d), ['agent', 'hook', 'session-end'], ok(null));
     expect(logOf('.good7ob-profiles', 'dev')).toMatch(/session-end task=- outcome=- /);
     expect(fs.existsSync(path.join(tmpHome, '.good7ob', 'task-sync', 'hook.log'))).toBe(false);
+  });
+  it('H1 每条路径最后都经 hookIo.finish 收尾一次（写完 stdout 立刻 exit 0，不等挂着的 DNS 解析）', async () => {
+    stdin('{"session_id":"s1"}');
+    await runCli(registerWith(() => depsWith({ hasKey: () => false, get: vi.fn(), post: vi.fn() })), ['agent', 'hook', 'session-start'], ok(null));
+    expect(finish).toHaveBeenCalledTimes(1);
+    expect(finish).toHaveBeenLastCalledWith('');
+    stdin('{"session_id":"s1","prompt":"开始做 #41-5"}');
+    const d = depsWith({
+      hasKey: () => true,
+      get: vi.fn().mockResolvedValue({ id: 165, taskNo: '41-5' }),
+      post: vi.fn().mockResolvedValue({ signal: { taskId: 165, taskNo: '41-5', source: 'HOOK', outcome: 'ADVANCED', message: 'ok' } }),
+    });
+    await runCli(registerWith(() => d), ['agent', 'hook', 'prompt'], ok(null));
+    expect(finish).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(finish.mock.calls[1][0] as string).hookSpecificOutput.hookEventName).toBe('UserPromptSubmit');
+    d.gitProjectId = () => {
+      throw new Error('boom');
+    };
+    await runCli(registerWith(() => d), ['agent', 'hook', 'prompt'], ok(null));
+    expect(finish).toHaveBeenCalledTimes(3);
   });
   it('--scope project 传给 deps 工厂；缺省为 user', async () => {
     stdin('{}');

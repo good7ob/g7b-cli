@@ -30,8 +30,17 @@ export function readHookStdin(): string {
   }
 }
 
-/** Indirection so command-level tests can feed stdin. */
-export const hookIo = { readStdin: (): string => readHookStdin() };
+/**
+ * Indirection so command-level tests can feed stdin and keep the process. `finish` writes the hook JSON and exits 0
+ * once it is flushed: a DNS lookup cannot be cancelled (getaddrinfo runs on the libuv pool), so waiting for the event
+ * loop to drain could keep the hook alive past Claude Code's 5-second limit although our budget ended at 2.8 s.
+ */
+export const hookIo = {
+  readStdin: (): string => readHookStdin(),
+  finish: (out: string): void => {
+    process.stdout.write(out ? `${out}\n` : '', () => process.exit(0));
+  },
+};
 
 export function parseScope(raw: unknown): HookScope {
   return raw === 'project' ? 'project' : 'user';
@@ -82,6 +91,7 @@ export async function runHook(event: keyof typeof HANDLERS, scope: HookScope, fa
   const t0 = Date.now();
   let d: HookDeps | undefined;
   let entry: { taskId?: number | null; outcome?: string; err?: string } = {};
+  let out = '';
   try {
     d = factory(event, scope);
     if (!d.http.hasKey()) return; // not logged in: no request, nothing to say
@@ -97,18 +107,20 @@ export async function runHook(event: keyof typeof HANDLERS, scope: HookScope, fa
     const h = HANDLERS[event];
     const o = await h.run(input, d);
     entry = { taskId: o.taskId, outcome: o.outcome, err: o.err };
-    if (h.name !== 'SessionEnd') {
-      const out = renderHookStdout(h.name, o.additionalContext);
-      if (out) console.log(out);
-    }
+    if (h.name !== 'SessionEnd') out = renderHookStdout(h.name, o.additionalContext);
   } catch (e) {
     entry = { ...entry, err: e instanceof Error ? e.message : String(e) };
   } finally {
     if (d?.http.hasKey?.() !== false) {
       appendHookLog({ event, taskId: entry.taskId, outcome: entry.outcome, ms: d ? d.budget.elapsedMs() : Date.now() - t0, err: entry.err });
     }
-    d?.budget.dispose();
+    try {
+      d?.budget.dispose();
+    } catch {
+      /* exiting anyway */
+    }
     process.exitCode = 0;
+    hookIo.finish(out);
   }
 }
 
