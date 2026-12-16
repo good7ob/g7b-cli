@@ -10,6 +10,7 @@ import configService from './ConfigService';
 import { USER_AGENT, upgradeNotice } from './version';
 import { SESSION_HEADER, sessionHeaderValue } from './session';
 import { longSafeTransformResponse } from '../utils/longSafeJson';
+import type { SignalResult } from './taskSync';
 
 /** Backend common/util/ApiTimes.HEADER / EPOCH_MS. */
 export const TIME_FORMAT_HEADER = 'X-Time-Format';
@@ -24,6 +25,12 @@ interface ApiResponse<T> {
     page: number;
     limit: number;
   };
+}
+
+/** `data`, plus the task results the platform operations answer next to it (api-0004 §6.4); no `taskSync` = none sent. */
+export interface EnvelopeResult<T = any> {
+  data: T;
+  taskSync?: SignalResult[];
 }
 
 /** One part of ApiClient.uploadMultipart: a file (`filePath`), a JSON body (`json`) or a plain field (`value`). */
@@ -156,12 +163,17 @@ export class ApiClient {
    * Make POST request
    */
   async post<T = any>(url: string, data?: any, config?: AxiosRequestConfig): Promise<any> {
+    return (await this.postEnvelope<T>(url, data, config)).data;
+  }
+
+  /** `post` that keeps the `taskSync` next to `data`. */
+  async postEnvelope<T = any>(url: string, data?: any, config?: AxiosRequestConfig): Promise<EnvelopeResult> {
     try {
       // `config` (e.g. a longer timeout for AI calls) is forwarded only when given
       const response = config
         ? await this.instance.post<ApiResponse<T>>(url, data, config)
         : await this.instance.post<ApiResponse<T>>(url, data);
-      return this.unwrap(response.data);
+      return this.envelope(response.data);
     } catch (error) {
       throw this.handleError(error);
     }
@@ -262,6 +274,11 @@ export class ApiClient {
    * Unlike uploadFile the envelope goes through unwrap, so business errors surface.
    */
   async uploadFiles(url: string, filePaths: string[], fieldName: string, fields?: Record<string, string>, extraFiles?: Record<string, string>): Promise<any> {
+    return (await this.uploadFilesEnvelope(url, filePaths, fieldName, fields, extraFiles)).data;
+  }
+
+  /** `uploadFiles` that keeps the `taskSync` next to `data`. */
+  async uploadFilesEnvelope(url: string, filePaths: string[], fieldName: string, fields?: Record<string, string>, extraFiles?: Record<string, string>): Promise<EnvelopeResult> {
     try {
       const FormDataLibrary = require('form-data');
       const formData = new FormDataLibrary();
@@ -275,7 +292,7 @@ export class ApiClient {
         maxBodyLength: Infinity,
         maxContentLength: Infinity,
       });
-      return this.unwrap(response.data);
+      return this.envelope(response.data);
     } catch (error) {
       throw this.handleError(error);
     }
@@ -365,6 +382,11 @@ export class ApiClient {
       throw err;
     }
     return body?.data;
+  }
+
+  private envelope(body: any): EnvelopeResult {
+    const data = this.unwrap(body);
+    return { data, taskSync: Array.isArray(body?.taskSync) ? body.taskSync : undefined };
   }
 
   private handleError(error: any): Error {
