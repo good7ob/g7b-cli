@@ -331,6 +331,20 @@ describe('git 部件：不冲掉别人的 hook', () => {
     expect(ours()).toEqual([]);
     expect(push(LINE)).toMatchObject({ status: 0, stderr: '' });
   });
+  it('pre-commit 下面已有自己的 hook（pre-push.legacy）：不再套一层（pre-commit 重装会覆盖它），片段加进那个 hook', () => {
+    writeHook(hook(), NO_MAIN);
+    installPreCommit('v1');
+    const before = snapshot();
+    const skip = { action: 'skipped', path: hook('pre-push.legacy'), snippet: manualSnippet('good7ob') };
+    expect(install()).toMatchObject(skip);
+    expect(status()).toMatchObject(skip);
+    expect(uninstall().action).toBe('absent');
+    expect(snapshot()).toEqual(before);
+    writeHook(hook('pre-push.legacy'), `#!/bin/sh\ntrue\n${manualSnippet('good7ob')}`);
+    expect(install().action).toBe('unchanged');
+    expect(push(LINE).status).toBe(0);
+    expect(stubSaw()).toContain(LINE);
+  });
   it('pre-push.legacy 里是我们的脚本，但现在的 pre-push 不是 pre-commit 的：卸载只删它，原 hook 的备份留着并说明', () => {
     writeHook(hook(), NO_MAIN);
     install();

@@ -209,6 +209,16 @@ function dropStrayLegacy(dir: string): void {
 
 const EDITED = (file: string) => `${file} 里有本工具的脚本，但内容被改过，不动；不再需要时请手动处理`;
 
+/**
+ * pre-commit runs somebody's own hook from pre-push.legacy. With our script at pre-push, its next install would move
+ * ours there, over that hook; so ours stays out, and the snippet goes into that hook.
+ */
+function ownHookUnderPreCommit(dir: string): string | undefined {
+  const legacy = path.join(dir, LEGACY);
+  return byPreCommit(path.join(dir, HOOK)) && ownerOf(legacy).owner === 'foreign' ? legacy : undefined;
+}
+const WOULD_LOSE = '现在的 pre-push 是 pre-commit 的，它还会运行你自己的 pre-push.legacy；再装一层，重装 pre-commit 时会把它覆盖';
+
 export function installGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
   // 12-16 decision: repositories the runner works in get no git hook (claim, session hooks and `agent end` cover them)
   if (o.runnerWorkDir) return { part: 'git', path: o.cwd, action: 'skipped', note: 'Runner 工作目录不装 git hook' };
@@ -237,6 +247,8 @@ export function installGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest
       if (exists(prev)) {
         return { part: 'git', path: file, action: 'skipped', note: `pre-push 已被别的工具改写，而 ${prev} 里还有更早的 hook，不覆盖；请合并后重新安装` };
       }
+      const own = ownHookUnderPreCommit(at.dir);
+      if (own) return byHand(adviceFor(at.root, own, o.cli), WOULD_LOSE, 'unchanged');
       if (!renamable(file)) return byHand(advice, MAY_BREAK, 'unchanged');
     }
     if (!o.dryRun) {
@@ -295,6 +307,8 @@ export function statusGitHook(o: HooksOptions, d: HooksDeps): PartResult {
   const file = chainedLegacy(at.dir) ?? path.join(at.dir, HOOK);
   const { owner, text } = ownerOf(file);
   if (owner === 'ours') return { part: 'git', path: file, action: text === prePushScript(o.cli) ? 'installed' : 'outdated', version: versionOf(text) };
+  const own = ownHookUnderPreCommit(at.dir);
+  if (own) return byHand(adviceFor(at.root, own, o.cli), WOULD_LOSE, 'installed');
   if (owner === 'foreign' && (advice.added || !renamable(file))) return byHand(advice, MAY_BREAK, 'installed');
   return { part: 'git', path: file, action: owner === 'edited' ? 'outdated' : 'absent', note: owner === 'edited' ? '内容被改过' : undefined };
 }
