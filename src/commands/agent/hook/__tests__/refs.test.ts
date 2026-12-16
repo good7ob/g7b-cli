@@ -31,6 +31,14 @@ describe('refsFromPrompt', () => {
     expect(refsFromPrompt('#1. 先做这个\n#2. 再做那个')).toEqual([]);
     expect(refsFromPrompt('#41-5. 这个')).toMatchObject([{ no: '41-5' }]);
   });
+  it('N3 只有行首的列表编号不算：句末的 #3213. 照样识别', () => {
+    expect(refsFromPrompt('请做 #3213.')).toMatchObject([{ no: '3213', raw: '#3213' }]);
+    expect(refsFromPrompt('说明：\n  #3. 缩进的列表项\n#4.\n然后做 #41-5')).toMatchObject([{ no: '41-5' }]);
+    expect(refsFromPrompt('列表\n#3. 第三项，顺便看下 #7.').map(refKey)).toEqual(['no:7']);
+  });
+  it('N3 # 前是 issues / PR: / MR: 的也不算', () => {
+    expect(refsFromPrompt('参考 issues #7、Issues#8、PR: #9、MR:#10、pr : #11')).toEqual([]);
+  });
   it('stripCode 去掉代码块（含未闭合的）与行内代码', () => {
     expect(stripCode('a `b` c ```\nd')).not.toMatch(/b|d/);
   });
@@ -48,8 +56,11 @@ describe('refsFromBranch', () => {
   it('形如日期的段不算（12-16 审查修正，与后端 #20 一致）', () => {
     expect(refsFromBranch('release/2026-12')).toEqual([]);
     expect(refsFromBranch('hotfix/2026-12-16')).toEqual([]);
-    expect(refsFromBranch('release/2026-1_x')).toEqual([]);
+    expect(refsFromBranch('release/2026-01_x')).toEqual([]);
     expect(refsFromBranch('2026-12')).toEqual([]);
+    // N3: the month needs two digits; a one-digit one is a display number (task 2015, child 3)
+    expect(refsFromBranch('feat/2015-3-fix')).toMatchObject([{ kind: 'no', no: '2015-3' }]);
+    expect(refsFromBranch('feat/2001-1')).toMatchObject([{ kind: 'no', no: '2001-1' }]);
     // not a month / not a 19xx–20xx year: still a display number
     expect(refsFromBranch('feat/2026-13')).toMatchObject([{ kind: 'no', no: '2026-13' }]);
     expect(refsFromBranch('feat/1999-0')).toMatchObject([{ kind: 'no', no: '1999-0' }]);

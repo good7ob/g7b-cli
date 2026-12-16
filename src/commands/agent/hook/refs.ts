@@ -15,17 +15,19 @@ export type RefPick = { status: 'one'; ref: TaskRef } | { status: 'many'; refs: 
 const FENCE = /```[\s\S]*?(?:```|$)/g;
 const INLINE = /`[^`\n]*`/g;
 const LINK = /\/project-management\/detail\/\d+\?(?:[^\s#]*&)?taskId=(\d{1,18})(?!\d)/g;
-// arc-0008 §8.2: not after a letter, digit, `/` or `#` (backend#1638, PR#12, a/#3), nor after `PR` / `MR` / `issue`
-// and spaces (PR #12). No leading 0 (#041, #41-05); a bare number has at most 5 digits (#123456 is no task number)
-// and is not a list item (#1.). Groups: 1-2 = `N-M`, 3 = bare `N`.
-const HASH = /(?<![\w/#])(?<!\b(?:pr|mr|issue)\s*)#(?:([1-9]\d{0,8})-([1-9]\d{0,5})|([1-9]\d{0,4})(?!\.))(?![\d\w]|-\d)/gi;
+// arc-0008 §8.2: not after a letter, digit, `/` or `#` (backend#1638, PR#12, a/#3), nor after `PR` / `MR` / `issue(s)`
+// with an optional `:` and spaces (PR #12, PR: #12, issues #3). No leading 0 (#041, #41-05); a bare number has at
+// most 5 digits (#123456 is no task number). Groups: 1-2 = `N-M`, 3 = bare `N`.
+const HASH = /(?<![\w/#])(?<!\b(?:pr|mr|issues?)\s*:?\s*)#(?:([1-9]\d{0,8})-([1-9]\d{0,5})|([1-9]\d{0,4}))(?![\d\w]|-\d)/gi;
+// a list item at the start of a line (`#1. …`) names no task; `请做 #3213.` at the end of a sentence still does
+const LIST_ITEM = /^[ \t]*#\d+\.(?=\s|$)/gm;
 const ENV_ID = /^\d+$/;
 const ENV_NO = /^\d+-\d+$/;
 // last branch segment only (arc R1): `N-M` first (41-5-signal, 2026-12), else a leading number (83-sync, 165)
 const SEG_NO = /^(\d{1,9})-(\d{1,6})(?=[-_]|$)/;
 const SEG_ID = /^(\d{1,9})(?=[-_]|$)/;
 // a date-like segment (release/2026-12, hotfix/2026-12-16) names no task at all: no fallback to the bare number
-const SEG_DATE = /^(19|20)\d{2}-(0?[1-9]|1[0-2])(?=[-_]|$)/;
+const SEG_DATE = /^(19|20)\d{2}-(0[1-9]|1[0-2])(?=[-_]|$)/; // two-digit month: feat/2015-3-fix is task 2015-3
 // a rough "might carry a task number" for pre-push; the real parsing is the server's PullRequestTitleParser
 const MAYBE_SUBJECT = /g7b\s*#\d/i;
 
@@ -42,7 +44,8 @@ export function stripCode(text: string): string {
 }
 
 export function refsFromPrompt(prompt: string): TaskRef[] {
-  const text = stripCode(prompt ?? '');
+  // list markers become spaces of the same length, so the positions (and the order of the refs) stay
+  const text = stripCode(prompt ?? '').replace(LIST_ITEM, (m) => ' '.repeat(m.length));
   const found: { at: number; ref: TaskRef }[] = [];
   for (const m of text.matchAll(LINK)) {
     const raw = `taskId=${m[1]}`;
