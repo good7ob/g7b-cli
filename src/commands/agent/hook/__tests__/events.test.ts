@@ -218,6 +218,27 @@ describe('onSessionStart', () => {
     expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start', expect.objectContaining({ trigger: { type: 'SESSION', hookEvent: 'SessionStart' } }), d.budget);
     expect(o.additionalContext).toBeUndefined();
   });
+  it('H2 未关联仓库 + 有会话状态 + 续期被拒（IGNORED）：删状态后不再按分支开始，只给未关联提示', async () => {
+    const d = fakeDeps({ gitProject: undefined, branch: 'fix/123-typo' });
+    d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, source: 'HOOK', outcome: 'IGNORED', reason: 'STATUS_NOT_ALLOWED' } });
+    const o = await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(d.http.post).toHaveBeenCalledTimes(1);
+    expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start', expect.anything(), d.budget);
+    expect(d.http.post).not.toHaveBeenCalledWith('/progress/tasks/123/agent-exec/start', expect.anything(), expect.anything());
+    expect(d.store.read('s1')).toBeUndefined();
+    expect(o.outcome).toBe('UNLINKED');
+    expect(o.additionalContext).toContain(UNLINKED_HINT);
+  });
+  it('H2 prompt 同样：续期被拒后未关联仓库不发开始信号', async () => {
+    const d = fakeDeps({ gitProject: undefined, branch: 'fix/123-typo' });
+    d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, source: 'HOOK', outcome: 'IGNORED', reason: 'STATUS_NOT_ALLOWED' } });
+    const o = await onPrompt({ session_id: 's1', prompt: '继续 #41-6', cwd: '/r' }, d);
+    expect(d.http.post).toHaveBeenCalledTimes(1);
+    expect(d.http.get).not.toHaveBeenCalledWith('/progress/tasks/by-no', expect.anything(), expect.anything(), expect.anything());
+    expect(o.outcome).toBe('UNLINKED');
+  });
   it('session-start 清理 7 天前的状态文件', async () => {
     const d = fakeDeps({ branch: 'main' });
     d.store.write('old', { taskId: 1, displayNo: null, startedAt: 'x', renewedAt: 'x' });

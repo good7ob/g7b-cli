@@ -196,6 +196,11 @@ export async function onSessionStart(i: SessionStartInput, d: HookDeps): Promise
     // resume / compact: the session goes on with its task
     const r = await renew(held, sid, cwd, 'SessionStart', d);
     if (!r.dropped) return { ...r, additionalContext: join(notice) };
+    // the held task is gone: from here on this is an unheld session, so the link gate applies again
+    if (linkState(d.scope, d.env, d.gitProjectId(cwd)) === 'unlinked') {
+      const u = unlinked(cwd, d);
+      return { ...u, additionalContext: join(u.additionalContext, notice) };
+    }
   }
   const branch = d.gitBranch(cwd);
   const pick = pickTaskRef([refsFromEnv(d.env.GOOD7OB_TASK_ID), refsFromBranch(branch)]);
