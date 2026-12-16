@@ -178,16 +178,9 @@ export async function runRound(
 
   if (result.kind !== 'claimed' || !forward) return result;
   const slot = result.state;
+  let pid: number | undefined | void;
   try {
-    const pid = await forward(toForwardTask(slot));
-    if (typeof pid === 'number' && pid > 0) {
-      await store.withLock(async () => {
-        const cur = store.read();
-        if (cur.status !== 'idle' && cur.taskId === slot.taskId) store.write({ ...cur, childPid: pid });
-      });
-    }
-    log(`任务 #${slot.taskId} 已转交本机 agent`);
-    return result;
+    pid = await forward(toForwardTask(slot));
   } catch (e) {
     const error = msgOf(e);
     log(`任务 #${slot.taskId} 转交失败: ${error}`);
@@ -206,4 +199,17 @@ export async function runRound(
     });
     return { kind: 'forward_failed', state: IDLE, task: result.task, error };
   }
+  log(`任务 #${slot.taskId} 已转交本机 agent`);
+  if (typeof pid === 'number' && pid > 0) {
+    // N4: the hand-over worked; failing to note the pid only costs the renewer its liveness check, never the task
+    try {
+      await store.withLock(async () => {
+        const cur = store.read();
+        if (cur.status !== 'idle' && cur.taskId === slot.taskId) store.write({ ...cur, childPid: pid as number });
+      });
+    } catch (e) {
+      log(`任务 #${slot.taskId} 已转交，但记录子进程 pid ${pid} 失败（续期不做存活检查）: ${msgOf(e)}`);
+    }
+  }
+  return result;
 }

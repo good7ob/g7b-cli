@@ -209,5 +209,21 @@ describe('M4 转交给命令时把子进程 pid 记进工作槽', () => {
     await runRound({ ...b.deps, runnerId: 12 }, async () => undefined);
     expect((b.store.read() as any).childPid).toBeUndefined();
   });
+  it('N4 转交已成功、记 childPid 失败：只记日志，不退回任务，槽保持 busy', async () => {
+    const { store, api, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165 }) });
+    const log = vi.fn();
+    const real = store.withLock.bind(store);
+    let calls = 0;
+    vi.spyOn(store, 'withLock').mockImplementation(async (fn: any) => {
+      calls += 1;
+      if (calls === 2) throw new Error('lock timeout');
+      return real(fn);
+    });
+    const r = await runRound({ ...deps, runnerId: 12, leaseSession: true, log }, async () => 4242);
+    expect(r.kind).toBe('claimed');
+    expect(api.post).not.toHaveBeenCalledWith(expect.stringContaining('/release'), expect.anything());
+    expect(store.read()).toMatchObject({ status: 'busy', taskId: 165 });
+    expect(log.mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/记录子进程 pid 4242 失败.*lock timeout/);
+  });
 });
 
