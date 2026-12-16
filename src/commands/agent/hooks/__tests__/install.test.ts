@@ -213,6 +213,35 @@ describe('installTaskSync', () => {
       for (const e of SESSION) expect(hooks[e]).toBeUndefined();
     });
   });
+  it('N5 卸载时文件写不进去（只读）：部件 failed，清单里的原文与保留事件都还在；改回可写后再卸载仍逐字节还原', () => {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    const settings = '{"model":"sonnet","hooks":{"Stop":[{"hooks":[{"type":"command","command":"good7ob agent report-usage --hook","timeout":30}]}]}}';
+    const agents = '# mine\r\n';
+    const sf = path.join(home, '.claude/settings.json');
+    const af = path.join(home, '.codex/AGENTS.md');
+    fs.writeFileSync(sf, settings);
+    fs.writeFileSync(af, agents);
+    installTaskSync(opts(), deps);
+    fs.chmodSync(sf, 0o444);
+    fs.chmodSync(af, 0o444);
+    try {
+      const u = uninstallTaskSync(opts(), deps);
+      expect(u.find((x) => x.part === 'claude')?.action).toBe('failed');
+      expect(u.find((x) => x.part === 'codex')?.action).toBe('failed');
+      const m = deps.manifest.read();
+      expect(m.original?.[sf]).toBe(settings);
+      expect(m.keptEvents?.[sf]).toEqual(['Stop']);
+      expect(m.original?.[af]).toBe(agents);
+      expect(af in m.agentsSep).toBe(true);
+    } finally {
+      fs.chmodSync(sf, 0o644);
+      fs.chmodSync(af, 0o644);
+    }
+    uninstallTaskSync(opts(), deps);
+    expect(read(sf)).toBe(settings);
+    expect(read(af)).toBe(agents);
+  });
   it('--dry-run 什么都不写', () => {
     const r = installTaskSync(opts({ dryRun: true }), deps);
     expect(r.slice(0, 3).map((x) => x.action)).toEqual(['installed', 'installed', 'installed']);

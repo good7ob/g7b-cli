@@ -137,10 +137,8 @@ function rememberOriginal(m: InstallManifest, file: string, raw: string | null):
   if (!(file in m.original)) m.original[file] = raw;
 }
 
-function forgetOriginal(m: InstallManifest, file: string): string | undefined {
-  const raw = m.original?.[file];
+function forgetOriginal(m: InstallManifest, file: string): void {
   if (m.original) delete m.original[file];
-  return raw;
 }
 
 const sameJson = (raw: string, value: unknown): boolean => {
@@ -190,8 +188,7 @@ function uninstallClaude(o: HooksOptions, m: InstallManifest): PartResult {
     const { settings, changed } = withoutManagedHooks(cur.value, o.cli, SESSION_EVENTS.filter((e) => !kept.includes(e)));
     if (!changed) return { part: 'claude', path: file, action: 'absent' };
     if (!o.dryRun) {
-      const original = forgetOriginal(m, file);
-      if (m.keptEvents) delete m.keptEvents[file];
+      const original = m.original?.[file];
       if (m.created.includes(file) && Object.keys(settings ?? {}).length === 0) {
         fs.rmSync(file, { force: true });
         forget(m, file);
@@ -199,6 +196,9 @@ function uninstallClaude(o: HooksOptions, m: InstallManifest): PartResult {
         // M5: unchanged in meaning → the original bytes (its own formatting), else our serialization
         fs.writeFileSync(file, original != null && sameJson(original, settings) ? original : serializeLike(cur.raw, settings), 'utf-8');
       }
+      // N5: the records go only once the file is written; a failed write leaves them for the next uninstall
+      forgetOriginal(m, file);
+      if (m.keptEvents) delete m.keptEvents[file];
     }
     return { part: 'claude', path: file, action: 'removed' };
   } catch (e) {
@@ -295,13 +295,14 @@ function uninstallCodex(o: HooksOptions, m: InstallManifest): PartResult {
   if (!r.changed) return { part: 'codex', path: file, action: 'absent' };
   try {
     if (!o.dryRun) {
-      const original = forgetOriginal(m, file);
+      const original = m.original?.[file];
       if (m.created.includes(file) && r.content === '') {
         fs.rmSync(file, { force: true });
         forget(m, file);
       } else {
         fs.writeFileSync(file, original != null && sameText(original, r.content) ? original : r.content, 'utf-8');
       }
+      forgetOriginal(m, file); // N5: after the write only
       delete m.agentsSep[file];
     }
     return { part: 'codex', path: file, action: 'removed' };
