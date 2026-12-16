@@ -1,0 +1,386 @@
+/**
+ * The git pre-push hook of task status sync (arc-0008 §8.7, api-0004 §6.6), as two install parts:
+ *   git           `<common dir>/hooks/pre-push` of a linked repository (all its worktrees share it)
+ *   git-template  `~/.good7ob/git-template` + global `init.templateDir`, for repositories created later (--git-template)
+ *
+ * Somebody else's pre-push is renamed to `pre-push.good7ob-prev`; our script runs it first with the same arguments and
+ * stdin, and its exit code stands. It is left alone when renaming would break it (a dispatcher that reads its own file
+ * name) or when `core.hooksPath` says git looks elsewhere: then the person gets a snippet to add.
+ *
+ * Whether a file is ours is read from its content (the exact script, or the hash recorded when it was written), so a
+ * lost manifest does not matter; our script with somebody's edits in it is never overwritten nor deleted.
+ */
+
+import { createHash } from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
+import type { HooksDeps, HooksOptions, PartResult } from './install';
+import { InstallManifest, ensureDir } from './manifest';
+
+const HOOK = 'pre-push';
+export const PRE_PUSH_MARKER = '# good7ob:task-sync pre-push v1';
+export const PREV_SUFFIX = '.good7ob-prev';
+const TMP_SUFFIX = '.good7ob-tmp';
+/** Where `pre-commit install` moves an existing hook, which it then runs from its own. */
+const LEGACY = `${HOOK}.legacy`;
+const VERSION = 1;
+
+/**
+ * api-0004 §6.6, with two changes: the trailing `x` keeps the stdin byte for byte (`$(…)` drops trailing newlines, and
+ * an empty push would hand the old hook a blank line), and `cmp` stops the two hooks from calling each other when
+ * pre-commit has been installed again on top of ours.
+ */
+export function prePushScript(cli: string): string {
+  return `#!/bin/sh
+${PRE_PUSH_MARKER}
+input=$(cat; printf x)
+input=\${input%x}
+dir=$(dirname "$0")
+prev="$dir/${HOOK}${PREV_SUFFIX}"
+if [ -x "$prev" ] && ! cmp -s "$prev" "$dir/${HOOK}"; then
+  printf '%s' "$input" 2>/dev/null | "$prev" "$@" || exit $?
+fi
+command -v ${cli} >/dev/null 2>&1 && printf '%s' "$input" 2>/dev/null | ${cli} agent hook git-pre-push "$@" || true
+exit 0
+`;
+}
+
+/** For a hook we do not manage: goes at its end, keeps the failure of the command before it, never fails itself. */
+export function manualSnippet(cli: string): string {
+  return `# good7ob 任务同步：加到你的 pre-push 末尾（这个 hook 不由 good7ob 管理；前面的命令读过 stdin 的话，先存下来再分别传入）
+g7b_rc=$?; [ "$g7b_rc" -eq 0 ] || exit "$g7b_rc"
+command -v ${cli} >/dev/null 2>&1 && ${cli} agent hook git-pre-push "$@" || true
+`;
+}
+
+// ---- the repository ----------------------------------------------------------------------------------------------
+
+export function repoRootOf(cwd: string, git: HooksDeps['git']): string | undefined {
+  const r = git(['rev-parse', '--show-toplevel'], cwd);
+  return r.status === 0 ? r.stdout.trim() || cwd : undefined;
+}
+
+export function mappedProject(cwd: string, git: HooksDeps['git']): string | undefined {
+  const r = git(['config', '--local', '--get', 'good7ob.projectId'], cwd);
+  return r.status === 0 ? r.stdout.trim() || undefined : undefined;
+}
+
+const real = (p: string) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+};
+
+/** The shared hooks directory; `hooksPath` is set when `core.hooksPath` (any level) sends git somewhere else. */
+export function hooksDirOf(cwd: string, git: HooksDeps['git']): { dir: string; hooksPath?: string } | { skip: string } {
+  const root = repoRootOf(cwd, git);
+  const common = root && git(['rev-parse', '--git-common-dir'], root);
+  if (!root || !common || common.status !== 0) return { skip: '不是 git 仓库' };
+  const dir = path.join(path.resolve(root, common.stdout.trim()), 'hooks');
+  const conf = git(['config', '--type=path', '--get', 'core.hooksPath'], root);
+  if (conf.status !== 0) return { dir };
+  const hooksPath = path.resolve(root, conf.stdout.trim());
+  return real(hooksPath) === real(dir) ? { dir } : { dir, hooksPath };
+}
+
+// ---- files -------------------------------------------------------------------------------------------------------
+
+const sha256 = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
+
+/** lstat, so a dangling symlink counts as there. */
+function exists(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+type Owner = 'none' | 'ours' | 'edited' | 'foreign';
+
+function ownerOf(file: string, m: InstallManifest): { owner: Owner; text: string } {
+  if (!exists(file)) return { owner: 'none', text: '' };
+  let text = '';
+  try {
+    text = fs.readFileSync(file, 'utf-8');
+  } catch {
+    return { owner: 'foreign', text }; // dangling symlink, unreadable
+  }
+  const cli = /^command -v (\S+) /m.exec(text)?.[1];
+  if ((cli && text === prePushScript(cli)) || m.gitHooks?.[file] === sha256(text)) return { owner: 'ours', text };
+  return { owner: text.includes(PRE_PUSH_MARKER) ? 'edited' : 'foreign', text };
+}
+
+/**
+ * Puts the script in place through a temporary file. With `moveTo`, the file there now is renamed first, and back again
+ * when the script cannot follow. Recorded only once it is written.
+ */
+function placeScript(file: string, text: string, m: InstallManifest, moveTo?: string): void {
+  const tmp = file + TMP_SUFFIX;
+  ensureDir(path.dirname(file), m);
+  fs.writeFileSync(tmp, text, { encoding: 'utf-8', mode: 0o755 });
+  try {
+    try {
+      fs.chmodSync(tmp, 0o755); // the mode above is subject to the umask
+    } catch {
+      /* Windows */
+    }
+    if (moveTo) fs.renameSync(file, moveTo);
+    try {
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      if (moveTo) fs.renameSync(moveTo, file);
+      throw e;
+    }
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+  (m.gitHooks ??= {})[file] = sha256(text);
+}
+
+function dropScript(file: string, m: InstallManifest): void {
+  fs.rmSync(file, { force: true });
+  if (m.gitHooks) delete m.gitHooks[file];
+}
+
+const executable = (file: string) => process.platform === 'win32' || (fs.statSync(file).mode & 0o100) !== 0;
+
+/** A dispatcher that finds out which hook it is from its own file name (husky 4, overcommit, `basename "$0"`). */
+const NAMED_BY_FILE = /basename[^\n]*(\$\{?0|__FILE__|argv|BASH_SOURCE|PROGRAM_NAME)|\$\{0##|husky\.sh/;
+
+const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+// ---- part: git ---------------------------------------------------------------------------------------------------
+
+/** The person's own hook under core.hooksPath that already has our snippet (husky 9 keeps it one level up from `_`). */
+function snippetIn(hooksPath: string): string | undefined {
+  const files = [path.join(hooksPath, HOOK), ...(path.basename(hooksPath) === '_' ? [path.join(path.dirname(hooksPath), HOOK)] : [])];
+  return files.find((f) => {
+    try {
+      return fs.readFileSync(f, 'utf-8').includes('agent hook git-pre-push');
+    } catch {
+      return false;
+    }
+  });
+}
+
+function hooksPathResult(o: HooksOptions, hooksPath: string): PartResult {
+  const note = `仓库设置了 core.hooksPath（${hooksPath}），不改；推送要同步任务，请手动把 ${o.cli} agent hook git-pre-push 加进那里的 pre-push`;
+  return { part: 'git', path: path.join(hooksPath, HOOK), action: 'skipped', note, snippet: manualSnippet(o.cli) };
+}
+
+/** Our script where pre-commit moved it (`pre-push.legacy`), while the pre-push there now is not ours. */
+function chainedLegacy(dir: string, m: InstallManifest): string | undefined {
+  const legacy = path.join(dir, LEGACY);
+  return ownerOf(path.join(dir, HOOK), m).owner === 'foreign' && ownerOf(legacy, m).owner === 'ours' ? legacy : undefined;
+}
+
+const EDITED = (file: string) => `${file} 里有本工具的脚本，但内容被改过，不动；不再需要时请手动处理`;
+
+export function installGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
+  // 12-16 decision: repositories the runner works in get no git hook (claim, session hooks and `agent end` cover them)
+  if (o.runnerWorkDir) return { part: 'git', path: o.cwd, action: 'skipped', note: 'Runner 工作目录不装 git hook' };
+  const at = hooksDirOf(o.cwd, d.git);
+  if ('skip' in at) return { part: 'git', path: o.cwd, action: 'skipped', note: at.skip };
+  const file = path.join(at.dir, HOOK);
+  // project-map has run before this part, so the link is in place; only --dry-run has to look ahead
+  const linked = /^\d+$/.test(mappedProject(o.cwd, d.git) ?? '') || (o.dryRun && (o.projectId ?? d.configuredProjectId()) != null);
+  if (!linked) return { part: 'git', path: file, action: 'skipped', note: '仓库未关联项目' };
+  if (at.hooksPath) {
+    const added = snippetIn(at.hooksPath);
+    return added ? { part: 'git', path: added, action: 'unchanged', note: 'core.hooksPath 的 hook 里已有' } : hooksPathResult(o, at.hooksPath);
+  }
+  const prev = file + PREV_SUFFIX;
+  const script = prePushScript(o.cli);
+  try {
+    const legacy = chainedLegacy(at.dir, m);
+    if (legacy) return { part: 'git', path: legacy, action: 'unchanged', version: VERSION, note: '由现在的 pre-push 调用' };
+    const cur = ownerOf(file, m);
+    if (cur.owner === 'edited') return { part: 'git', path: file, action: 'skipped', note: EDITED(file) };
+    if (cur.owner === 'ours' && cur.text === script && executable(file)) return { part: 'git', path: file, action: 'unchanged', version: VERSION };
+    if (cur.owner === 'foreign') {
+      if (exists(prev)) {
+        return { part: 'git', path: file, action: 'skipped', note: `pre-push 已被别的工具改写，而 ${prev} 里还有更早的 hook，不覆盖；请合并后重新安装` };
+      }
+      if (NAMED_BY_FILE.test(cur.text)) {
+        return { part: 'git', path: file, action: 'skipped', note: '已有的 pre-push 靠自己的文件名工作，改名会让它失效，不改；请手动加入下面的片段', snippet: manualSnippet(o.cli) };
+      }
+    }
+    if (!o.dryRun) placeScript(file, script, m, cur.owner === 'foreign' ? prev : undefined);
+    return {
+      part: 'git', path: file, action: cur.owner === 'ours' ? 'updated' : 'installed', version: VERSION,
+      note: cur.owner === 'foreign' ? `原 hook 改名为 ${path.basename(prev)}，推送时先运行` : undefined,
+    };
+  } catch (e) {
+    return { part: 'git', path: file, action: 'failed', note: msgOf(e) };
+  }
+}
+
+export function uninstallGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
+  const at = hooksDirOf(o.cwd, d.git);
+  if ('skip' in at) return { part: 'git', path: o.cwd, action: 'skipped', note: at.skip };
+  const file = path.join(at.dir, HOOK);
+  const prev = file + PREV_SUFFIX;
+  const added = at.hooksPath && snippetIn(at.hooksPath);
+  const note = added ? `${added} 里手动加的片段请自行删除` : undefined;
+  try {
+    const { owner } = ownerOf(file, m);
+    if (owner === 'edited') return { part: 'git', path: file, action: 'skipped', note: EDITED(file) };
+    // the place our script has now, which is where the old hook goes back to
+    const slot = owner === 'ours' || owner === 'none' ? file : chainedLegacy(at.dir, m);
+    const hasPrev = exists(prev);
+    if (!slot) {
+      if (!hasPrev) return { part: 'git', path: file, action: 'absent', note };
+      return { part: 'git', path: file, action: 'skipped', note: `pre-push 已被别的工具改写，不动；安装前的 hook 还在 ${prev}，请自行处理` };
+    }
+    if (owner === 'none' && !hasPrev) return { part: 'git', path: file, action: 'absent', note };
+    if (!o.dryRun) {
+      if (hasPrev && slot !== file && fs.readFileSync(prev).equals(fs.readFileSync(file))) {
+        fs.rmSync(prev); // the same hook is back at pre-push already
+        dropScript(slot, m);
+      } else if (hasPrev) {
+        fs.renameSync(prev, slot); // replaces our script in one step: content, mode and mtime as before
+        if (m.gitHooks) delete m.gitHooks[slot];
+      } else dropScript(slot, m);
+      if (m.gitHooks) delete m.gitHooks[file];
+    }
+    return { part: 'git', path: slot, action: 'removed', note: hasPrev ? '已还原原来的 hook' : note };
+  } catch (e) {
+    return { part: 'git', path: file, action: 'failed', note: msgOf(e) };
+  }
+}
+
+export function statusGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
+  const at = hooksDirOf(o.cwd, d.git);
+  if ('skip' in at) return { part: 'git', path: o.cwd, action: 'skipped', note: at.skip };
+  if (at.hooksPath) {
+    const added = snippetIn(at.hooksPath);
+    return added ? { part: 'git', path: added, action: 'installed', note: 'core.hooksPath，手动加入' } : hooksPathResult(o, at.hooksPath);
+  }
+  const file = chainedLegacy(at.dir, m) ?? path.join(at.dir, HOOK);
+  const { owner, text } = ownerOf(file, m);
+  if (owner === 'ours') return { part: 'git', path: file, action: text === prePushScript(o.cli) ? 'installed' : 'outdated', version: VERSION };
+  return { part: 'git', path: file, action: owner === 'edited' ? 'outdated' : 'absent', note: owner === 'edited' ? '内容被改过' : undefined };
+}
+
+// ---- part: git-template ------------------------------------------------------------------------------------------
+
+const templateDir = (home: string) => path.join(home, '.good7ob', 'git-template');
+const KEY = 'init.templateDir';
+
+/** git reads `~/.gitconfig` of `o.home`, whatever HOME this process has (GIT_CONFIG_GLOBAL still wins). */
+const globalGit = (o: HooksOptions, d: HooksDeps, args: string[]) => d.git(['config', ...args], o.home, { HOME: o.home });
+
+function configuredTemplate(o: HooksOptions, d: HooksDeps): string | undefined {
+  for (const level of [['--global', '--includes'], ['--system']]) {
+    const r = globalGit(o, d, [...level, '--type=path', '--get', KEY]);
+    if (r.status === 0) return path.resolve(o.home, r.stdout.trim());
+  }
+  return undefined;
+}
+
+/** Files git may write global settings to; read before the write so the one it picked can be restored exactly. */
+function globalConfigFiles(home: string): string[] {
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+  return [process.env.GIT_CONFIG_GLOBAL, path.join(home, '.gitconfig'), path.join(xdg, 'git', 'config')].filter((f): f is string => !!f);
+}
+
+const readBytes = (f: string) => {
+  try {
+    return fs.readFileSync(f);
+  } catch {
+    return null;
+  }
+};
+
+/** Sets init.templateDir and records the config file's size and hash before it (never its text: it may hold tokens). */
+function setTemplateConfig(o: HooksOptions, d: HooksDeps, m: InstallManifest): void {
+  const before = new Map(globalConfigFiles(o.home).map((f) => [path.resolve(f), readBytes(f)]));
+  if (globalGit(o, d, ['--global', KEY, templateDir(o.home)]).status !== 0) throw new Error(`git config --global ${KEY} 失败`);
+  const origin = globalGit(o, d, ['--global', '--show-origin', '-z', '--get', KEY]).stdout.split('\0')[0].replace(/^file:/, '');
+  const file = path.resolve(o.home, origin);
+  if (!before.has(file)) return;
+  const bytes = before.get(file) ?? null;
+  m.gitConfig = { file, size: bytes ? bytes.length : null, sha256: bytes ? sha256(bytes) : null };
+}
+
+/** git leaves an empty file, or a newline it had to add; what is left equal to the recorded state is put back exactly. */
+function restoreConfigBytes(m: InstallManifest): void {
+  const rec = m.gitConfig;
+  const now = rec && readBytes(rec.file);
+  if (rec && now) {
+    const size = rec.size;
+    if (size == null) {
+      if (now.length === 0) fs.rmSync(rec.file);
+    } else if (now.length > size && sha256(now.subarray(0, size)) === rec.sha256 && now.subarray(size).toString().trim() === '') {
+      fs.writeFileSync(rec.file, now.subarray(0, size));
+    }
+  }
+  delete m.gitConfig;
+}
+
+export function installGitTemplate(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
+  const dir = templateDir(o.home);
+  const file = path.join(dir, 'hooks', HOOK);
+  try {
+    const conf = configuredTemplate(o, d);
+    if (conf && real(conf) !== real(dir)) {
+      return { part: 'git-template', path: file, action: 'skipped', note: `${KEY} 已指向 ${conf}，不改；要用的话请把 pre-push 放进它的 hooks 目录`, snippet: prePushScript(o.cli) };
+    }
+    const script = prePushScript(o.cli);
+    const cur = ownerOf(file, m);
+    if (cur.owner === 'edited' || cur.owner === 'foreign') return { part: 'git-template', path: file, action: 'skipped', note: EDITED(file) };
+    const same = cur.text === script;
+    if (same && conf) return { part: 'git-template', path: file, action: 'unchanged', version: VERSION };
+    if (!o.dryRun) {
+      if (!same) placeScript(file, script, m);
+      if (!conf) setTemplateConfig(o, d, m);
+    }
+    return { part: 'git-template', path: file, action: cur.owner === 'ours' ? 'updated' : 'installed', version: VERSION };
+  } catch (e) {
+    return { part: 'git-template', path: file, action: 'failed', note: msgOf(e) };
+  }
+}
+
+/** Removed whenever it is there, also without --git-template: an uninstall leaves nothing of ours behind. */
+export function uninstallGitTemplate(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
+  const dir = templateDir(o.home);
+  const file = path.join(dir, 'hooks', HOOK);
+  try {
+    const { owner } = ownerOf(file, m);
+    const conf = globalGit(o, d, ['--global', '--type=path', '--get', KEY]);
+    const pointsHere = conf.status === 0 && real(path.resolve(o.home, conf.stdout.trim())) === real(dir);
+    if (owner === 'edited' || owner === 'foreign') return { part: 'git-template', path: file, action: 'skipped', note: EDITED(file) };
+    if (owner === 'none' && !pointsHere) return { part: 'git-template', path: file, action: 'absent' };
+    if (!o.dryRun) {
+      if (pointsHere) {
+        if (globalGit(o, d, ['--global', '--unset', KEY]).status !== 0) throw new Error(`git config --global --unset ${KEY} 失败`);
+        restoreConfigBytes(m);
+      } else delete m.gitConfig;
+      dropScript(file, m);
+      for (const p of [path.dirname(file), dir]) {
+        try {
+          fs.rmdirSync(p); // only when empty
+        } catch {
+          break;
+        }
+      }
+    }
+    return { part: 'git-template', path: file, action: 'removed' };
+  } catch (e) {
+    return { part: 'git-template', path: file, action: 'failed', note: msgOf(e) };
+  }
+}
+
+export function statusGitTemplate(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
+  const file = path.join(templateDir(o.home), 'hooks', HOOK);
+  const { owner, text } = ownerOf(file, m);
+  if (owner === 'none') return { part: 'git-template', path: file, action: 'absent', note: '可选，--git-template' };
+  const conf = configuredTemplate(o, d);
+  const active = conf != null && real(conf) === real(templateDir(o.home));
+  return { part: 'git-template', path: file, action: active && text === prePushScript(o.cli) ? 'installed' : 'outdated', version: VERSION };
+}

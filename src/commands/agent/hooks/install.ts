@@ -1,6 +1,7 @@
 /**
  * `agent hooks install / uninstall / status` (arc-0008 §8.7, api-0004 §6.6) as functions over one options object.
- * Parts, in order: claude (settings.json hooks), skill, codex (AGENTS.md block), project-map (git config).
+ * Parts, in order: claude (settings.json hooks), skill, codex (AGENTS.md block), project-map (git config), then git and
+ * git-template (gitHook.ts; the git hook goes by the link project-map has just written).
  * Each part computes its target, compares it with what is there (idempotent: same → "unchanged"), writes unless
  * --dry-run, and records what it created in the manifest so uninstall restores the machine byte for byte.
  * A failing part (e.g. settings.json not JSON) is reported as failed and the others go on.
@@ -11,12 +12,14 @@ import * as fs from 'fs';
 import * as path from 'path';
 import configService from '../../../services/ConfigService';
 import { removeAgentsBlock, renderAgentsBlock, upsertAgentsBlock } from './agentsMdBlock';
-import { InstallManifest, ManifestStore } from './manifest';
+import {
+  installGitHook, installGitTemplate, mappedProject, repoRootOf, statusGitHook, statusGitTemplate, uninstallGitHook, uninstallGitTemplate,
+} from './gitHook';
+import { InstallManifest, ManifestStore, ensureDir } from './manifest';
 import { ManagedEvent, hasManagedHooks, readSettings, serializeLike, withManagedHooks, withoutManagedHooks } from './settingsHooks';
 import { readBundledSkill, skillBody, skillDir, skillVersionOf } from './skill';
 
 export type Scope = 'user' | 'project';
-/** git / git-template come with the pre-push runtime (PR2). */
 export type PartName = 'claude' | 'skill' | 'codex' | 'project-map' | 'git' | 'git-template';
 export type PartAction = 'installed' | 'updated' | 'unchanged' | 'skipped' | 'removed' | 'failed' | 'absent' | 'outdated';
 
@@ -26,6 +29,8 @@ export interface PartResult {
   action: PartAction;
   version?: string | number;
   note?: string;
+  /** lines for the person to add to a hook this tool does not manage, printed below the part's line */
+  snippet?: string;
 }
 
 export interface HooksOptions {
@@ -33,7 +38,9 @@ export interface HooksOptions {
   claude: boolean;
   codex: boolean;
   skill: boolean;
+  /** the pre-push of this repository; on uninstall the template too */
   git: boolean;
+  /** install only: also the template for repositories created later */
   gitTemplate: boolean;
   projectId?: number;
   cli: string;
@@ -50,7 +57,7 @@ export interface HooksOptions {
 export interface HooksDeps {
   manifest: ManifestStore;
   configuredProjectId(): number | undefined;
-  git(args: string[], cwd: string): { status: number; stdout: string };
+  git(args: string[], cwd: string, env?: NodeJS.ProcessEnv): { status: number; stdout: string };
 }
 
 export const ACTION_TEXT: Record<PartAction, string> = {
@@ -78,8 +85,8 @@ export function realHooksDeps(): HooksDeps {
       const v = configService.get('projectId');
       return v != null && Number(v) > 0 ? Number(v) : undefined;
     },
-    git: (args, cwd) => {
-      const r = spawnSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000 });
+    git: (args, cwd, env) => {
+      const r = spawnSync('git', args, { cwd, env: { ...process.env, ...env }, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000 });
       return { status: r.error ? 1 : r.status ?? 1, stdout: String(r.stdout ?? '') };
     },
   };
@@ -96,18 +103,6 @@ function readText(file: string): string | null {
   } catch {
     return null;
   }
-}
-
-/** Creates `dir` and records each directory that did not exist yet. */
-function ensureDir(dir: string, m: InstallManifest): void {
-  const missing: string[] = [];
-  for (let p = dir; !fs.existsSync(p); p = path.dirname(p)) {
-    missing.unshift(p);
-    if (path.dirname(p) === p) break;
-  }
-  if (!missing.length) return;
-  fs.mkdirSync(dir, { recursive: true });
-  for (const p of missing) if (!m.created.includes(p)) m.created.push(p);
 }
 
 function writeTracked(file: string, text: string, m: InstallManifest): void {
@@ -329,20 +324,10 @@ function statusCodex(o: HooksOptions): PartResult {
   }
 }
 
-function repoRootOf(o: HooksOptions, d: HooksDeps): string | undefined {
-  const r = d.git(['rev-parse', '--show-toplevel'], o.cwd);
-  return r.status === 0 ? r.stdout.trim() || o.cwd : undefined;
-}
-
-function mappedProject(o: HooksOptions, d: HooksDeps): string | undefined {
-  const r = d.git(['config', '--local', '--get', 'good7ob.projectId'], o.cwd);
-  return r.status === 0 ? r.stdout.trim() || undefined : undefined;
-}
-
 function installProjectMap(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
-  const root = repoRootOf(o, d);
+  const root = repoRootOf(o.cwd, d.git);
   if (!root) return { part: 'project-map', path: o.cwd, action: 'skipped', note: '不是 git 仓库' };
-  const cur = mappedProject(o, d);
+  const cur = mappedProject(o.cwd, d.git);
   // M5: an existing mapping wins over the `pm project use` default; only --project changes it
   if (o.projectId == null && cur) return { part: 'project-map', path: root, action: 'unchanged', version: cur };
   const projectId = o.projectId ?? d.configuredProjectId();
@@ -359,9 +344,9 @@ function installProjectMap(o: HooksOptions, d: HooksDeps, m: InstallManifest): P
 }
 
 function uninstallProjectMap(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
-  const root = repoRootOf(o, d);
+  const root = repoRootOf(o.cwd, d.git);
   if (!root) return { part: 'project-map', path: o.cwd, action: 'skipped', note: '不是 git 仓库' };
-  const cur = mappedProject(o, d);
+  const cur = mappedProject(o.cwd, d.git);
   if (!cur) return { part: 'project-map', path: root, action: 'absent' };
   const rec = m.projectMap?.[root];
   // M5: a mapping this tool did not write stays
@@ -384,9 +369,9 @@ function uninstallProjectMap(o: HooksOptions, d: HooksDeps, m: InstallManifest):
 }
 
 function statusProjectMap(o: HooksOptions, d: HooksDeps): PartResult {
-  const root = repoRootOf(o, d);
+  const root = repoRootOf(o.cwd, d.git);
   if (!root) return { part: 'project-map', path: o.cwd, action: 'skipped', note: '不是 git 仓库' };
-  const cur = mappedProject(o, d);
+  const cur = mappedProject(o.cwd, d.git);
   return cur ? { part: 'project-map', path: root, action: 'installed', version: cur } : { part: 'project-map', path: root, action: 'absent' };
 }
 
@@ -412,8 +397,8 @@ function withManifest(o: HooksOptions, d: HooksDeps, run: (m: InstallManifest) =
  */
 function requireProjectLink(o: HooksOptions, d: HooksDeps): void {
   if (o.scope !== 'project' || o.runnerWorkDir) return;
-  if (!repoRootOf(o, d)) throw new Error(`${o.cwd} 不是 git 仓库：--scope project 的 hook 只在关联了 Good7ob 项目的仓库里发信号`);
-  if (o.projectId == null && !mappedProject(o, d)) {
+  if (!repoRootOf(o.cwd, d.git)) throw new Error(`${o.cwd} 不是 git 仓库：--scope project 的 hook 只在关联了 Good7ob 项目的仓库里发信号`);
+  if (o.projectId == null && !mappedProject(o.cwd, d.git)) {
     throw new Error('本仓库未关联 Good7ob 项目，--scope project 的 hook 不会发信号：带上 --project <N> 重新安装（写入 git config --local good7ob.projectId）');
   }
 }
@@ -426,6 +411,8 @@ export function installTaskSync(o: HooksOptions, d: HooksDeps = realHooksDeps())
     if (o.skill) r.push(installSkill(o, m));
     if (o.codex) r.push(installCodex(o, m));
     r.push(installProjectMap(o, d, m));
+    if (o.git) r.push(installGitHook(o, d, m));
+    if (o.gitTemplate) r.push(installGitTemplate(o, d, m));
     return r;
   });
 }
@@ -437,6 +424,7 @@ export function uninstallTaskSync(o: HooksOptions, d: HooksDeps = realHooksDeps(
     if (o.skill) r.push(uninstallSkill(o, m));
     if (o.codex) r.push(uninstallCodex(o, m));
     r.push(uninstallProjectMap(o, d, m));
+    if (o.git) r.push(uninstallGitHook(o, d, m), uninstallGitTemplate(o, d, m));
     if (!o.dryRun) cleanupCreated(m);
     return r;
   });
@@ -448,6 +436,10 @@ export function taskSyncStatus(o: HooksOptions, d: HooksDeps = realHooksDeps()):
   if (o.skill) r.push(statusSkill(o));
   if (o.codex) r.push(statusCodex(o));
   r.push(statusProjectMap(o, d));
+  if (o.git) {
+    const m = d.manifest.read();
+    r.push(statusGitHook(o, d, m), statusGitTemplate(o, d, m));
+  }
   return r;
 }
 
