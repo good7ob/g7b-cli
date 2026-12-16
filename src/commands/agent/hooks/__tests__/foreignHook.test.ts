@@ -3,49 +3,54 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { dependsOnItsName, huskySnippet, manualSnippet } from '../foreignHook';
-import { PRE_COMMIT } from './preCommitFixture';
+import { huskySnippet, manualSnippet, safeToRename } from '../foreignHook';
 
 const GIT_LFS = `#!/bin/sh
 command -v git-lfs >/dev/null 2>&1 || { printf >&2 "\\n%s\\n\\n" "This repository is configured for Git LFS but 'git-lfs' was not found on your path. If you no longer wish to use Git LFS, remove this hook by deleting the 'pre-push' file in the hooks directory (set by 'core.hooksPath'; usually '.git/hooks')."; exit 2; }
 git lfs pre-push "$@"
 `;
 
-describe('dependsOnItsName：改名会不会弄坏原 hook', () => {
+describe('safeToRename：只有确认安全的 shell hook 才改名', () => {
   it.each([
-    ['pre-commit', PRE_COMMIT('/venv/bin/python3')],
     ['git-lfs', GIT_LFS],
     ['只取所在目录', '#!/bin/sh\ncd "$(dirname "$0")/../.." && "${0%/*}/../../tools/check" "$@"\n'],
     ['dirname -- 与反引号', '#!/bin/bash\nd=`dirname -- $0`\ne="$(dirname "${BASH_SOURCE[0]}")"\nf=$(dirname "${BASH_SOURCE[0]:-$0}")\n"$d/../../x"\n'],
-    ['python 的目录与参数', '#!/usr/bin/env python3\nimport os, sys\nd = os.path.dirname(os.path.abspath(__file__))\nremote, url = sys.argv[1], sys.argv[2]\n'],
-    ['node 的参数', '#!/usr/bin/env node\nconst [r, u] = process.argv.slice(2);\nconst remote = process.argv[2];\n'],
-    ['引入主目录或绝对路径的文件', '#!/bin/sh\n[ -s "$NVM_DIR/nvm.sh" ] && \\. "$NVM_DIR/nvm.sh"\n. ~/.profile\nsource "$HOME/.cargo/env"\n. "${HOME}/x"\n. /etc/profile\nnpm test\n'],
-    ['参数里的 .', '#!/bin/sh\nnpx eslint . --max-warnings 0 && find . -name x | xargs cat\n'],
-  ])('不依赖：%s', (_n, body) => expect(dependsOnItsName(Buffer.from(body))).toBe(false));
+    ['引入环境文件', '#!/usr/bin/env -S bash -e\n[ -s "$NVM_DIR/nvm.sh" ] && \\. "$NVM_DIR/nvm.sh"\n. ~/.profile\nsource "$HOME/.cargo/env"; . "${HOME}/.nvm/nvm.sh"\n. /etc/profile\nnpm test\n'],
+    ['参数里的 .', '#!/bin/zsh\nnpx eslint . --max-warnings 0 && find . -name x | xargs cat\nprettier --check . || exit 1\nls .\n'],
+    ...['sh', 'bash', 'dash', 'zsh', 'ksh'].map((sh) => [sh, `#!/bin/${sh}\nnpm test\n`]),
+  ])('安全：%s', (_n, body) => expect(safeToRename(Buffer.from(body))).toBe(true));
 
   it.each([
     ['husky 4', '#!/bin/sh\n# husky\n. "$(dirname "$0")/husky.sh"\n'],
     ['basename', '#!/bin/sh\nexec run-hooks "$(basename "$0")" "$@"\n'],
     ['${0##*/}', '#!/bin/sh\nexec run-hooks "${0##*/}" "$@"\n'],
     ['$0.d 目录', '#!/bin/sh\nfor f in "$0.d"/*; do "$f" "$@" || exit 1; done\n'],
-    ['$0 传给别的程序', '#!/bin/sh\nexec dispatcher "$0" "$@"\n'],
+    ['dirname "$0/x" 就是自己', '#!/bin/sh\nrun "$(dirname "$0/x")"\n'],
     ['dirname 之外还用 $0', '#!/bin/sh\nd=$(dirname "$0")\n. /etc/profile\ncat "$0" | tail -3\n'],
     ['BASH_SOURCE', '#!/bin/bash\nsource_of=${BASH_SOURCE[0]}.conf\n'],
     ['zsh', '#!/bin/zsh\nn=$ZSH_ARGZERO\n'],
-    ['overcommit', '#!/usr/bin/env ruby\nhook_type = File.basename($0)\n'],
-    ['ruby $PROGRAM_NAME', '#!/usr/bin/env ruby\nrun($PROGRAM_NAME)\n'],
-    ['ruby __FILE__', '#!/usr/bin/env ruby\nload __FILE__ + ".conf"\n'],
-    ['python __file__', '#!/usr/bin/env python3\nopen(__file__ + ".cfg")\n'],
-    ['python argv[0]', '#!/usr/bin/env python3\nimport sys\nmain(sys.argv[0])\n'],
-    ['python argv 整个传走', '#!/usr/bin/env python3\nimport sys\nmain(sys.argv)\n'],
-    ['node argv[1]', '#!/usr/bin/env node\nrun(process.argv[1])\n'],
-    ['node __filename', '#!/usr/bin/env node\nrun(__filename)\n'],
-    ['lua arg[0]', '#!/usr/bin/env lua\nrun(arg[0])\n'],
-    ['引入旁边的文件（它里面可能用 $0）', '#!/bin/sh\n. "$(dirname "$0")/common.sh"\n'],
+    ['写死自己的路径', '#!/bin/sh\ncmp -s .git/hooks/pre-push tools/hook || cp tools/hook .git/hooks/pre-push\n'],
+    ['自己去调 pre-push.legacy', '#!/bin/sh\nd=$(dirname "$0"); "$d/pre-push.legacy" "$@"\n'],
+    ['引入旁边的文件', '#!/bin/sh\n. "$(dirname "$0")/common.sh"\n'],
     ['引入相对路径的文件', '#!/bin/sh\nset -e; source ./scripts/hooks.sh\n'],
     ['引入变量指的文件', '#!/bin/sh\nif [ -f "$f" ]; then . "$f"; fi\n'],
+    ['引入 $HOME 下的库', '#!/bin/sh\n. "$HOME/.githooks/lib.sh"\n'],
+    ['引入 ~ 下的库', '#!/bin/bash\nsource ~/.githooks/lib.sh\n'],
+    ['引入绝对路径的库', '#!/bin/sh\n. /opt/hooks/lib.sh\n'],
+    ['环境文件名字出现在别处', '#!/bin/sh\n. "$HOME/.profile.d/lib.sh"\n'],
+    ['引入命令的输出', '#!/bin/bash\nsource <(gen-hook)\n'],
+    ['source -- 文件', '#!/bin/bash\nsource -- lib.sh\n'],
+    ['eval 里引入', '#!/bin/sh\neval ". ./lib.sh"\n'],
+    ['lefthook', '#!/bin/sh\nlefthook run "pre-push" "$@"\n'],
+    ['没有 shebang', 'npm test\n'],
+    ['overcommit', '#!/usr/bin/env ruby\nhook_type = File.basename($0)\n'],
+    ['node require.main.filename', '#!/usr/bin/env node\nrequire(require.main.filename + ".conf")\n'],
+    ['perl FindBin', '#!/usr/bin/perl\nuse FindBin;\ndo "$FindBin::Bin/$FindBin::Script.conf";\n'],
+    ['python inspect.getfile', '#!/usr/bin/env python3\nimport inspect\nopen(inspect.getfile(inspect.currentframe()) + ".cfg")\n'],
+    ['fish 不是 sh', '#!/usr/bin/env fish\nnpm test\n'],
     ['二进制', '\x7fELF\0\0\0'],
-  ])('依赖：%s', (_n, body) => expect(dependsOnItsName(Buffer.from(body))).toBe(true));
+    ['带二进制内容的 sh', '#!/bin/sh\nexit 0\n\0\0'],
+  ])('不改名：%s', (_n, body) => expect(safeToRename(Buffer.from(body))).toBe(false));
 });
 
 describe('手动片段真的能跑', () => {

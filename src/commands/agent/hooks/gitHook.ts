@@ -3,9 +3,11 @@
  *   git           `<common dir>/hooks/pre-push` of a linked repository (all its worktrees share it)
  *   git-template  `~/.good7ob/git-template` + global `init.templateDir`, for repositories created later (--git-template)
  *
- * Somebody else's pre-push is renamed to `pre-push.good7ob-prev`; our script runs it first with the same arguments and
- * stdin, and its exit code stands. It is left alone when renaming would break it (it looks at its own
- * file name, see foreignHook.ts) or when `core.hooksPath` says git looks elsewhere: then the person gets a snippet to add.
+ * What happens with a pre-push that is there already:
+ *   written by pre-commit or prek  ours goes to `pre-push.legacy`, which they run; a hook already there stays, alone
+ *   a shell script that surely does the same under another name (foreignHook.ts)  renamed to `pre-push.good7ob-prev`;
+ *     our script runs it first with the same arguments and stdin, and its exit code stands
+ *   anything else, and `core.hooksPath`  left alone; the person gets a snippet to add
  *
  * Whether a file is ours is read from the file alone: the script carries a hash of the rest of itself, so a script of an
  * older version can be updated and removed without the manifest, and one that somebody edited is neither overwritten nor
@@ -16,7 +18,7 @@ import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { Advice, PRE_COMMIT_LINE, adviceFor, dependsOnItsName } from './foreignHook';
+import { Advice, GENERATED_LINE, adviceFor, safeToRename } from './foreignHook';
 import type { HooksDeps, HooksOptions, PartResult } from './install';
 import { InstallManifest, ensureDir } from './manifest';
 
@@ -24,14 +26,16 @@ const HOOK = 'pre-push';
 export const PRE_PUSH_MARKER = '# good7ob:task-sync pre-push v1';
 export const PREV_SUFFIX = '.good7ob-prev';
 const TMP_SUFFIX = '.good7ob-tmp';
-/** Where `pre-commit install` moves an existing hook, which it then runs from its own. */
+/** Where pre-commit and prek move an existing hook, which they then run from their own. */
 const LEGACY = `${HOOK}.legacy`;
+/** Where lefthook moves it; it does not run it. */
+const OLD = `${HOOK}.old`;
 const VERSION = 1;
 
 /**
  * api-0004 §6.6, with three changes: the trailing `x` keeps the stdin byte for byte (`$(…)` drops trailing newlines, and
- * an empty push would hand the old hook a blank line); run as `pre-push.legacy`, so by pre-commit, an older pre-commit
- * hook in `prev` is left out (the two would call each other; pre-commit notices and refuses the push); and what a CLI
+ * an empty push would hand the old hook a blank line); run as `pre-push.legacy`, so by pre-commit or prek, a hook of
+ * theirs in `prev` is left out (the two would call each other, and they refuse the push over it); and what a CLI
  * that cannot start prints (no node on this PATH) is dropped instead of showing on every push.
  */
 export function prePushScript(cli: string): string {
@@ -40,7 +44,7 @@ ${PRE_PUSH_MARKER}
 input=$(cat; printf x)
 input=\${input%x}
 prev="$(dirname "$0")/${HOOK}${PREV_SUFFIX}"
-case "$0" in *.legacy) grep -q '${PRE_COMMIT_LINE}' "$prev" 2>/dev/null && prev= ;; esac
+case "$0" in *.legacy) grep -Eq '${GENERATED_LINE}' "$prev" 2>/dev/null && prev= ;; esac
 if [ -x "$prev" ]; then
   printf '%s' "$input" 2>/dev/null | "$prev" "$@" || exit $?
 fi
@@ -185,79 +189,51 @@ function byHand(a: Advice, why: string, present: 'unchanged' | 'installed'): Par
 
 const whyElsewhere = (at: { dir: string; hooksPath?: string }) =>
   at.hooksPath === at.dir ? `${at.dir} 是指向 ${real(at.dir)} 的链接` : `仓库设置了 core.hooksPath（${at.hooksPath}）`;
-const MAY_BREAK = '已有的 pre-push 改名后可能失效（用到自己的文件名、引入别的文件，或读不出来）';
+const UNSURE = '不能确认已有的 pre-push 改名后还照常工作';
 
-/** The renamed hook would still do its work; an unreadable one is taken as one that would not. */
-function renamable(file: string): boolean {
+/** A dangling link or an unreadable file is not. */
+const renamable = (file: string) => {
   const bytes = readBytes(file);
-  return !!bytes && !dependsOnItsName(bytes);
-}
+  return !!bytes && safeToRename(bytes);
+};
 
-const byPreCommit = (file: string) => new RegExp(PRE_COMMIT_LINE, 'm').test(readBytes(file)?.toString() ?? '');
-
-/** Our script where pre-commit moved it (`pre-push.legacy`), while the pre-push there now is pre-commit's and runs it. */
-function chainedLegacy(dir: string): string | undefined {
-  const legacy = path.join(dir, LEGACY);
-  return byPreCommit(path.join(dir, HOOK)) && ownerOf(legacy).owner === 'ours' ? legacy : undefined;
-}
-
-/** Our script left at `pre-push.legacy` with no pre-commit to run it: nothing but a way to run twice. */
-function dropStrayLegacy(dir: string): void {
-  const legacy = path.join(dir, LEGACY);
-  if (!byPreCommit(path.join(dir, HOOK)) && ownerOf(legacy).owner === 'ours') dropScript(legacy);
-}
-
+const WOULD_LOSE = '现在的 pre-push 是 pre-commit / prek 生成的，它还会运行你自己的 pre-push.legacy；我们的脚本只能放在那里，会把它顶掉';
 const EDITED = (file: string) => `${file} 里有本工具的脚本，但内容被改过，不动；不再需要时请手动处理`;
 
 /**
- * pre-commit runs somebody's own hook from pre-push.legacy. With our script at pre-push, its next install would move
- * ours there, over that hook; so ours stays out, and the snippet goes into that hook.
+ * Where our script goes: pre-push, or pre-push.legacy when pre-commit or prek wrote the pre-push. They run what is
+ * there, keep it when installed again, and move it back to pre-push when they go.
  */
-function ownHookUnderPreCommit(dir: string): string | undefined {
-  const legacy = path.join(dir, LEGACY);
-  return byPreCommit(path.join(dir, HOOK)) && ['foreign', 'edited'].includes(ownerOf(legacy).owner) ? legacy : undefined;
-}
-const WOULD_LOSE = '现在的 pre-push 是 pre-commit 的，它还会运行你自己的 pre-push.legacy；再装一层，重装 pre-commit 时会把它覆盖';
+const spotIn = (dir: string) =>
+  path.join(dir, new RegExp(GENERATED_LINE, 'm').test(readBytes(path.join(dir, HOOK))?.toString() ?? '') ? LEGACY : HOOK);
 
 export function installGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
   // 12-16 decision: repositories the runner works in get no git hook (claim, session hooks and `agent end` cover them)
   if (o.runnerWorkDir) return { part: 'git', path: o.cwd, action: 'skipped', note: 'Runner 工作目录不装 git hook' };
   const at = hooksDirOf(o.cwd, d.git);
   if ('skip' in at) return { part: 'git', path: o.cwd, action: 'skipped', note: at.skip };
-  const file = path.join(at.dir, HOOK);
+  const file = spotIn(at.dir);
   // project-map has run before this part, so the link is in place; only --dry-run has to look ahead
   const linked = /^\d+$/.test(mappedProject(o.cwd, d.git) ?? '') || (o.dryRun && (o.projectId ?? d.configuredProjectId()) != null);
   if (!linked) return { part: 'git', path: file, action: 'skipped', note: '仓库未关联项目' };
-  const advice = adviceFor(at.root, path.join(at.hooksPath ?? at.dir, HOOK), o.cli);
+  const advice = adviceFor(at.root, at.hooksPath ? path.join(at.hooksPath, HOOK) : file, o.cli);
   if (at.hooksPath) return byHand(advice, whyElsewhere(at), 'unchanged');
-  const prev = file + PREV_SUFFIX;
+  const prev = path.join(at.dir, HOOK + PREV_SUFFIX);
   const script = prePushScript(o.cli);
+  const underTool = path.basename(file) === LEGACY;
   try {
-    const legacy = chainedLegacy(at.dir);
-    if (legacy) {
-      const same = ownerOf(legacy).text === script;
-      if (!same && !o.dryRun) placeScript(legacy, script, m);
-      return { part: 'git', path: legacy, action: same ? 'unchanged' : 'updated', version: VERSION, note: '由现在的 pre-push 调用' };
+    const { owner, text } = ownerOf(file);
+    if (owner === 'edited') return { part: 'git', path: file, action: 'skipped', note: EDITED(file) };
+    if (owner === 'ours' && text === script && executable(file)) return { part: 'git', path: file, action: 'unchanged', version: VERSION };
+    if (owner === 'foreign' && (underTool || advice.added)) return byHand(advice, WOULD_LOSE, 'unchanged');
+    if (exists(prev) && (owner === 'foreign' || (owner === 'none' && underTool))) {
+      return { part: 'git', path: file, action: 'skipped', note: `pre-push 已被别的工具改写，而 ${prev} 里还有更早的 hook，不覆盖；请合并后重新安装` };
     }
-    const cur = ownerOf(file);
-    if (cur.owner === 'edited') return { part: 'git', path: file, action: 'skipped', note: EDITED(file) };
-    if (cur.owner === 'ours' && cur.text === script && executable(file)) return { part: 'git', path: file, action: 'unchanged', version: VERSION };
-    if (cur.owner === 'foreign') {
-      if (advice.added) return byHand(advice, '', 'unchanged');
-      if (exists(prev)) {
-        return { part: 'git', path: file, action: 'skipped', note: `pre-push 已被别的工具改写，而 ${prev} 里还有更早的 hook，不覆盖；请合并后重新安装` };
-      }
-      const own = ownHookUnderPreCommit(at.dir);
-      if (own) return byHand(adviceFor(at.root, own, o.cli), WOULD_LOSE, 'unchanged');
-      if (!renamable(file)) return byHand(advice, MAY_BREAK, 'unchanged');
-    }
-    if (!o.dryRun) {
-      dropStrayLegacy(at.dir);
-      placeScript(file, script, m, cur.owner === 'foreign' ? prev : undefined);
-    }
+    if (owner === 'foreign' && !renamable(file)) return byHand(advice, UNSURE, 'unchanged');
+    if (!o.dryRun) placeScript(file, script, m, owner === 'foreign' ? prev : undefined);
     return {
-      part: 'git', path: file, action: cur.owner === 'ours' ? 'updated' : 'installed', version: VERSION,
-      note: cur.owner === 'foreign' ? `原 hook 改名为 ${path.basename(prev)}，推送时先运行` : undefined,
+      part: 'git', path: file, action: owner === 'ours' ? 'updated' : 'installed', version: VERSION,
+      note: owner === 'foreign' ? `原 hook 改名为 ${path.basename(prev)}，推送时先运行` : underTool ? '由现在的 pre-push 调用' : undefined,
     };
   } catch (e) {
     return { part: 'git', path: file, action: 'failed', note: msgOf(e) };
@@ -267,36 +243,29 @@ export function installGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest
 export function uninstallGitHook(o: HooksOptions, d: HooksDeps): PartResult {
   const at = hooksDirOf(o.cwd, d.git);
   if ('skip' in at) return { part: 'git', path: o.cwd, action: 'skipped', note: at.skip };
-  const file = path.join(at.dir, HOOK);
-  const prev = file + PREV_SUFFIX;
-  const own = at.hooksPath ? undefined : ownHookUnderPreCommit(at.dir);
-  const advice = adviceFor(at.root, own ?? path.join(at.hooksPath ?? at.dir, HOOK), o.cli);
-  const byUs = !at.hooksPath && ownerOf(file).owner !== 'foreign'; // our own script calls the CLI as well
-  const note = advice.added && !byUs ? `${advice.file} 里手动加的片段请自行删除` : undefined;
+  const file = spotIn(at.dir);
+  const prev = path.join(at.dir, HOOK + PREV_SUFFIX);
+  const { owner } = ownerOf(file);
+  const advice = adviceFor(at.root, at.hooksPath ? path.join(at.hooksPath, HOOK) : file, o.cli);
+  // without core.hooksPath, `added` is also true of our own script
+  const note = advice.added && (at.hooksPath || owner === 'foreign') ? `${advice.file} 里手动加的片段请自行删除` : undefined;
   if (at.linked) return { part: 'git', path: file, action: 'absent', note };
   try {
-    const { owner } = ownerOf(file);
     if (owner === 'edited') return { part: 'git', path: file, action: 'skipped', note: EDITED(file) };
-    // the place our script has now, which is where the old hook goes back to
-    const slot = owner === 'ours' || owner === 'none' ? file : chainedLegacy(at.dir);
+    // a tool installed after us has moved our script aside
+    const mine = [HOOK, LEGACY, OLD].map((name) => path.join(at.dir, name)).filter((f) => ownerOf(f).owner === 'ours');
     const hasPrev = exists(prev);
-    if (!o.dryRun) dropStrayLegacy(at.dir);
+    // the old hook goes where our script is, so to where that tool would have put it
+    const slot = hasPrev && !exists(path.join(at.dir, HOOK)) ? path.join(at.dir, HOOK) : mine[0];
     if (!slot) {
       if (!hasPrev) return { part: 'git', path: file, action: 'absent', note };
       return { part: 'git', path: file, action: 'skipped', note: `pre-push 已被别的工具改写，不动；安装前的 hook 还在 ${prev}，请自行处理` };
     }
-    if (owner === 'none' && !hasPrev) return { part: 'git', path: file, action: 'absent', note };
-    // pre-commit is back at pre-push already; as .legacy its old hook would refuse every push
-    const outdated = hasPrev && slot !== file && byPreCommit(prev);
     if (!o.dryRun) {
-      if (outdated) {
-        fs.rmSync(prev);
-        dropScript(slot);
-      } else if (hasPrev) {
-        fs.renameSync(prev, slot); // replaces our script in one step: content, mode and mtime as before
-      } else dropScript(slot);
+      if (hasPrev) fs.renameSync(prev, slot); // replaces our script in one step: content, mode and mtime as before
+      mine.filter((f) => !hasPrev || f !== slot).forEach(dropScript);
     }
-    return { part: 'git', path: slot, action: 'removed', note: hasPrev && !outdated ? '已还原原来的 hook' : note };
+    return { part: 'git', path: slot, action: 'removed', note: hasPrev ? '已还原原来的 hook' : note };
   } catch (e) {
     return { part: 'git', path: file, action: 'failed', note: msgOf(e) };
   }
@@ -305,15 +274,15 @@ export function uninstallGitHook(o: HooksOptions, d: HooksDeps): PartResult {
 export function statusGitHook(o: HooksOptions, d: HooksDeps): PartResult {
   const at = hooksDirOf(o.cwd, d.git);
   if ('skip' in at) return { part: 'git', path: o.cwd, action: 'skipped', note: at.skip };
-  const advice = adviceFor(at.root, path.join(at.hooksPath ?? at.dir, HOOK), o.cli);
+  const file = spotIn(at.dir);
+  const advice = adviceFor(at.root, at.hooksPath ? path.join(at.hooksPath, HOOK) : file, o.cli);
   if (at.hooksPath) return byHand(advice, whyElsewhere(at), 'installed');
-  const file = chainedLegacy(at.dir) ?? path.join(at.dir, HOOK);
   const { owner, text } = ownerOf(file);
   if (owner === 'ours') return { part: 'git', path: file, action: text === prePushScript(o.cli) ? 'installed' : 'outdated', version: versionOf(text) };
-  const own = ownHookUnderPreCommit(at.dir);
-  if (own) return byHand(adviceFor(at.root, own, o.cli), WOULD_LOSE, 'installed');
-  if (owner === 'foreign' && (advice.added || !renamable(file))) return byHand(advice, MAY_BREAK, 'installed');
-  return { part: 'git', path: file, action: owner === 'edited' ? 'outdated' : 'absent', note: owner === 'edited' ? '内容被改过' : undefined };
+  if (owner === 'edited') return { part: 'git', path: file, action: 'outdated', note: '内容被改过' };
+  if (owner === 'foreign' && path.basename(file) === LEGACY) return byHand(advice, WOULD_LOSE, 'installed');
+  if (owner === 'foreign' && (advice.added || !renamable(file))) return byHand(advice, UNSURE, 'installed');
+  return { part: 'git', path: file, action: 'absent' };
 }
 
 // ---- part: git-template ------------------------------------------------------------------------------------------
