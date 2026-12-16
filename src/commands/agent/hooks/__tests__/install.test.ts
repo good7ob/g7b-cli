@@ -177,6 +177,42 @@ describe('installTaskSync', () => {
     uninstallTaskSync(opts(), deps);
     expect(JSON.parse(read(f))).toEqual({ model: 'opus' });
   });
+  describe('N1 清单丢失 / 旧构建装过：卸载仍删得掉我们的会话 hook', () => {
+    const manifestFile = () => path.join(root, 'data', 'task-sync', 'install-manifest.json');
+    const SESSION = ['SessionStart', 'UserPromptSubmit', 'SessionEnd'];
+    it('删除 manifest 后重装（无需改动、不写文件）再卸载：会话 hook 删掉，Stop 保留，逐字节还原安装前（install-hook 装过 Stop）', () => {
+      fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+      const original = JSON.stringify({ model: 'sonnet', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'good7ob agent report-usage --hook', timeout: 30 }] }] } }, null, 2) + '\n';
+      fs.writeFileSync(path.join(home, '.claude/settings.json'), original);
+      installTaskSync(opts(), deps);
+      fs.rmSync(manifestFile());
+      expect(installTaskSync(opts(), deps).find((x) => x.part === 'claude')?.action).toBe('unchanged');
+      expect(deps.manifest.read().keptEvents ?? {}).toEqual({}); // nothing written → nothing recorded
+      uninstallTaskSync(opts(), deps);
+      expect(read(home, '.claude/settings.json')).toBe(original);
+    });
+    it('干净机器装过、manifest 丢了：卸载删掉全部会话 hook，最多留下 Stop', () => {
+      installTaskSync(opts(), deps);
+      fs.rmSync(manifestFile());
+      installTaskSync(opts(), deps);
+      uninstallTaskSync(opts(), deps);
+      const f = path.join(home, '.claude/settings.json');
+      const hooks = fs.existsSync(f) ? JSON.parse(read(f)).hooks ?? {} : {};
+      for (const e of SESSION) expect(hooks[e]).toBeUndefined();
+      expect(Object.keys(hooks).every((e) => e === 'Stop')).toBe(true);
+    });
+    it('旧构建装过全部 4 个事件（没有 manifest）再用新版装：记录的保留事件最多是 Stop，卸载删掉会话 hook', () => {
+      fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+      const old = { hooks: Object.fromEntries(['SessionStart', 'UserPromptSubmit', 'SessionEnd', 'Stop'].map((e) => [e, [{ hooks: [{ type: 'command', command: e === 'Stop' ? 'good7ob agent report-usage --hook' : `good7ob agent hook ${e === 'SessionStart' ? 'session-start' : e === 'SessionEnd' ? 'session-end' : 'prompt'}`, timeout: 3 }] }]])) };
+      fs.writeFileSync(path.join(home, '.claude/settings.json'), JSON.stringify(old, null, 2) + '\n');
+      expect(installTaskSync(opts(), deps).find((x) => x.part === 'claude')?.action).toBe('updated');
+      const kept = Object.values(deps.manifest.read().keptEvents ?? {}).flat();
+      expect(kept.every((e) => e === 'Stop')).toBe(true);
+      uninstallTaskSync(opts(), deps);
+      const hooks = JSON.parse(read(home, '.claude/settings.json')).hooks ?? {};
+      for (const e of SESSION) expect(hooks[e]).toBeUndefined();
+    });
+  });
   it('--dry-run 什么都不写', () => {
     const r = installTaskSync(opts({ dryRun: true }), deps);
     expect(r.slice(0, 3).map((x) => x.action)).toEqual(['installed', 'installed', 'installed']);

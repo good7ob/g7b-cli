@@ -63,6 +63,8 @@ export const ACTION_TEXT: Record<PartAction, string> = {
 const BLOCK_BEGIN = /<!-- good7ob:task-sync:begin v\d+ -->/;
 
 const SESSION_EVENTS: ManagedEvent[] = ['SessionStart', 'UserPromptSubmit', 'SessionEnd', 'Stop'];
+/** The only managed event another installer (install-hook, usage reporting) may have put there before us. */
+const KEEPABLE: ManagedEvent[] = ['Stop'];
 
 export function realHooksDeps(): HooksDeps {
   return {
@@ -159,15 +161,14 @@ function installClaude(o: HooksOptions, m: InstallManifest): PartResult {
   try {
     const cur = readSettings(file);
     const { settings, changed } = withManagedHooks(cur.value, o.cli, SESSION_EVENTS, o.scope);
-    if (!o.dryRun) {
-      // M5: what was ours before this install (install-hook's Stop) stays when uninstalling
-      m.keptEvents ??= {};
-      if (!(file in m.keptEvents)) m.keptEvents[file] = SESSION_EVENTS.filter((e) => hasManagedHooks(cur.value, o.cli, [e]));
-    }
     if (!changed && cur.exists) return { part: 'claude', path: file, action: 'unchanged' };
     if (!o.dryRun) {
-      rememberOriginal(m, file, cur.raw);
       writeTracked(file, serializeLike(cur.raw, settings), m);
+      // N1: recorded only by an install that really wrote the file, and only the Stop of install-hook can be
+      // "there before us": the session hooks have no other installer (an old build's copies are still ours)
+      rememberOriginal(m, file, cur.raw);
+      m.keptEvents ??= {};
+      if (!(file in m.keptEvents)) m.keptEvents[file] = KEEPABLE.filter((e) => hasManagedHooks(cur.value, o.cli, [e]));
     }
     return { part: 'claude', path: file, action: cur.exists && hasAny(cur.value, o.cli) ? 'updated' : 'installed' };
   } catch (e) {
@@ -184,7 +185,8 @@ function uninstallClaude(o: HooksOptions, m: InstallManifest): PartResult {
   try {
     const cur = readSettings(file);
     if (!cur.exists) return { part: 'claude', path: file, action: 'absent' };
-    const kept = m.keptEvents?.[file] ?? [];
+    // N1: no trustworthy record (manifest lost, other profile, old build) → all our hooks go except, at most, Stop
+    const kept = (m.keptEvents?.[file] ?? KEEPABLE).filter((e) => KEEPABLE.includes(e as ManagedEvent));
     const { settings, changed } = withoutManagedHooks(cur.value, o.cli, SESSION_EVENTS.filter((e) => !kept.includes(e)));
     if (!changed) return { part: 'claude', path: file, action: 'absent' };
     if (!o.dryRun) {
