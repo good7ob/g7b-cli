@@ -9,6 +9,7 @@
 
 import { InputError, fmtDateTime } from '../../utils/cliHelpers';
 import { CLAUDE_SESSION_ENV, SESSION_ENV, SESSION_SHAPE, envSessionId } from '../../services/session';
+import { ClientInfo, SignalResult, SignalTrigger, describeSignal, isSuccessOutcome } from '../../services/taskSync';
 
 export { SESSION_ENV };
 /** Somebody else holds the task (409), like `agent next`'s "slot busy". */
@@ -49,8 +50,23 @@ export function parseEstimate(raw: string | undefined): number | undefined {
   return n;
 }
 
-export function startBody(sessionId: string, estimatedHours?: number) {
-  return { sessionId, ...(estimatedHours != null ? { estimatedHours } : {}) };
+/** What a SKILL-sourced signal carries besides its own fields (api-0004 §6.3 C1 / C2, §6.8 第 5 条). */
+export interface SignalExtra {
+  trigger?: SignalTrigger;
+  client?: ClientInfo;
+}
+
+/**
+ * `source: 'SKILL'` is sent explicitly rather than left to the server's default: an old server ignores it, and the
+ * new one's statistics then never depend on a default.
+ */
+function skillFields(extra?: SignalExtra): Record<string, unknown> {
+  if (!extra) return {};
+  return { source: 'SKILL', ...(extra.trigger ? { trigger: extra.trigger } : {}), ...(extra.client ? { client: extra.client } : {}) };
+}
+
+export function startBody(sessionId: string, estimatedHours?: number, extra?: SignalExtra): Record<string, unknown> {
+  return { sessionId, ...(estimatedHours != null ? { estimatedHours } : {}), ...skillFields(extra) };
 }
 
 export type EndOutcome = { outcome: 'done' | 'blocked'; summary?: string };
@@ -69,8 +85,22 @@ export function parseOutcome(opts: { done?: boolean; blocked?: string; summary?:
   return undefined;
 }
 
-export function endBody(sessionId: string | undefined, force: boolean, outcome?: EndOutcome) {
-  return { ...(sessionId ? { sessionId } : {}), ...(force ? { force: true } : {}), ...(outcome ?? {}) };
+export function endBody(sessionId: string | undefined, force: boolean, outcome?: EndOutcome, extra?: SignalExtra): Record<string, unknown> {
+  return { ...(sessionId ? { sessionId } : {}), ...(force ? { force: true } : {}), ...(outcome ?? {}), ...skillFields(extra) };
+}
+
+/** `r.signal` as one line (`✓ ` success / `! ` otherwise); no signal (old server) → undefined. */
+export function describeSignalLine(r: any): string | undefined {
+  const sig: SignalResult | undefined = r?.signal;
+  if (!sig || typeof sig !== 'object' || !sig.outcome) return undefined;
+  return `${isSuccessOutcome(sig.outcome) ? '✓' : '!'} ${describeSignal(sig)}`;
+}
+
+export const SEAT_DENIED_TEXT = '你在该组织持非开发席位，不能改任务状态（SEAT_PERMISSION_DENIED）。需要的话请组织管理员调整席位';
+
+/** Team plan, a seat without development rights (12-15 decision): HTTP 403 + code SEAT_PERMISSION_DENIED. */
+export function isSeatDenied(e: any): boolean {
+  return e?.status === 403 && e?.code === 'SEAT_PERMISSION_DENIED';
 }
 
 export const execPath = (taskId: number, action: 'start' | 'end') => `/progress/tasks/${taskId}/agent-exec/${action}`;

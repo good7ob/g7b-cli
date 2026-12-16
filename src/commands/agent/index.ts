@@ -22,11 +22,15 @@ import { writeEntry as writeHeartbeatEntry } from '../heartbeat/state';
 import { AgentConfig, requireForward, resolveAgentConfig } from './config';
 import {
   EXIT_HELD,
+  SEAT_DENIED_TEXT,
+  SignalExtra,
   describeConflict,
   describeEnd,
+  describeSignalLine,
   describeStart,
   endBody,
   execPath,
+  isSeatDenied,
   parseEstimate,
   parseOutcome,
   holderOf,
@@ -55,6 +59,11 @@ import { AgentState, AgentStateStore, IDLE, RunnerRegistration } from './state';
 import { registerUsageCommands } from './usageCommand';
 import { registerHookCommands } from './hook';
 import { registerHooksCommands } from './hooks';
+import { SessionStateStore } from './hook/sessionState';
+import { describeResolved, resolveTaskRefForSync } from '../pm/task/ref';
+import { session10Of } from '../../services/session';
+import { clientInfo, describeSignal } from '../../services/taskSync';
+import { CLI_VERSION } from '../../services/version';
 
 /** Step failure message of `agent done --status blocked` without --summary. */
 const BLOCKED_DEFAULT_MESSAGE = '等待人决定后继续（AI 已停止，未替人决定）';
@@ -76,12 +85,72 @@ function fail(prefix: string, e: unknown): never {
 
 /** agent start / end failure: a 409 holder is a state (exit 3, like "busy"), anything else is a plain failure. */
 function failExec(prefix: string, e: unknown, json: boolean | undefined, hintForce: boolean): never {
+  if (isSeatDenied(e)) {
+    if (json) console.log(JSON.stringify({ status: 'seat_denied', message: msgOf(e) }, null, 2));
+    console.error(`✗ ${prefix}: ${SEAT_DENIED_TEXT}`);
+    process.exit(1);
+  }
   const holder = holderOf(e);
   if (!holder) return fail(prefix, e);
   if (json) console.log(JSON.stringify({ status: 'conflict', message: msgOf(e), holder }, null, 2));
   else console.error(describeConflict(e, holder, hintForce));
   process.exit(EXIT_HELD);
 }
+
+/** prd-0192 (api-0004 §6.8 第 4 条): `<task>` is an internal id, or a display number resolved through by-no. */
+async function resolveExecTask(ref: string): Promise<{ id: number; ref: string; displayNo: string | null }> {
+  const raw = String(ref ?? '').trim();
+  const resolved = await resolveTaskRefForSync(raw, process.cwd());
+  const line = describeResolved(raw, resolved);
+  if (line) console.error(line);
+  const displayNo = resolved.task ? String(resolved.task.taskNo ?? raw).replace(/^#/, '') : null;
+  return { id: parseId(resolved.id, 'task'), ref: raw, displayNo };
+}
+
+const skillExtra = (ref: string): SignalExtra => ({
+  trigger: { type: 'MANUAL_CMD', idSource: 'EXPLICIT', ref },
+  client: clientInfo(CLI_VERSION, null),
+});
+
+/** signal.outcome IGNORED (e.g. NO_PERMISSION / SEAT): the call went through but nothing changed → exit 1. */
+function exitIfIgnored(r: any, json: boolean | undefined): void {
+  if (r?.signal?.outcome !== 'IGNORED') return;
+  if (json) console.log(JSON.stringify(r, null, 2));
+  console.error(`✗ ${describeSignal(r.signal)}`);
+  process.exit(1);
+}
+
+/** The hook and the skill share one session state file (rp-pm-sync-0011); failing to write it never fails the command. */
+function rememberSessionTask(sessionId: string, taskId: number, displayNo: string | null, r: any): void {
+  try {
+    const store = new SessionStateStore();
+    const key = session10Of(sessionId);
+    const cur = store.read(key);
+    const at = new Date().toISOString();
+    const same = cur?.taskId === taskId;
+    store.write(key, {
+      taskId,
+      displayNo: r?.signal?.taskNo ?? displayNo ?? (same ? cur!.displayNo : null),
+      startedAt: same ? cur!.startedAt : at,
+      renewedAt: at,
+    });
+  } catch {
+    /* the lease on the server is what counts */
+  }
+}
+
+function forgetSessionTask(sessionId: string | undefined, taskId: number): void {
+  if (!sessionId) return;
+  try {
+    const store = new SessionStateStore();
+    const key = session10Of(sessionId);
+    if (store.read(key)?.taskId === taskId) store.remove(key);
+  } catch {
+    /* see rememberSessionTask */
+  }
+}
+
+const withSignal = (text: string, r: any) => [text, describeSignalLine(r)].filter(Boolean).join('\n');
 
 function loadConfig(): AgentConfig {
   return resolveAgentConfig(configService.get('agent'));
@@ -466,40 +535,52 @@ export function registerAgentCommands(program: Command) {
     });
 
   agent
-    .command('start <taskId>')
-    .description(`Mark the task as executed by this agent session (agent-exec lease; exit ${EXIT_HELD}: another session holds it). A not_started task moves to in_progress first; same session again = renew`)
+    .command('start <task>')
+    .description(`Mark the task as executed by this agent session (agent-exec lease; exit ${EXIT_HELD}: another session holds it). <task>: internal id, or a display number like 41-5. A not_started task moves to in_progress first; same session again = renew`)
     .option('--session <uuid>', 'Session id of this agent window (default: env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID)')
     .option('--estimate <hours>', 'Your own estimate of the work in hours; fills the task\'s estimate and planned end date when they are empty')
     .option('--json', 'Output as JSON')
-    .action(async (taskId, opts) => {
+    .action(async (task, opts) => {
       let r;
+      let sessionId: string;
+      let t: { id: number; ref: string; displayNo: string | null };
       try {
-        const id = parseId(taskId, 'taskId');
-        r = await apiClient.post(execPath(id, 'start'), startBody(requireSessionId(opts.session), parseEstimate(opts.estimate)));
+        sessionId = requireSessionId(opts.session);
+        const estimate = parseEstimate(opts.estimate);
+        t = await resolveExecTask(task);
+        r = await apiClient.post(execPath(t.id, 'start'), startBody(sessionId, estimate, skillExtra(t.ref)));
       } catch (e) {
         return failExec('开始执行失败', e, opts.json, false);
       }
-      console.log(opts.json ? JSON.stringify(r, null, 2) : describeStart(r));
+      exitIfIgnored(r, opts.json);
+      rememberSessionTask(sessionId, t.id, t.displayNo, r);
+      console.log(opts.json ? JSON.stringify(r, null, 2) : withSignal(describeStart(r), r));
     });
 
   agent
-    .command('end <taskId>')
-    .description(`End this session's execution of the task (nothing held = no-op; exit ${EXIT_HELD}: another session holds it)`)
+    .command('end <task>')
+    .description(`End this session's execution of the task (nothing held = no-op; exit ${EXIT_HELD}: another session holds it). <task>: internal id, or a display number like 41-5`)
     .option('--session <uuid>', 'Session id of this agent window (default: env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID; none = match on user + AI employee)')
     .option('--force', 'End somebody else\'s execution (task owner or project admin only)')
     .option('--done', 'The work is finished: the task goes to awaiting acceptance (an AI never completes a task itself)')
     .option('--blocked <reason>', 'The work is stuck: the task goes to blocked with this reason')
     .option('--summary <text>', 'With --done: what was delivered')
     .option('--json', 'Output as JSON')
-    .action(async (taskId, opts) => {
+    .action(async (task, opts) => {
       let r;
+      let sessionId: string | undefined;
+      let t: { id: number; ref: string; displayNo: string | null };
       try {
-        const id = parseId(taskId, 'taskId');
-        r = await apiClient.post(execPath(id, 'end'), endBody(resolveSessionId(opts.session), !!opts.force, parseOutcome(opts)));
+        sessionId = resolveSessionId(opts.session);
+        const outcome = parseOutcome(opts);
+        t = await resolveExecTask(task);
+        r = await apiClient.post(execPath(t.id, 'end'), endBody(sessionId, !!opts.force, outcome, skillExtra(t.ref)));
       } catch (e) {
         return failExec('结束执行失败', e, opts.json, !opts.force);
       }
-      console.log(opts.json ? JSON.stringify(r, null, 2) : describeEnd(r));
+      exitIfIgnored(r, opts.json);
+      forgetSessionTask(sessionId, t.id);
+      console.log(opts.json ? JSON.stringify(r, null, 2) : withSignal(describeEnd(r), r));
     });
 
   agent
