@@ -20,7 +20,7 @@ import {
 } from './usage';
 
 /** arc-0008 §8.7: install-hook stays for old scripts and only does the Stop hook. */
-const MERGED_HINT = '提示：已并入 good7ob agent hooks install（一次装好 skill、会话 hook 与 git hook）';
+const MERGED_HINT = '提示：已并入 good7ob agent hooks install（一次装好 skill 与会话 hook）';
 
 const readStdin = (): string => {
   try {

@@ -83,7 +83,8 @@ describe('good7ob agent hooks', () => {
     const s = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude/settings.json'), 'utf-8'));
     expect(Object.keys(s.hooks)).toEqual(['Stop']);
     expect(s.hooks.Stop).toEqual([{ hooks: [{ type: 'command', command: 'good7ob agent report-usage --hook', timeout: 30 }] }]);
-    expect(r.stdout).toContain('已并入 good7ob agent hooks install');
+    expect(r.stdout).toContain('已并入 good7ob agent hooks install（一次装好 skill 与会话 hook）');
+    expect(r.stdout).not.toContain('git hook'); // L5: PR1 installs no git hook yet
     const again = await runCli(registerAgentCommands, ['agent', 'install-hook']);
     expect(again.stdout).toContain('无需改动');
   });
