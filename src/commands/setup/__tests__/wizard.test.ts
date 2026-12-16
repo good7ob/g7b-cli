@@ -28,6 +28,7 @@ import {
   waitForHeartbeat,
 } from '../wizard';
 import { registerSetupCommands } from '../index';
+import { HooksOptions, PartResult } from '../../agent/hooks/install';
 import { runCli } from '../../../utils/__tests__/cliHarness';
 
 vi.mock('os', async () => {
@@ -64,6 +65,7 @@ interface Harness extends SetupDeps {
   answers: (string | null)[];
   sysCalls: string[];
   installed: number;
+  hookCalls: HooksOptions[];
 }
 
 /**
@@ -95,6 +97,11 @@ function harness(o: { tools?: string[]; exec?: ExecFn; answers?: (string | null)
     answers,
     sysCalls,
     installed: 0,
+    hookCalls: [],
+    installHooks: (ho: HooksOptions): PartResult[] => {
+      (h as Harness).hookCalls.push(ho);
+      return [{ part: 'claude', path: path.join(ho.cwd, '.claude', 'settings.json'), action: 'installed' }];
+    },
     io: {
       interactive: o.interactive ?? true,
       ask: async () => (answers.length ? answers.shift()! : null),
@@ -419,7 +426,7 @@ describe('runSetup', () => {
       updateListenStatus(profileDir(), { lastBeatAt: new Date(h.now() + 1).toISOString() });
     };
     const r = await runSetup(opts(), h);
-    expect(r).toEqual({ tool: 'claude', profile: 'org115-emp41', profileDir: profileDir(), reused: false, mcp: 'configured', online: true });
+    expect(r).toEqual({ tool: 'claude', profile: 'org115-emp41', profileDir: profileDir(), reused: false, mcp: 'configured', hooks: 'installed', online: true });
     expect(h.installed).toBe(1);
     const out = h.out.join('\n');
     expect(out).toContain('✓ 已上线：开发助理（组织 远见科技），配置档 org115-emp41');
@@ -436,6 +443,36 @@ describe('runSetup', () => {
     expect(r).toMatchObject({ online: false, mcp: 'skipped' });
     expect(h.installed).toBe(0);
     expect(h.out.join('\n')).toContain('good7ob --profile org115-emp41 agent listen');
+  });
+
+  it('TS-30 MCP 之后安装任务同步 hooks（--scope project，目录为配置档 work）', async () => {
+    const h = harness();
+    const r = await runSetup(opts({ service: false }), h);
+    expect(h.hookCalls).toEqual([expect.objectContaining({ scope: 'project', cwd: path.join(r.profileDir, 'work'), home, cli: 'good7ob', claude: true, skill: true, codex: true, dryRun: false })]);
+    expect(r.hooks).toBe('installed');
+    const out = h.out.join('\n');
+    expect(out).toContain(`✓ 已安装任务同步 hooks（${path.join(r.profileDir, 'work')}，--scope project）`);
+    expect(out.indexOf('任务同步 hooks')).toBeGreaterThan(out.indexOf('MCP'));
+  });
+
+  it('--no-hooks 不安装', async () => {
+    const h = harness();
+    expect((await runSetup(opts({ service: false, hooks: false }), h)).hooks).toBe('skipped');
+    expect(h.hookCalls).toEqual([]);
+  });
+
+  it('安装失败只警告，setup 照常完成', async () => {
+    const h = harness();
+    h.installHooks = () => {
+      throw new Error('EACCES');
+    };
+    const r = await runSetup(opts({ service: false }), h);
+    expect(r.hooks).toBe('failed');
+    expect(h.err.join('\n')).toContain('! 任务同步 hooks 安装失败（不影响执行任务）: EACCES');
+    const h2 = harness();
+    h2.installHooks = () => [{ part: 'claude', path: '/x/.claude/settings.json', action: 'failed', note: '不是合法 JSON' }];
+    expect((await runSetup(opts({ service: false }), h2)).hooks).toBe('failed');
+    expect(h2.err.join('\n')).toContain('不是合法 JSON');
   });
 
   it('no heartbeat within the limit fails with the status command', async () => {
@@ -459,6 +496,13 @@ describe('good7ob setup (command)', () => {
     expect(h.out.join('\n')).toContain('✓ 已上线');
     expect(new ConfigService({ profile: 'mine', homeDir: home }).get('agent').agentKind).toBe('GEMINI_CLI');
     expect(h.calls.some((c) => c.cmd === 'npx')).toBe(false);
+  });
+
+  it('--no-hooks 传给向导', async () => {
+    const h = harness();
+    const r = await runCli((p) => registerSetupCommands(p, () => h), ['setup', TOKEN, '--api-url', 'https://api-dev.good7ob.net', '--yes', '--no-mcp', '--no-service', '--no-hooks']);
+    expect(r.exitCode).toBeUndefined();
+    expect(h.hookCalls).toEqual([]);
   });
 
   it('a wizard failure prints ✗ and exits 1', async () => {

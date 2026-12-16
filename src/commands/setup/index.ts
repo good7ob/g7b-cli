@@ -13,6 +13,7 @@ import * as tty from 'tty';
 import { Readable, Writable } from 'stream';
 import { enroll } from '../agent/enroll';
 import { buildSpec, install, realSys, which } from '../service/service';
+import { installTaskSync } from '../agent/hooks/install';
 import { ExecOptions, ExecResult, SetupDeps, SetupError, SetupIo, parseAgent, runSetup } from './wizard';
 
 const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -113,6 +114,7 @@ export function realSetupDeps(): SetupDeps {
     env: process.env,
     home: os.homedir(),
     nodeDir: path.dirname(process.execPath),
+    installHooks: (o) => installTaskSync(o),
   };
 }
 
@@ -126,6 +128,7 @@ export function registerSetupCommands(program: Command, deps: () => SetupDeps = 
     .option('--agent <tool>', 'AI tool to use: claude | gemini | codex (default: the first found in that order)')
     .option('--no-mcp', 'Skip adding the good7ob MCP to the AI tool')
     .option('--no-service', 'Configure only; do not install the background service (run `agent listen` yourself)')
+    .option('--no-hooks', 'Skip the task status sync hooks (agent hooks install --scope project in the profile\'s work dir)')
     .action(async (token, opts) => {
       const d = deps();
       try {
@@ -138,6 +141,7 @@ export function registerSetupCommands(program: Command, deps: () => SetupDeps = 
             agent: opts.agent !== undefined ? parseAgent(opts.agent) : undefined,
             mcp: opts.mcp,
             service: opts.service,
+            hooks: opts.hooks,
           },
           d
         );
