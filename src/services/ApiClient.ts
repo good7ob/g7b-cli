@@ -112,7 +112,8 @@ export class ApiClient {
         if (error.response?.status === 401) {
           console.error('Authentication failed. Please check your API key.');
         } else if (error.response?.status === 403) {
-          console.error('Permission denied.');
+          // a seat refusal is explained by the command itself (agent start / end): say it once, not twice
+          if (error.response?.data?.code !== 'SEAT_PERMISSION_DENIED') console.error('Permission denied.');
         } else if (error.response?.status === 404) {
           console.error('Resource not found.');
         } else if (error.message === 'Network Error') {
