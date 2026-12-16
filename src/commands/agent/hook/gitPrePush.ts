@@ -1,0 +1,170 @@
+/**
+ * `agent hook git-pre-push <remote> <url>` (arc-0008 §8.9, api-0004 §6.2.1 K1): the refs git is about to push, one
+ * PUSHED code event per branch that may name a task, one line on stderr per task. The task numbers are the server's to
+ * parse; `mightHaveTaskRef` (refs.ts) only decides whether there is anything to send. Only a repository linked with
+ * `git config --local good7ob.projectId` sends: the hook can also come from the git template, and a runner's
+ * GOOD7OB_TASK_ID does not count here (12-16 decision: no git hook for repositories the runner clones).
+ */
+
+import { spawnSync } from 'child_process';
+import { SignalResult, clientInfo, describeSignal, taskLabel } from '../../../services/taskSync';
+import { HookDeps, HookOutcome, errText, outcomeText } from './events';
+import { mightHaveTaskRef } from './refs';
+import { installedSkillVersion } from './versionCheck';
+
+export interface PushLine { localRef: string; localSha: string; remoteRef: string; remoteSha: string }
+export interface PushCommit { sha: string; subject: string; committedAt: string }
+export interface GitPrePushArgs { remote: string; url?: string; stdin: string; cwd: string }
+export type GitPrePushDeps = HookDeps & { readCommits: typeof readCommits; stderr(line: string): void };
+
+export const CODE_EVENTS_PATH = '/progress/code-events';
+export const NO_TASK_HINT = '本次推送未关联任务，可在分支名或提交信息中写 g7b #编号';
+export const ZERO_SHA = /^0+$/;
+const MAX_COMMITS = 50;
+/** One `git log`; the push waits for it, so no more than a part of the budget. */
+export const GIT_LOG_CAP_MS = 800;
+/** With one of these the next branch would fail the same way. */
+const PLATFORM_DOWN = new Set(['timeout', 'exhausted', 'network', 'auth', 'upgrade']);
+
+const HEADS = 'refs/heads/';
+
+/** The local branch; for `HEAD:x` or `<sha>:x` the remote one; undefined when no branch is pushed (a tag). */
+function branchOf(l: PushLine): string | undefined {
+  if (l.remoteRef.startsWith('refs/tags/')) return undefined;
+  const ref = [l.localRef, l.remoteRef].find((r) => r.startsWith(HEADS));
+  return ref?.slice(HEADS.length);
+}
+
+/** git's stdin, `<local ref> <local sha> <remote ref> <remote sha>` per ref, without deletions and tags. */
+export function parsePushLines(stdin: string): PushLine[] {
+  const out: PushLine[] = [];
+  for (const raw of stdin.split('\n')) {
+    const m = /^(.+) ([0-9a-f]+) (\S+) ([0-9a-f]+)\r?$/.exec(raw); // the local ref may have spaces: HEAD@{1 day ago}
+    if (!m || ZERO_SHA.test(m[2])) continue;
+    const l = { localRef: m[1], localSha: m[2], remoteRef: m[3], remoteSha: m[4] };
+    if (branchOf(l)) out.push(l);
+  }
+  return out;
+}
+
+/** DD20: the repository's name only, never its host, path or the credentials in its URL. */
+export function repoNameOf(url: string | undefined, remote: string): string {
+  const raw = (url || remote).trim();
+  const scheme = /^[a-z][a-z\d+.-]*:\/\/[^/]*/i;
+  const where = scheme.test(raw) ? raw.replace(scheme, '').replace(/[?#].*$/, '') : raw.replace(/^[^/\\:]*:/, '');
+  const parts = where.split(/[\\/]+/).filter(Boolean);
+  if (parts[parts.length - 1] === '.git') parts.pop();
+  const name = (parts.pop() ?? '').split(/[@:]/).pop()!.replace(/\.git$/, '');
+  if (name && !/^\.+$/.test(name)) return name.slice(0, 100);
+  return url && url !== remote ? remote.slice(0, 100) : 'repo';
+}
+
+/**
+ * `git log` arguments for the commits this push brings to the remote: the ones it does not have on any branch, so
+ * merging main into a branch does not report everybody else's commits as this push. A push to a bare URL has no
+ * remote-tracking refs of its own and is compared with all remotes.
+ */
+export function commitRange(line: PushLine, remote: string, url?: string): string[] {
+  const from = ZERO_SHA.test(line.remoteSha) ? line.localSha : `${line.remoteSha}..${line.localSha}`;
+  const known = remote === url ? '--remotes' : `--remotes=${remote}`;
+  return ['log', '--format=%H%x09%cI%x09%s', from, '--not', known, '-n', String(MAX_COMMITS)];
+}
+
+/** The pushed commits, oldest first (the first one naming a task is when its work began, rp-pm-sync-0032). */
+export function readCommits(cwd: string, line: PushLine, remote: string, url: string | undefined, timeoutMs: number): PushCommit[] {
+  const log = (l: PushLine) => {
+    if (timeoutMs <= 0) return undefined;
+    const r = spawnSync('git', ['-c', 'log.showSignature=false', '-c', 'i18n.logOutputEncoding=UTF-8', ...commitRange(l, remote, url), '--'], {
+      cwd,
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, GIT_NO_LAZY_FETCH: '1' }, // a partial clone must not go to the network here
+    });
+    return r.error ? undefined : r;
+  };
+  let r = log(line);
+  // a forced push over commits never fetched: the range cannot be read, take it as a new branch
+  if (r && r.status !== 0 && !ZERO_SHA.test(line.remoteSha)) r = log({ ...line, remoteSha: '0' });
+  if (!r || r.status !== 0) throw new Error('git log failed');
+  return r.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((row) => {
+      const [sha, committedAt, ...subject] = row.split('\t');
+      return { sha, committedAt, subject: subject.join('\t') };
+    })
+    .reverse();
+}
+
+const clip = (s: string, max: number) => s.slice(0, max).replace(/[\ud800-\udbff]$/, '');
+
+/** The request body, within K1's limits (a longer branch or a SHA-256 id would have the whole event refused). */
+export function codeEventBody(o: { branch: string; repo: string; projectId: number; commits: PushCommit[]; pushedAt: string; client: ReturnType<typeof clientInfo> }): Record<string, unknown> {
+  return {
+    kind: 'PUSHED',
+    projectId: o.projectId,
+    repo: { name: o.repo },
+    branch: clip(o.branch, 255),
+    pushedAt: o.pushedAt,
+    commits: o.commits.filter((c) => /^[0-9a-f]{40}$/.test(c.sha)).map((c) => ({ ...c, subject: clip(c.subject, 300) })),
+    client: o.client,
+  };
+}
+
+export function describePushResult(r: SignalResult): string {
+  const text =
+    r.outcome === 'ADVANCED' ? `${taskLabel(r)} 已转进行中` : r.outcome === 'ALREADY' ? `${taskLabel(r)} 已在进行中` : describeSignal(r);
+  // the server's text goes to a terminal: no control characters
+  // eslint-disable-next-line no-control-regex
+  return `good7ob：${text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')}`;
+}
+
+export async function onGitPrePush(args: GitPrePushArgs, d: GitPrePushDeps): Promise<HookOutcome> {
+  const projectId = d.gitProjectId(args.cwd);
+  if (projectId === undefined) return { outcome: 'UNLINKED' };
+  const lines = parsePushLines(args.stdin);
+  if (!lines.length) return { outcome: 'NO_BRANCH' };
+
+  const repo = repoNameOf(args.url, args.remote);
+  const pushedAt = new Date(d.now()).toISOString();
+  const client = clientInfo(d.cliVersion, installedSkillVersion(args.cwd, d.home));
+  const results: SignalResult[] = [];
+  let err: string | undefined;
+  let news = false; // a new branch or new commits: something the hint could be about
+  for (const line of lines) {
+    const branch = branchOf(line)!;
+    let commits: PushCommit[] = [];
+    try {
+      commits = d.readCommits(args.cwd, line, args.remote, args.url, d.budget.timeoutFor(GIT_LOG_CAP_MS));
+    } catch (e) {
+      err ??= (e as Error).message; // the branch name alone can still name the task
+    }
+    news = news || commits.length > 0 || ZERO_SHA.test(line.remoteSha);
+    if (!mightHaveTaskRef(branch, commits.map((c) => c.subject))) continue;
+    try {
+      const r = await d.http.post(CODE_EVENTS_PATH, codeEventBody({ branch, repo, projectId, commits, pushedAt, client }), d.budget);
+      if (Array.isArray(r?.results)) results.push(...r.results);
+      else err ??= 'no results';
+    } catch (e) {
+      err ??= errText(e);
+      if (PLATFORM_DOWN.has((e as { kind?: string })?.kind ?? '')) break;
+    }
+  }
+
+  if (!results.length) {
+    if (err) return { err };
+    if (news) d.stderr(`good7ob：${NO_TASK_HINT}`);
+    return { outcome: 'NO_TASK' };
+  }
+  // FAILED is a passing fault of the server: only the log says so, as for the session hooks
+  for (const text of new Set(results.filter((r) => r.outcome !== 'FAILED').map(describePushResult))) d.stderr(text);
+  if (results.some((r) => r.outcome === 'FAILED')) err ??= 'signal FAILED';
+  const ids = new Set(results.map((r) => r.taskId));
+  return {
+    ...(ids.size === 1 ? { taskId: results[0].taskId } : {}),
+    outcome: [...new Set(results.map(outcomeText))].join(','),
+    ...(err ? { err } : {}),
+  };
+}
