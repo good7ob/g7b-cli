@@ -90,11 +90,25 @@ describe('onPrompt', () => {
     expect(d.http.post).not.toHaveBeenCalled();
     expect(o.additionalContext).toBe('无法确定项目，请运行 good7ob pm project use <id>');
   });
-  it('显示号解析不到：提示确认任务号，不发开始信号', async () => {
+  it('M7 提示词的显示号解析不到：保持安静（同分支来源），不发开始信号', async () => {
     const d = fakeDeps({ configured: { projectId: 1 } });
     d.http.get.mockRejectedValue(Object.assign(new Error('任务不存在'), { kind: 'biz', code: 1002 }));
     const o = await onPrompt({ session_id: 's1', prompt: '做 #99-1' }, d);
     expect(d.http.post).not.toHaveBeenCalled();
+    expect(o.additionalContext).toBeUndefined();
+    expect(o.outcome).toBe('NOT_FOUND');
+  });
+  it('M7 提示词点名的任务开始信号回 NOT_FOUND：也保持安静', async () => {
+    const d = fakeDeps({ configured: { projectId: 1 } });
+    d.http.get.mockResolvedValue({ id: 165, taskNo: '41-5' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, taskNo: '41-5', source: 'HOOK', outcome: 'IGNORED', reason: 'NOT_FOUND' } });
+    const o = await onPrompt({ session_id: 's1', prompt: '做 #41-5' }, d);
+    expect(o.additionalContext).toBeUndefined();
+  });
+  it('M7 环境变量点名的显示号解析不到：仍提示确认任务号', async () => {
+    const d = fakeDeps({ configured: { projectId: 1 }, env: { GOOD7OB_TASK_ID: '99-1' } });
+    d.http.get.mockRejectedValue(Object.assign(new Error('任务不存在'), { kind: 'biz', code: 1002 }));
+    const o = await onPrompt({ session_id: 's1', prompt: '继续' }, d);
     expect(o.additionalContext).toBe('任务 #99-1 不存在或无权编辑，请确认任务号');
   });
   it('TS-36 已完成：不改状态，提示「已完成，请确认任务号」', async () => {

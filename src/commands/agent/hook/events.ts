@@ -84,11 +84,16 @@ function endHint(taskId: number): string {
   return `完成时请运行 good7ob agent end ${taskId} --done --summary "<交付了什么>"；卡住时 good7ob agent end ${taskId} --blocked "<原因>"`;
 }
 
+/**
+ * A branch (arc R1) or a `#N` in free prompt text is a weak hint: naming no task of yours stays silent.
+ * Env and a task link are explicit and still say so.
+ */
+const weakSource = (s: IdSource) => s === 'BRANCH' || s === 'PROMPT';
+
 /** Context for a start signal that did not start the task. */
 function ignoredText(s: SignalResult, idSource: IdSource): string | undefined {
   if (s.reason === 'STATUS_NOT_ALLOWED' && s.fromStatus === 'completed') return `任务 ${taskLabel(s)} 已完成，请确认任务号`;
-  // a branch is a weak hint (arc R1): a branch naming no task of yours stays silent
-  if (idSource === 'BRANCH' && s.reason === 'NOT_FOUND') return undefined;
+  if (weakSource(idSource) && s.reason === 'NOT_FOUND') return undefined;
   return describeSignal(s);
 }
 
@@ -111,7 +116,7 @@ async function startFrom(
     } catch (e: any) {
       const notFound = e?.kind === 'biz' || (e?.kind === 'http' && e?.status === 404);
       return {
-        additionalContext: notFound && ref.idSource !== 'BRANCH' ? `任务 #${ref.no} 不存在或无权编辑，请确认任务号` : undefined,
+        additionalContext: notFound && !weakSource(ref.idSource) ? `任务 #${ref.no} 不存在或无权编辑，请确认任务号` : undefined,
         outcome: notFound ? 'NOT_FOUND' : undefined,
         err: errText(e),
       };

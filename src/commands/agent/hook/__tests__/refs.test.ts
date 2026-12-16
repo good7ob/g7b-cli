@@ -18,6 +18,19 @@ describe('refsFromPrompt', () => {
     expect(refsFromPrompt('```\n#41-5\n```\n以及 `#41-6`')).toEqual([]);
   });
   it('中文紧挨着也算', () => expect(refsFromPrompt('做#41-5。')[0]).toMatchObject({ no: '41-5' }));
+  it('M7 # 前是 PR/MR/issue（不分大小写，可有空格）的不算', () => {
+    expect(refsFromPrompt('看下 PR #12、pr #13、MR #3、mr#4、Issue #5、ISSUE  #6')).toEqual([]);
+    expect(refsFromPrompt('合了 PR #12 之后做 #41-5').map(refKey)).toEqual(['no:41-5']);
+  });
+  it('M7 有前导 0 的、6 位及以上纯数字的不算', () => {
+    expect(refsFromPrompt('#041 #0 #07-1 #41-05 #123456 #1234567')).toEqual([]);
+    expect(refsFromPrompt('#12345')).toMatchObject([{ no: '12345' }]);
+    expect(refsFromPrompt('#41-10')).toMatchObject([{ no: '41-10' }]);
+  });
+  it('M7 列表编号 #1. 不算', () => {
+    expect(refsFromPrompt('#1. 先做这个\n#2. 再做那个')).toEqual([]);
+    expect(refsFromPrompt('#41-5. 这个')).toMatchObject([{ no: '41-5' }]);
+  });
   it('stripCode 去掉代码块（含未闭合的）与行内代码', () => {
     expect(stripCode('a `b` c ```\nd')).not.toMatch(/b|d/);
   });

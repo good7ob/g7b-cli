@@ -15,8 +15,10 @@ export type RefPick = { status: 'one'; ref: TaskRef } | { status: 'many'; refs: 
 const FENCE = /```[\s\S]*?(?:```|$)/g;
 const INLINE = /`[^`\n]*`/g;
 const LINK = /\/project-management\/detail\/\d+\?(?:[^\s#]*&)?taskId=(\d{1,18})(?!\d)/g;
-// arc-0008 §8.2 as written: not after a letter, digit, `/` or `#` (backend#1638, PR#12, a/#3)
-const HASH = /(?<![\w/#])#(\d{1,9})(?:-(\d{1,6}))?(?![\d\w])/g;
+// arc-0008 §8.2: not after a letter, digit, `/` or `#` (backend#1638, PR#12, a/#3), nor after `PR` / `MR` / `issue`
+// and spaces (PR #12). No leading 0 (#041, #41-05); a bare number has at most 5 digits (#123456 is no task number)
+// and is not a list item (#1.). Groups: 1-2 = `N-M`, 3 = bare `N`.
+const HASH = /(?<![\w/#])(?<!\b(?:pr|mr|issue)\s*)#(?:([1-9]\d{0,8})-([1-9]\d{0,5})|([1-9]\d{0,4})(?!\.))(?![\d\w]|-\d)/gi;
 const ENV_ID = /^\d+$/;
 const ENV_NO = /^\d+-\d+$/;
 // last branch segment only (arc R1): `N-M` first (41-5-signal, 2026-12), else a leading number (83-sync, 165)
@@ -47,7 +49,7 @@ export function refsFromPrompt(prompt: string): TaskRef[] {
     found.push({ at: (m.index ?? 0) + m[0].length - raw.length, ref: { kind: 'id', id: Number(m[1]), raw, idSource: 'LINK' } });
   }
   for (const m of text.matchAll(HASH)) {
-    const no = m[2] != null ? `${m[1]}-${m[2]}` : m[1];
+    const no = m[3] != null ? m[3] : `${m[1]}-${m[2]}`;
     found.push({ at: m.index ?? 0, ref: { kind: 'no', no, raw: m[0], idSource: 'PROMPT' } });
   }
   return found.sort((a, b) => a.at - b.at).map((f) => f.ref);
