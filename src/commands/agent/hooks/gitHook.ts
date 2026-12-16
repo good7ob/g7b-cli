@@ -76,16 +76,32 @@ const real = (p: string) => {
   }
 };
 
-/** The shared hooks directory; `hooksPath` is set when `core.hooksPath` (any level) sends git somewhere else. */
-export function hooksDirOf(cwd: string, git: HooksDeps['git']): { dir: string; hooksPath?: string } | { skip: string } {
+/** Is the hooks directory a link to somewhere outside the .git directory (the repository's own versioned files, say)? */
+function leadsOutside(dir: string, common: string): boolean {
+  if (!exists(dir)) return false;
+  try {
+    const rel = path.relative(fs.realpathSync(common), fs.realpathSync(dir));
+    return rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  } catch {
+    return true; // a dangling link
+  }
+}
+
+/**
+ * The shared hooks directory. `hooksPath` is set when the hooks git runs are not ours to change: `core.hooksPath` (any
+ * level) names another directory, or `dir` itself is a link out of .git (`linked`; then nothing in it is touched).
+ */
+export function hooksDirOf(cwd: string, git: HooksDeps['git']): { dir: string; hooksPath?: string; linked?: boolean } | { skip: string } {
   const root = repoRootOf(cwd, git);
   const common = root && git(['rev-parse', '--git-common-dir'], root);
   if (!root || !common || common.status !== 0) return { skip: '不是 git 仓库' };
-  const dir = path.join(path.resolve(root, common.stdout.trim()), 'hooks');
+  const gitDir = path.resolve(root, common.stdout.trim());
+  const dir = path.join(gitDir, 'hooks');
+  const linked = leadsOutside(dir, gitDir);
   const conf = git(['config', '--type=path', '--get', 'core.hooksPath'], root);
-  if (conf.status !== 0) return { dir };
-  const hooksPath = path.resolve(root, conf.stdout.trim());
-  return real(hooksPath) === real(dir) ? { dir } : { dir, hooksPath };
+  const configured = conf.status === 0 ? path.resolve(root, conf.stdout.trim()) : undefined;
+  if (configured && real(configured) !== real(dir)) return { dir, hooksPath: configured, linked };
+  return linked ? { dir, hooksPath: dir, linked } : { dir };
 }
 
 // ---- files -------------------------------------------------------------------------------------------------------
@@ -176,8 +192,9 @@ function snippetIn(hooksPath: string): string | undefined {
   });
 }
 
-function hooksPathResult(o: HooksOptions, hooksPath: string): PartResult {
-  const note = `仓库设置了 core.hooksPath（${hooksPath}），不改；推送要同步任务，请手动把 ${o.cli} agent hook git-pre-push 加进那里的 pre-push`;
+function hooksPathResult(o: HooksOptions, { dir, hooksPath }: { dir: string; hooksPath: string }): PartResult {
+  const why = hooksPath === dir ? `${dir} 是指向 ${real(dir)} 的链接` : `仓库设置了 core.hooksPath（${hooksPath}）`;
+  const note = `${why}，不改；推送要同步任务，请手动把 ${o.cli} agent hook git-pre-push 加进那里的 pre-push`;
   return { part: 'git', path: path.join(hooksPath, HOOK), action: 'skipped', note, snippet: manualSnippet(o.cli) };
 }
 
@@ -208,7 +225,7 @@ export function installGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest
   if (!linked) return { part: 'git', path: file, action: 'skipped', note: '仓库未关联项目' };
   if (at.hooksPath) {
     const added = snippetIn(at.hooksPath);
-    return added ? { part: 'git', path: added, action: 'unchanged', note: 'core.hooksPath 的 hook 里已有' } : hooksPathResult(o, at.hooksPath);
+    return added ? { part: 'git', path: added, action: 'unchanged', note: '已手动加入' } : hooksPathResult(o, { dir: at.dir, hooksPath: at.hooksPath });
   }
   const prev = file + PREV_SUFFIX;
   const script = prePushScript(o.cli);
@@ -247,6 +264,7 @@ export function uninstallGitHook(o: HooksOptions, d: HooksDeps, m: InstallManife
   const prev = file + PREV_SUFFIX;
   const added = at.hooksPath && snippetIn(at.hooksPath);
   const note = added ? `${added} 里手动加的片段请自行删除` : undefined;
+  if (at.linked) return { part: 'git', path: file, action: 'absent', note };
   try {
     const { owner } = ownerOf(file, m);
     if (owner === 'edited') return { part: 'git', path: file, action: 'skipped', note: EDITED(file) };
@@ -280,7 +298,7 @@ export function statusGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest)
   if ('skip' in at) return { part: 'git', path: o.cwd, action: 'skipped', note: at.skip };
   if (at.hooksPath) {
     const added = snippetIn(at.hooksPath);
-    return added ? { part: 'git', path: added, action: 'installed', note: 'core.hooksPath，手动加入' } : hooksPathResult(o, at.hooksPath);
+    return added ? { part: 'git', path: added, action: 'installed', note: '已手动加入' } : hooksPathResult(o, { dir: at.dir, hooksPath: at.hooksPath });
   }
   const file = chainedLegacy(at.dir, m) ?? path.join(at.dir, HOOK);
   const { owner, text } = ownerOf(file, m);

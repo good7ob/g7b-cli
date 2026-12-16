@@ -346,6 +346,44 @@ describe('core.hooksPath（husky）', () => {
   });
 });
 
+describe('.git/hooks 是指向仓库里目录的链接', () => {
+  const versioned = () => path.join(repo, 'githooks');
+  const files = () => Object.fromEntries(fs.readdirSync(versioned()).map((f) => [f, text(path.join(versioned(), f))]));
+  beforeEach(() => {
+    fs.rmSync(path.join(repo, '.git/hooks'), { recursive: true });
+    fs.mkdirSync(versioned());
+    fs.symlinkSync('../githooks', path.join(repo, '.git/hooks'));
+  });
+  it.each([['没有 pre-push', {}], ['有 pre-push', { 'pre-push': NO_MAIN }]])('装和卸载都不动那个目录，只给片段（%s）', (_n, given) => {
+    for (const [f, t] of Object.entries(given)) writeHook(path.join(versioned(), f), t as string);
+    const r = install();
+    expect(r).toMatchObject({ action: 'skipped', snippet: manualSnippet('good7ob') });
+    expect(r.note).toContain(versioned());
+    expect(r.note).not.toContain('core.hooksPath');
+    expect(status().action).toBe('skipped');
+    expect(uninstall().action).toBe('absent');
+    expect(files()).toEqual(given);
+  });
+  it('core.hooksPath 又写了 .git/hooks：一样不动', () => {
+    git('config', 'core.hooksPath', '.git/hooks');
+    expect(install().action).toBe('skipped');
+    expect(files()).toEqual({});
+  });
+  it('提交进仓库的正是我们的脚本：卸载也不删', () => {
+    writeHook(path.join(versioned(), 'pre-push'), prePushScript('good7ob'));
+    expect(install()).toMatchObject({ action: 'unchanged' });
+    expect(uninstall().note).toContain('自行删除');
+    expect(Object.keys(files())).toEqual(['pre-push']);
+  });
+  it('链接仍在 .git 里面：照常安装', () => {
+    fs.unlinkSync(path.join(repo, '.git/hooks'));
+    fs.mkdirSync(path.join(repo, '.git/hooks-real'));
+    fs.symlinkSync('hooks-real', path.join(repo, '.git/hooks'));
+    expect(install().action).toBe('installed');
+    expect(uninstall().action).toBe('removed');
+  });
+});
+
 describe('git 部件：卸载逐字节还原', () => {
   it.each([['没有 hook', undefined], ['原来有 hook', NO_MAIN]])('TS-27 安装 → 重装 → 卸载（%s）', (_n, body) => {
     git('config', '--unset', 'good7ob.projectId');
