@@ -215,7 +215,7 @@ describe('readCommits（真实 git）', () => {
   it('超过 50 条也都读到（标题再长也行）；git 出错时抛出', () => {
     const tree = git('rev-parse', 'HEAD^{tree}');
     let tip = git('rev-parse', 'HEAD');
-    for (let i = 0; i < 60; i++) tip = execFileSync('git', ['-C', repo, 'commit-tree', tree, '-p', tip], { input: `c${i} ${'x'.repeat(30_000)}`, encoding: 'utf-8' }).trim();
+    for (let i = 0; i < 60; i++) tip = git('commit-tree', tree, '-p', tip, '-m', `c${i} ${'x'.repeat(30_000)}`);
     const r = subjects(readCommits(repo, at(tip), 5000)).map((s: string) => s.split(' ')[0]);
     expect([r.length, r[0], r[59]]).toEqual([60, 'c0', 'c59']);
     expect(() => readCommits(repo, at('c'.repeat(40)), 5000)).toThrow('git log');
