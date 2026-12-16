@@ -364,11 +364,8 @@ export function registerAgentCommands(program: Command) {
       // prd-0192 (arc-0008 §8.11): a busy slot's agent-exec lease is renewed every 20 minutes on this heartbeat
       const renewLease = createLeaseRenewer({ api: apiClient, store, log, client: clientInfo(CLI_VERSION, null) });
       const beat = async () => {
-        try {
-          await renewLease();
-        } catch {
-          /* never stops the heartbeat */
-        }
+        // not awaited: a slow renewal (≤ 3 s, never two at once) must not hold up the heartbeat
+        void renewLease().catch(() => undefined);
         const r = await sendBeat(hbRunner);
         beatKeyRejected = !!r.keyRejected;
         if (r.result === 'ok') updateListenStatus(statusDir, { lastBeatAt: new Date().toISOString() });

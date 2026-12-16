@@ -192,3 +192,15 @@ describe('prd-0192 runner session (arc-0008 §8.11)', () => {
     expect((store.read() as any).sessionId).toBeUndefined();
   });
 });
+
+describe('M4 转交给命令时把子进程 pid 记进工作槽', () => {
+  it('forward 返回 pid → 槽里有 childPid；返回 undefined（webhook / 命令已退出）不写', async () => {
+    const { store, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165 }) });
+    await runRound({ ...deps, runnerId: 12 }, async () => 4242);
+    expect(store.read()).toMatchObject({ status: 'busy', taskId: 165, childPid: 4242 });
+    const b = setup({ get: async () => [{ id: 166 }], post: async () => ({ id: 166 }) });
+    await runRound({ ...b.deps, runnerId: 12 }, async () => undefined);
+    expect((b.store.read() as any).childPid).toBeUndefined();
+  });
+});
+

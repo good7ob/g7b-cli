@@ -55,9 +55,11 @@ describe('forwardCommand', () => {
     await expect(forwardCommand('exit 3', task, 1000)).rejects.toThrow(/code=3/);
   });
 
-  it('succeeds when the command exits 0 or keeps running', async () => {
+  it('succeeds when the command exits 0 or keeps running; a running command yields its pid (M4)', async () => {
     await expect(forwardCommand('true {taskId}', task, 1000)).resolves.toBeUndefined();
-    await expect(forwardCommand('sleep 1', task, 100)).resolves.toBeUndefined();
+    const pid = await forwardCommand('sleep 1', task, 100);
+    expect(typeof pid).toBe('number');
+    expect(() => process.kill(pid as number, 0)).not.toThrow();
   });
 });
 

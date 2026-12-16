@@ -111,15 +111,17 @@ export function childEnv(task: Pick<ForwardTask, 'id' | 'stepId' | 'sessionId'>,
 /**
  * Starts the command detached; failure = spawn error or non-zero exit within `watchMs`.
  * `env` = extra variables for the child on top of this process's (a profile's env file: model keys).
+ * Resolves with the child's pid when it is still running after `watchMs` (listen renews the lease only while it
+ * lives, 12-16 review M4); a command that already exited 0 (it backgrounded the agent itself) gives undefined.
  */
-export function forwardCommand(template: string, task: ForwardTask, watchMs = 2000, env?: Record<string, string>): Promise<void> {
+export function forwardCommand(template: string, task: ForwardTask, watchMs = 2000, env?: Record<string, string>): Promise<number | undefined> {
   const command = renderCommand(template, task);
   return new Promise((resolve, reject) => {
     const child = spawn(command, { shell: true, detached: true, stdio: 'ignore', env: childEnv(task, env) });
     const timer = setTimeout(() => {
       child.removeAllListeners();
       child.unref();
-      resolve();
+      resolve(child.pid);
     }, watchMs);
     child.once('error', (e) => {
       clearTimeout(timer);
@@ -127,7 +129,7 @@ export function forwardCommand(template: string, task: ForwardTask, watchMs = 20
     });
     child.once('exit', (code, signal) => {
       clearTimeout(timer);
-      if (code === 0) resolve();
+      if (code === 0) resolve(undefined);
       else reject(new Error(`命令 ${watchMs}ms 内退出 (code=${code}${signal ? `, signal=${signal}` : ''}): ${command}`));
     });
   });

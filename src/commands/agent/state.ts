@@ -29,6 +29,8 @@ export interface SlotTask {
   usageRecordedAt?: string;
   /** prd-0192 (arc-0008 §8.11): agent-exec session the claim opened (`runnerSessionId`, ≤ 10 characters); listen renews it. */
   sessionId?: string | null;
+  /** pid of the forwarded command while it runs (12-16 review M4): the lease is renewed only while it lives. */
+  childPid?: number | null;
 }
 
 export type BusyState = { status: 'busy' | 'timeout' } & SlotTask;

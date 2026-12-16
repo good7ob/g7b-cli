@@ -153,7 +153,7 @@ async function claimNext(deps: RoundDeps): Promise<{ task: any | null; refused: 
 /** `forward` given (listen): hand the claimed task over; on failure release it and free the slot. */
 export async function runRound(
   deps: RoundDeps,
-  forward?: (task: ForwardTask) => Promise<void>
+  forward?: (task: ForwardTask) => Promise<number | undefined | void>
 ): Promise<RoundResult> {
   const { api, store, cfg } = deps;
   const now = deps.now ?? Date.now;
@@ -174,7 +174,13 @@ export async function runRound(
   if (result.kind !== 'claimed' || !forward) return result;
   const slot = result.state;
   try {
-    await forward(toForwardTask(slot));
+    const pid = await forward(toForwardTask(slot));
+    if (typeof pid === 'number' && pid > 0) {
+      await store.withLock(async () => {
+        const cur = store.read();
+        if (cur.status !== 'idle' && cur.taskId === slot.taskId) store.write({ ...cur, childPid: pid });
+      });
+    }
     log(`任务 #${slot.taskId} 已转交本机 agent`);
     return result;
   } catch (e) {

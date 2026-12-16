@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { LEASE_RENEW_INTERVAL_MS, createLeaseRenewer, runnerSessionId } from '../leaseRenew';
 import { AgentStateStore, IDLE, busyState } from '../state';
+import { SessionStateStore } from '../hook/sessionState';
 import { SESSION_SHAPE, session10Of } from '../../../services/session';
 
 let dir: string;
@@ -48,7 +49,7 @@ describe('leaseRenew', () => {
     expect(api.post).not.toHaveBeenCalled();
     now += 20 * 60_000;
     await renew();
-    expect(api.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start', { sessionId: 'rct4l', source: 'SKILL', client: { cliVersion: '0.6.0', rulesVersion: null } });
+    expect(api.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start', { sessionId: 'rct4l', source: 'SKILL', client: { cliVersion: '0.6.0', rulesVersion: null } }, { timeout: 3000 });
     now += 60_000;
     await renew();
     expect(api.post).toHaveBeenCalledTimes(1);
@@ -75,4 +76,65 @@ describe('leaseRenew', () => {
     expect(log).toHaveBeenCalledTimes(1);
     expect(log.mock.calls[0][0]).toContain('network down');
   });
+
+  describe('M4 子进程结束、会话已结束就停止续期', () => {
+    const T0 = Date.parse('2026-12-16T00:00:00Z');
+    const setup = (slot: Record<string, unknown> = {}) => {
+      let now = T0;
+      const store = new AgentStateStore(dir);
+      store.write({ ...busyState({ id: 165 } as any, now, 600), sessionId: 'rct4l', ...slot });
+      const sessions = new SessionStateStore(path.join(dir, 'sessions'));
+      const api = { post: vi.fn().mockResolvedValue({ signal: { outcome: 'RENEWED' } }) };
+      const alive = vi.fn(() => true);
+      const log = vi.fn();
+      const renew = createLeaseRenewer({ api, store, log, now: () => now, sessions, alive });
+      const tick = async (min = 21) => {
+        now += min * 60_000;
+        await renew();
+      };
+      return { store, sessions, api, alive, log, tick, renew };
+    };
+    it('槽里记的子进程 pid 不在了：不再续期', async () => {
+      const t = setup({ childPid: 4242 });
+      await t.tick();
+      expect(t.api.post).toHaveBeenCalledTimes(1);
+      expect(t.alive).toHaveBeenCalledWith(4242);
+      t.alive.mockReturnValue(false);
+      await t.tick();
+      await t.tick();
+      expect(t.api.post).toHaveBeenCalledTimes(1);
+      expect(t.log).toHaveBeenCalledTimes(1);
+      expect(t.log.mock.calls[0][0]).toContain('子进程');
+    });
+    it('会话状态文件出现过、后来被删（agent end / session-end）：不再续期', async () => {
+      const t = setup();
+      t.sessions.write('rct4l', { taskId: 165, displayNo: null, startedAt: 'a', renewedAt: 'a' });
+      await t.tick();
+      expect(t.api.post).toHaveBeenCalledTimes(1);
+      t.sessions.remove('rct4l');
+      await t.tick();
+      expect(t.api.post).toHaveBeenCalledTimes(1);
+    });
+    it('续期回 RELEASED / IGNORED：停止，不再发', async () => {
+      for (const outcome of ['RELEASED', 'IGNORED']) {
+        const t = setup();
+        t.api.post.mockResolvedValue({ signal: { outcome } });
+        await t.tick();
+        await t.tick();
+        expect(t.api.post).toHaveBeenCalledTimes(1);
+      }
+    });
+    it('续期进行中再被调用不叠加请求（心跳不等续期）', async () => {
+      const t = setup();
+      let release!: () => void;
+      t.api.post.mockImplementation(() => new Promise((r) => (release = () => r({}))));
+      const first = t.tick();
+      await new Promise((r) => setTimeout(r, 0));
+      await t.renew();
+      expect(t.api.post).toHaveBeenCalledTimes(1);
+      release();
+      await first;
+    });
+  });
 });
+
