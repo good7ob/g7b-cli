@@ -70,7 +70,7 @@ function depsWith(h: HookHttp): HookDeps {
 }
 
 const registerWith = (factory: (event: any, scope: any) => HookDeps) => (program: Command) => registerHookCommands(program.command('agent'), factory);
-const stdin = (text: string) => vi.spyOn(hookIo, 'readStdin').mockReturnValue(text);
+const stdin = (text: string) => vi.spyOn(hookIo, 'readStdin').mockResolvedValue({ text, timedOut: false });
 const logOf = (...p: string[]) => fs.readFileSync(path.join(tmpHome, ...p, 'task-sync', 'hook.log'), 'utf-8');
 
 describe('good7ob agent hook (command level)', () => {
@@ -105,6 +105,15 @@ describe('good7ob agent hook (command level)', () => {
     expect(r.exitCode).toBeUndefined();
     expect(r.stdout).toBe('');
     expect(logOf('.good7ob')).toMatch(/prompt task=- outcome=- ms=\d+ err=stdin 不是 JSON/);
+  });
+  it('M1 stdin 在预算内没读完：放弃，日志记 stdin timeout，不发请求', async () => {
+    vi.spyOn(hookIo, 'readStdin').mockResolvedValue({ text: '{"session_id":"s1","pro', timedOut: true });
+    const d = depsWith({ hasKey: () => true, get: vi.fn(), post: vi.fn() });
+    const r = await runCli(registerWith(() => d), ['agent', 'hook', 'prompt'], ok(null));
+    expect(r.exitCode).toBeUndefined();
+    expect(r.stdout).toBe('');
+    expect(d.http.post).not.toHaveBeenCalled();
+    expect(logOf('.good7ob')).toMatch(/prompt task=- outcome=- ms=\d+ err=stdin timeout/);
   });
   it('事件里抛出的异常也被吞掉', async () => {
     stdin('{"session_id":"s1","prompt":"#41-5"}');

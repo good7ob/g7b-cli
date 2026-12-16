@@ -7,28 +7,21 @@
 
 import { Command } from 'commander';
 import { spawnSync } from 'child_process';
-import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import configService from '../../../services/ConfigService';
 import { CLI_VERSION, upgradeSteps } from '../../../services/version';
 import { gitProjectId } from '../../pm/task/ref';
-import { createBudget, processStartMs } from './budget';
+import { Budget, createBudget, processStartMs } from './budget';
 import { HookDeps, HookOutcome, onPrompt, onSessionEnd, onSessionStart, renderHookStdout } from './events';
 import { createHookHttp } from './hookHttp';
 import { HookEvent, appendHookLog } from './hookLog';
 import { HookScope, UnlinkedHintStore } from './linkGate';
 import { SessionStateStore, taskSyncDir } from './sessionState';
+import { StdinRead, readStdinWithin } from './stdin';
 
-/** The hook JSON on stdin; a terminal (manual run) counts as `{}`. */
-export function readHookStdin(): string {
-  try {
-    if (process.stdin.isTTY) return '{}';
-    return fs.readFileSync(0, 'utf-8');
-  } catch {
-    return '';
-  }
-}
+/** Reading stdin gets at most this much of the budget (Claude Code writes it at once and closes it). */
+export const STDIN_CAP_MS = 1000;
 
 /**
  * Indirection so command-level tests can feed stdin and keep the process. `finish` writes the hook JSON and exits 0
@@ -36,7 +29,7 @@ export function readHookStdin(): string {
  * loop to drain could keep the hook alive past Claude Code's 5-second limit although our budget ended at 2.8 s.
  */
 export const hookIo = {
-  readStdin: (): string => readHookStdin(),
+  readStdin: (budget: Budget): Promise<StdinRead> => readStdinWithin(budget.timeoutFor(STDIN_CAP_MS)),
   finish: (out: string): void => {
     process.stdout.write(out ? `${out}\n` : '', () => process.exit(0));
   },
@@ -95,7 +88,12 @@ export async function runHook(event: keyof typeof HANDLERS, scope: HookScope, fa
   try {
     d = factory(event, scope);
     if (!d.http.hasKey()) return; // not logged in: no request, nothing to say
-    const raw = hookIo.readStdin();
+    const read = await hookIo.readStdin(d.budget);
+    if (read.timedOut) {
+      entry = { err: 'stdin timeout' };
+      return;
+    }
+    const raw = read.text;
     let input: any;
     try {
       input = JSON.parse(raw || '{}');
