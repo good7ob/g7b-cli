@@ -46,6 +46,18 @@ export function withInfraOrg<T extends AxiosRequestConfig>(config: T, orgId: num
   return { ...config, headers: { ...config.headers, 'X-Org-Id': String(orgId) } } as T;
 }
 
+/**
+ * The key every request carries: a profile's own key, else GOOD7OB_API_KEY, else the stored key ('' = none).
+ * Shared with the task-sync hooks, which use their own HTTP port (commands/agent/hook/hookHttp.ts).
+ */
+export function resolveApiKey(
+  cfg: { profileName(): string | undefined; get(k: string): any } = configService,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const profileKey = cfg.profileName() ? cfg.get('apiKey') : '';
+  return profileKey || env.GOOD7OB_API_KEY || cfg.get('apiKey') || '';
+}
+
 export class ApiClient {
   private instance: AxiosInstance;
   private baseURL: string;
@@ -57,8 +69,7 @@ export class ApiClient {
     // GOOD7OB_API_KEY still overrides the key (CI, one-off admin tokens) — except over a profile's own key: a profile
     // is an explicit identity, and its agent's children inherit the shell's GOOD7OB_API_KEY too (g7b #3632).
     this.baseURL = configService.get('apiUrl');
-    const profileKey = configService.profileName() ? configService.get('apiKey') : '';
-    this.apiKey = profileKey || process.env.GOOD7OB_API_KEY || configService.get('apiKey') || '';
+    this.apiKey = resolveApiKey();
 
     this.instance = axios.create({
       baseURL: this.baseURL,
