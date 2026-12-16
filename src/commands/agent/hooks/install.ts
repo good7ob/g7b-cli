@@ -424,7 +424,7 @@ export function uninstallTaskSync(o: HooksOptions, d: HooksDeps = realHooksDeps(
     if (o.skill) r.push(uninstallSkill(o, m));
     if (o.codex) r.push(uninstallCodex(o, m));
     r.push(uninstallProjectMap(o, d, m));
-    if (o.git) r.push(uninstallGitHook(o, d, m), uninstallGitTemplate(o, d, m));
+    if (o.git) r.push(uninstallGitHook(o, d), uninstallGitTemplate(o, d, m));
     if (!o.dryRun) cleanupCreated(m);
     return r;
   });
@@ -436,10 +436,7 @@ export function taskSyncStatus(o: HooksOptions, d: HooksDeps = realHooksDeps()):
   if (o.skill) r.push(statusSkill(o));
   if (o.codex) r.push(statusCodex(o));
   r.push(statusProjectMap(o, d));
-  if (o.git) {
-    const m = d.manifest.read();
-    r.push(statusGitHook(o, d, m), statusGitTemplate(o, d, m));
-  }
+  if (o.git) r.push(statusGitHook(o, d), statusGitTemplate(o, d));
   return r;
 }
 

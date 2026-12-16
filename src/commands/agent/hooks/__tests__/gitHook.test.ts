@@ -1,15 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { huskySnippet, manualSnippet } from '../foreignHook';
-import { PRE_PUSH_MARKER, prePushScript } from '../gitHook';
+import { PRE_PUSH_MARKER, prePushScript, signed } from '../gitHook';
 import { HooksDeps, HooksOptions, PartResult, installTaskSync, realHooksDeps, taskSyncStatus, uninstallTaskSync } from '../install';
 import { ManifestStore } from '../manifest';
 import { PRE_COMMIT } from './preCommitFixture';
 
-const SCRIPT = `#!/bin/sh
+const BODY = `#!/bin/sh
 # good7ob:task-sync pre-push v1
 input=$(cat; printf x)
 input=\${input%x}
@@ -22,6 +23,7 @@ command -v good7ob >/dev/null 2>&1 || exit 0
 out=$(printf '%s' "$input" 2>/dev/null | good7ob agent hook git-pre-push "$@" 2>&1) && [ -n "$out" ] && printf '%s\\n' "$out" >&2
 exit 0
 `;
+const SCRIPT = BODY.replace('v1\n', `v1\n# self-check ${createHash('sha256').update(BODY).digest('hex')}\n`);
 const LINE = 'refs/heads/main abc refs/heads/main 000\n';
 const NO_MAIN = '#!/bin/sh\nwhile read l r rr rs; do case "$rr" in refs/heads/main) exit 7;; esac; done\nexit 0\n';
 
@@ -204,6 +206,25 @@ describe('git 部件：不冲掉别人的 hook', () => {
     expect(uninstall()).toMatchObject({ action: 'skipped', note: expect.stringContaining('.good7ob-prev') });
     expect({ ...snapshot(), config: '' }).toEqual({ ...before, config: '' });
   });
+  it.each([['安装记录还在', false], ['安装记录丢失', true]])('旧版本的脚本：status 说过期，能升级、能卸载，原 hook 照样还原（%s）', (_n, lost) => {
+    const old = signed("#!/bin/sh\n# good7ob:task-sync pre-push v0\n# an older text\nexec good7ob old-command\n");
+    writeHook(hook(), NO_MAIN);
+    const before = snapshot();
+    const age = () => {
+      install();
+      writeHook(hook(), old);
+      if (lost) fs.rmSync(manifestFile);
+    };
+    age();
+    expect(status()).toMatchObject({ action: 'outdated', version: 0 });
+    expect(install()).toMatchObject({ action: 'updated', version: 1 });
+    expect(text(hook())).toBe(SCRIPT);
+    expect(uninstall().action).toBe('removed');
+    expect(snapshot()).toEqual(before);
+    age();
+    expect(uninstall().action).toBe('removed');
+    expect(snapshot()).toEqual(before);
+  });
   it('我们的脚本被人改过：不覆盖、不删除，说明原因', () => {
     install();
     writeHook(hook(), text(hook()).replace('exit 0\n', 'echo mine\nexit 0\n'));
@@ -288,6 +309,8 @@ describe('git 部件：不冲掉别人的 hook', () => {
     installPreCommit('v1');
     expect(install()).toMatchObject({ action: 'unchanged', path: hook('pre-push.legacy') });
     expect(push(LINE).status).toBe(7);
+    expect(install({ cli: 'good7ob-dev' })).toMatchObject({ action: 'updated', path: hook('pre-push.legacy') });
+    expect(text(hook('pre-push.legacy'))).toBe(prePushScript('good7ob-dev'));
     expect(uninstall().action).toBe('removed');
     expect(text(hook())).toBe(preCommit('v1'));
     expect(text(hook('pre-push.legacy'))).toBe(NO_MAIN);

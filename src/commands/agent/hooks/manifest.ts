@@ -39,8 +39,6 @@ export interface InstallManifest {
    * value written (uninstall restores only while the mapping still has it, N7)
    */
   projectMap?: Record<string, { prev: string | null; wrote?: string }>;
-  /** pre-push file → sha256 of the script written there: it stays recognisably ours after the script's text changes */
-  gitHooks?: Record<string, string>;
   /** the global git config before --git-template wrote init.templateDir (null = no file); no text, it may hold tokens */
   gitConfig?: { file: string; size: number | null; sha256: string | null };
 }
@@ -87,7 +85,6 @@ export class ManifestStore {
       if (obj(v.original)) m.original = obj(v.original);
       if (obj(v.keptEvents)) m.keptEvents = obj(v.keptEvents);
       if (obj(v.projectMap)) m.projectMap = obj(v.projectMap);
-      if (obj(v.gitHooks)) m.gitHooks = obj(v.gitHooks);
       if (typeof v.gitConfig?.file === 'string') m.gitConfig = v.gitConfig;
       return m;
     } catch {
