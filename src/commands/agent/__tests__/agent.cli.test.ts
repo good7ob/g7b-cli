@@ -123,7 +123,7 @@ describe('good7ob agent listen --once', () => {
     const claimUrl = (r: Awaited<ReturnType<typeof runCli>>) => r.http.post.mock.calls.map((c) => String(c[0])).find((u) => u.includes('/claim'));
     try {
       const a = await runCli(registerAgentCommands, ['agent', 'listen', '--once', '--model', 'flag-model'], handler);
-      expect(claimUrl(a)).toBe('/progress/tasks/11/claim?runnerId=12&model=flag-model&sessionId=rctb');
+      expect(claimUrl(a)).toBe('/progress/tasks/11/claim?runnerId=12&model=flag-model&sessionId=rc_b');
       expect(a.stdout).toContain('模型 flag-model');
       process.env.GOOD7OB_RUNNER_MODEL = 'env-model';
       new AgentStateStore(path.join(tmpHome, '.good7ob')).write({ status: 'idle' } as any);

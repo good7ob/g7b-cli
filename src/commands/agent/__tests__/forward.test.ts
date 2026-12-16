@@ -100,8 +100,8 @@ describe('childEnv', () => {
   });
 
   it('子进程环境有 GOOD7OB_TASK_ID 与 G7B_SESSION_ID；没有会话号时清掉继承来的', () => {
-    expect(childEnv({ id: 165, stepId: null, sessionId: 'rct4l' }, undefined, { PATH: '/bin' }))
-      .toMatchObject({ GOOD7OB_TASK_ID: '165', G7B_SESSION_ID: 'rct4l', PATH: '/bin' });
+    expect(childEnv({ id: 165, stepId: null, sessionId: 'rc_4l' }, undefined, { PATH: '/bin' }))
+      .toMatchObject({ GOOD7OB_TASK_ID: '165', G7B_SESSION_ID: 'rc_4l', PATH: '/bin' });
     const env = childEnv({ id: 165, stepId: null, sessionId: null }, undefined, { G7B_SESSION_ID: 'stale', GOOD7OB_TASK_ID: '9' });
     expect(env.G7B_SESSION_ID).toBeUndefined();
     expect(env.GOOD7OB_TASK_ID).toBe('165');

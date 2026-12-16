@@ -77,7 +77,7 @@ describe('runRound', () => {
     expect(await run({ runnerId: 7, model: 'claude-sonnet-4-5' })).toBe('/progress/tasks/11/claim?runnerId=7&model=claude-sonnet-4-5');
     expect(await run({ model: 'gpt 5/x' })).toBe('/progress/tasks/11/claim?model=gpt+5%2Fx');
     expect(await run({ runnerId: 7 })).toBe('/progress/tasks/11/claim?runnerId=7');
-    expect(await run({ runnerId: 7, leaseSession: true })).toBe('/progress/tasks/11/claim?runnerId=7&sessionId=r7tb');
+    expect(await run({ runnerId: 7, leaseSession: true })).toBe('/progress/tasks/11/claim?runnerId=7&sessionId=r7_b');
     expect(await run({ runnerId: 7, model: '  ' })).toBe('/progress/tasks/11/claim?runnerId=7');
   });
 
@@ -175,15 +175,15 @@ describe('runRound', () => {
 });
 
 describe('prd-0192 runner session (arc-0008 §8.11)', () => {
-  it('TS-79 注册过的 Runner 领取时带 sessionId=rnr<runnerId>t<taskId>，槽位记下会话号', async () => {
-    expect(claimPath(165, 12, 'claude-sonnet-4-6', 'rct4l')).toBe('/progress/tasks/165/claim?runnerId=12&model=claude-sonnet-4-6&sessionId=rct4l');
+  it('TS-79 注册过的 Runner 领取时带 sessionId=r<runner36>_<task36>，槽位记下会话号', async () => {
+    expect(claimPath(165, 12, 'claude-sonnet-4-6', 'rc_4l')).toBe('/progress/tasks/165/claim?runnerId=12&model=claude-sonnet-4-6&sessionId=rc_4l');
     expect(claimPath(165)).toBe('/progress/tasks/165/claim');
     const { store, api, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165, status: 'in_progress' }) });
     const forward = vi.fn(async () => undefined);
     await runRound({ ...deps, runnerId: 12, leaseSession: true }, forward);
-    expect(api.post.mock.calls[0][0]).toContain('sessionId=rct4l');
-    expect(store.read()).toMatchObject({ status: 'busy', taskId: 165, sessionId: 'rct4l' });
-    expect(forward).toHaveBeenCalledWith(expect.objectContaining({ id: 165, sessionId: 'rct4l' }));
+    expect(api.post.mock.calls[0][0]).toContain('sessionId=rc_4l');
+    expect(store.read()).toMatchObject({ status: 'busy', taskId: 165, sessionId: 'rc_4l' });
+    expect(forward).toHaveBeenCalledWith(expect.objectContaining({ id: 165, sessionId: 'rc_4l' }));
   });
   it('M6 注册过的 Runner 但单独运行 agent next（没有 leaseSession）：不带 sessionId，槽里也不记', async () => {
     const { store, api, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165 }) });

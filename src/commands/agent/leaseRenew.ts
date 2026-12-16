@@ -1,5 +1,5 @@
 /**
- * Runner lease (arc-0008 §8.11, api-0004 §6.3 C3): a registered runner claims with `sessionId=r<runner36>t<task36>`,
+ * Runner lease (arc-0008 §8.11, api-0004 §6.3 C3): a registered runner claims with `sessionId=r<runner36>_<task36>`,
  * the server opens the agent-exec lease for that session, and `agent listen` renews it every 20 minutes while the
  * slot is busy (`agent-exec/start`, source SKILL, same session = renew), so a long step never expires at 60 minutes.
  */
@@ -16,9 +16,10 @@ export const LEASE_RENEW_INTERVAL_MS = 20 * 60_000;
 const SESSION_ID_MAX = 10;
 
 /**
- * `r<runnerId base36>t<taskId base36>` when it fits in 10 characters (12-16 review M3: `rnr12t1650` and `rnr12t1651`
- * both cut to `rnr12t1650`); else `h` + 9 base36 characters of a SHA-256 over both ids. The two forms never meet
- * (`r…` vs `h…`).
+ * `r<runnerId base36>_<taskId base36>` when it fits in 10 characters (12-16 review M3: `rnr12t1650` and `rnr12t1651`
+ * both cut to `rnr12t1650`); else `h` + 9 base36 characters of a SHA-256 over both ids. `_` is no base36 digit
+ * (N2: with `t`, (2342, 3) and (1, 3639) were both `r1t2t3`), it passes SESSION_SHAPE, the session-state file name
+ * and the server's session10Of (which drops only `-`). The two forms never meet (`r…_…` vs `h…`).
  */
 export function runnerSessionId(runnerId: number | undefined, taskId: number | string): string | undefined {
   if (runnerId == null) return undefined;
@@ -28,8 +29,8 @@ export function runnerSessionId(runnerId: number | undefined, taskId: number | s
   } catch {
     task = String(taskId);
   }
-  const compact = `r${BigInt(Math.trunc(runnerId)).toString(36)}t${task}`;
-  if (compact.length <= SESSION_ID_MAX && /^[a-z0-9]+$/.test(compact)) return compact;
+  const compact = `r${BigInt(Math.trunc(runnerId)).toString(36)}_${task}`;
+  if (compact.length <= SESSION_ID_MAX && /^r[a-z0-9]+_[a-z0-9]+$/.test(compact)) return compact;
   const digest = createHash('sha256').update(`${runnerId}:${taskId}`).digest();
   const n = BigInt(`0x${digest.subarray(0, 12).toString('hex')}`);
   return `h${n.toString(36).padStart(SESSION_ID_MAX - 1, '0').slice(-(SESSION_ID_MAX - 1))}`;

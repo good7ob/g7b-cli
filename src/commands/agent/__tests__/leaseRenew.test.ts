@@ -15,8 +15,38 @@ afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 describe('leaseRenew', () => {
   it('runnerSessionId', () => {
-    expect(runnerSessionId(12, 165)).toBe('rct4l');
+    expect(runnerSessionId(12, 165)).toBe('rc_4l');
     expect(runnerSessionId(undefined, 165)).toBeUndefined();
+  });
+  it('N2 分隔符是 _（base36 里本来就有 t）：(2342,3) 与 (1,3639) 不再都是 r1t2t3', () => {
+    expect(runnerSessionId(2342, 3)).toBe('r1t2_3');
+    expect(runnerSessionId(1, 3639)).toBe('r1_2t3');
+    expect(runnerSessionId(2342, 3)).not.toBe(runnerSessionId(1, 3639));
+    for (const sid of [runnerSessionId(2342, 3)!, runnerSessionId(1, 3639)!]) {
+      expect(SESSION_SHAPE.test(sid)).toBe(true);
+      expect(session10Of(sid)).toBe(sid); // the server drops only '-', '_' stays
+      const st = new SessionStateStore(path.join(dir, 'sessions'));
+      st.write(sid, { taskId: 3, displayNo: null, startedAt: 'a', renewedAt: 'a' });
+      expect(st.read(sid)?.taskId).toBe(3); // a legal session-state file name
+    }
+  });
+  it('N2 随机大区间（runner ≤ 1e6、task ≤ 1e12）唯一', () => {
+    let seed = 20261216;
+    const rnd = (max: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return Math.floor((seed / 2147483648) * max) + 1;
+    };
+    const seen = new Map<string, string>();
+    for (let i = 0; i < 20000; i++) {
+      const r = rnd(1e6);
+      const t = rnd(1e6) * 1e6 + rnd(1e6);
+      const sid = runnerSessionId(r, t)!;
+      expect(sid.length).toBeLessThanOrEqual(10);
+      expect(session10Of(sid)).toBe(sid);
+      const key = `${r}:${t}`;
+      expect(seen.get(sid) ?? key).toBe(key);
+      seen.set(sid, key);
+    }
   });
   it('M3 会话号放得进 10 位（session10Of 不截断），不同的 (runner, task) 截出来不同', () => {
     const seen = new Map<string, string>();
@@ -42,14 +72,14 @@ describe('leaseRenew', () => {
   it('工作槽忙时每 20 分钟以 SKILL 续期一次；空闲或没有会话号不续期', async () => {
     let now = Date.parse('2026-12-16T00:00:00Z');
     const store = new AgentStateStore(dir);
-    store.write({ ...busyState({ id: 165 } as any, now, 120), sessionId: 'rct4l' });
+    store.write({ ...busyState({ id: 165 } as any, now, 120), sessionId: 'rc_4l' });
     const api = { post: vi.fn().mockResolvedValue({}) };
     const renew = createLeaseRenewer({ api, store, log: () => undefined, now: () => now, client: { cliVersion: '0.6.0', rulesVersion: null } });
     await renew();
     expect(api.post).not.toHaveBeenCalled();
     now += 20 * 60_000;
     await renew();
-    expect(api.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start', { sessionId: 'rct4l', source: 'SKILL', client: { cliVersion: '0.6.0', rulesVersion: null } }, { timeout: 3000 });
+    expect(api.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start', { sessionId: 'rc_4l', source: 'SKILL', client: { cliVersion: '0.6.0', rulesVersion: null } }, { timeout: 3000 });
     now += 60_000;
     await renew();
     expect(api.post).toHaveBeenCalledTimes(1);
@@ -64,7 +94,7 @@ describe('leaseRenew', () => {
   it('续期失败只记日志，同一错误只记一次，不抛', async () => {
     let now = Date.parse('2026-12-16T00:00:00Z');
     const store = new AgentStateStore(dir);
-    store.write({ ...busyState({ id: 165 } as any, now, 120), sessionId: 'rct4l' });
+    store.write({ ...busyState({ id: 165 } as any, now, 120), sessionId: 'rc_4l' });
     const api = { post: vi.fn().mockRejectedValue(new Error('network down')) };
     const log = vi.fn();
     const renew = createLeaseRenewer({ api, store, log, now: () => now });
@@ -82,7 +112,7 @@ describe('leaseRenew', () => {
     const setup = (slot: Record<string, unknown> = {}) => {
       let now = T0;
       const store = new AgentStateStore(dir);
-      store.write({ ...busyState({ id: 165 } as any, now, 600), sessionId: 'rct4l', ...slot });
+      store.write({ ...busyState({ id: 165 } as any, now, 600), sessionId: 'rc_4l', ...slot });
       const sessions = new SessionStateStore(path.join(dir, 'sessions'));
       const api = { post: vi.fn().mockResolvedValue({ signal: { outcome: 'RENEWED' } }) };
       const alive = vi.fn(() => true);
@@ -108,10 +138,10 @@ describe('leaseRenew', () => {
     });
     it('会话状态文件出现过、后来被删（agent end / session-end）：不再续期', async () => {
       const t = setup();
-      t.sessions.write('rct4l', { taskId: 165, displayNo: null, startedAt: 'a', renewedAt: 'a' });
+      t.sessions.write('rc_4l', { taskId: 165, displayNo: null, startedAt: 'a', renewedAt: 'a' });
       await t.tick();
       expect(t.api.post).toHaveBeenCalledTimes(1);
-      t.sessions.remove('rct4l');
+      t.sessions.remove('rc_4l');
       await t.tick();
       expect(t.api.post).toHaveBeenCalledTimes(1);
     });
