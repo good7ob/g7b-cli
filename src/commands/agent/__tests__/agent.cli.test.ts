@@ -198,6 +198,64 @@ describe('good7ob agent status / reset', () => {
   });
 });
 
+describe('good7ob agent end (slot step)', () => {
+  const heldStep = () => {
+    const store = new AgentStateStore(path.join(tmpHome, '.good7ob'));
+    store.write({ ...busyState({ id: 11, runId: 3, stepId: 45, orgId: 7 } as any, Date.now(), 60) });
+    return store;
+  };
+
+  it('TS-25 槽持有同一任务的步骤：--done 回报 run step done，再发不带结果的 end 释放占用，槽清空', async () => {
+    const store = heldStep();
+    const r = await runCli(registerAgentCommands, ['agent', 'end', '11', '--done', '--summary', '已交付', '--session', 'sess-1'], ok({ status: 'succeeded' }));
+    expect(r.exitCode).toBeUndefined();
+    expect(r.http.post).toHaveBeenNthCalledWith(1, '/api/v1/orgs/7/runs/3/steps/45/done', { summary: '已交付' });
+    expect(r.http.post).toHaveBeenNthCalledWith(2, '/progress/tasks/11/agent-exec/end', expect.not.objectContaining({ outcome: expect.anything() }));
+    expect(r.http.post).toHaveBeenNthCalledWith(2, '/progress/tasks/11/agent-exec/end', expect.objectContaining({ sessionId: 'sess-1', source: 'SKILL' }));
+    expect(r.http.put).not.toHaveBeenCalled();
+    expect(r.stdout).toContain('运行 #3 步骤 #45 已回报完成');
+    expect(store.read()).toEqual({ status: 'idle' });
+  });
+  it('--blocked <原因> 回报 run step fail BLOCKED', async () => {
+    heldStep();
+    const r = await runCli(registerAgentCommands, ['agent', 'end', '11', '--blocked', '等待 Question #5 答复', '--session', 'sess-1'], ok({ status: 'failed' }));
+    expect(r.http.post).toHaveBeenCalledWith('/api/v1/orgs/7/runs/3/steps/45/fail', { reason: 'BLOCKED', message: '等待 Question #5 答复' });
+    expect(r.http.post).not.toHaveBeenCalledWith('/progress/tasks/11/agent-exec/end', expect.objectContaining({ outcome: expect.anything() }));
+  });
+  it('步骤回报失败：退出 1，不发 agent-exec/end', async () => {
+    heldStep();
+    const r = await runCli(registerAgentCommands, ['agent', 'end', '11', '--done', '--session', 'sess-1'], bizError(2719, '步骤不属于本机'));
+    expect(r.exitCode).toBe(1);
+    expect(r.http.post).not.toHaveBeenCalledWith('/progress/tasks/11/agent-exec/end', expect.anything());
+  });
+  it('没有步骤：照旧发带结果的 end，并清空同一任务的工作槽', async () => {
+    const store = new AgentStateStore(path.join(tmpHome, '.good7ob'));
+    store.write(busyState({ id: 11 } as any, Date.now(), 60));
+    const r = await runCli(registerAgentCommands, ['agent', 'end', '11', '--done', '--session', 'sess-1'], ok({ taskId: 11, endReason: 'SESSION_END', taskStatus: 'awaiting_completion_approval' }));
+    expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/11/agent-exec/end', expect.objectContaining({ outcome: 'done', source: 'SKILL' }));
+    expect(store.read()).toEqual({ status: 'idle' });
+  });
+  it('槽里是别的任务：不动工作槽', async () => {
+    const store = new AgentStateStore(path.join(tmpHome, '.good7ob'));
+    store.write(busyState({ id: 12, runId: 3, stepId: 45, orgId: 7 } as any, Date.now(), 60));
+    const r = await runCli(registerAgentCommands, ['agent', 'end', '11', '--done', '--session', 'sess-1'], ok({ taskId: 11, endReason: 'END' }));
+    expect(r.http.post).toHaveBeenCalledTimes(1);
+    expect(store.read()).toMatchObject({ status: 'busy', taskId: 12 });
+  });
+  it('不带结果的 end 不动工作槽（README 的现有约定）', async () => {
+    const store = heldStep();
+    const r = await runCli(registerAgentCommands, ['agent', 'end', '11', '--session', 'sess-1'], ok({ taskId: 11, endReason: 'END' }));
+    expect(r.http.post).toHaveBeenCalledTimes(1);
+    expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/11/agent-exec/end', expect.not.objectContaining({ outcome: expect.anything() }));
+    expect(store.read()).toMatchObject({ status: 'busy', taskId: 11 });
+  });
+  it('agent done 仍可用，行为不变', async () => {
+    heldStep();
+    const r = await runCli(registerAgentCommands, ['agent', 'done', '11'], ok({ status: 'succeeded' }));
+    expect(r.http.post).toHaveBeenCalledWith('/api/v1/orgs/7/runs/3/steps/45/done', {});
+  });
+});
+
 describe('good7ob agent done', () => {
   const heldStep = () => {
     const store = new AgentStateStore(path.join(tmpHome, '.good7ob'));

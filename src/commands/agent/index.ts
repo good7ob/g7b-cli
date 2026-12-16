@@ -14,8 +14,7 @@ import configService from '../../services/ConfigService';
 import { dataDir, runnerLogFile } from '../../services/flavor';
 import { activeProfile, readEnvFile } from '../../services/profile';
 import { InputError, collect, parseId } from '../../utils/cliHelpers';
-import { describeRunError, doneBody, failBody, stepLost } from '../run/input';
-import { describeFinish, finishStep, resolveOrg } from '../run/steps';
+import { describeRunError, stepLost } from '../run/input';
 import { INTERVAL_MS as HEARTBEAT_INTERVAL_MS, finish as finishHeartbeat, sendBeat } from '../heartbeat';
 import { runLoop } from '../heartbeat/loop';
 import { writeEntry as writeHeartbeatEntry } from '../heartbeat/state';
@@ -59,14 +58,12 @@ import { AgentState, AgentStateStore, IDLE, RunnerRegistration } from './state';
 import { registerUsageCommands } from './usageCommand';
 import { registerHookCommands } from './hook';
 import { registerHooksCommands } from './hooks';
+import { reportSlotStep, slotHoldsStep } from './slotStep';
 import { SessionStateStore } from './hook/sessionState';
 import { describeResolved, resolveTaskRefForSync } from '../pm/task/ref';
 import { session10Of } from '../../services/session';
 import { clientInfo, describeSignal } from '../../services/taskSync';
 import { CLI_VERSION } from '../../services/version';
-
-/** Step failure message of `agent done --status blocked` without --summary. */
-const BLOCKED_DEFAULT_MESSAGE = '等待人决定后继续（AI 已停止，未替人决定）';
 
 const EXIT_BUSY = 3;
 const EXIT_EMPTY = 4;
@@ -95,6 +92,13 @@ function failExec(prefix: string, e: unknown, json: boolean | undefined, hintFor
   if (json) console.log(JSON.stringify({ status: 'conflict', message: msgOf(e), holder }, null, 2));
   else console.error(describeConflict(e, holder, hintForce));
   process.exit(EXIT_HELD);
+}
+
+/** A run-step report failed (`agent done` / `agent end --done|--blocked`): say why, exit 1. */
+function failStep(e: unknown): never {
+  console.error(e instanceof InputError ? `✗ 参数错误: ${e.message}` : `✗ 回报步骤完成失败: ${describeRunError(e)}`);
+  if (stepLost(e)) console.error('  该步骤已不属于本机：确认后用 good7ob agent reset --keep-runner 清空本地槽，或加 --no-step 直接改任务状态');
+  process.exit(1);
 }
 
 /** prd-0192 (api-0004 §6.8 第 4 条): `<task>` is an internal id, or a display number resolved through by-no. */
@@ -495,7 +499,7 @@ export function registerAgentCommands(program: Command) {
         return fail('更新任务状态失败', e);
       }
       // prd-0137 / design n3 §7: a slot claimed from a scheduler assignment carries its step → report the step.
-      if (opts.step !== false && slot.status !== 'idle' && slot.taskId === id && slot.stepId != null && slot.runId != null) {
+      if (opts.step !== false && slotHoldsStep(slot, id)) {
         try {
           // --status blocked = waiting on a person (e.g. an open Question, rp-pm-wf-0058): the step fails as BLOCKED so
           // the run stops and a person can retry it after answering; reporting it done would let the run move on.
@@ -503,18 +507,9 @@ export function registerAgentCommands(program: Command) {
           if (cmd.getOptionValueSource('status') === 'cli' && !blocked) {
             console.error(`! 本地工作槽持有运行 #${slot.runId} 的步骤 #${slot.stepId}：任务状态由运行引擎推进，--status ${opts.status} 未使用（需要直接改任务状态请加 --no-step）`);
           }
-          const target = { runId: slot.runId, stepId: slot.stepId, fromSlot: true };
-          const orgId = await resolveOrg(apiClient, undefined, slot.orgId ?? undefined);
-          const kind = blocked ? 'fail' : 'done';
-          const body = blocked
-            ? failBody({ reason: 'BLOCKED', message: opts.summary?.trim() || BLOCKED_DEFAULT_MESSAGE })
-            : doneBody({ summary: opts.summary, pr: opts.pr });
-          const r = await finishStep(apiClient, store, orgId, target, kind, body);
-          console.log(describeFinish(kind, target, r));
+          console.log(await reportSlotStep(store, slot, { blocked, summary: opts.summary, pr: opts.pr }));
         } catch (e) {
-          console.error(e instanceof InputError ? `✗ 参数错误: ${e.message}` : `✗ 回报步骤完成失败: ${describeRunError(e)}`);
-          if (stepLost(e)) console.error('  该步骤已不属于本机：确认后用 good7ob agent reset --keep-runner 清空本地槽，或加 --no-step 直接改任务状态');
-          process.exit(1);
+          failStep(e);
         }
         return;
       }
@@ -567,20 +562,56 @@ export function registerAgentCommands(program: Command) {
     .option('--summary <text>', 'With --done: what was delivered')
     .option('--json', 'Output as JSON')
     .action(async (task, opts) => {
-      let r;
       let sessionId: string | undefined;
+      let outcome: ReturnType<typeof parseOutcome>;
       let t: { id: number; ref: string; displayNo: string | null };
       try {
         sessionId = resolveSessionId(opts.session);
-        const outcome = parseOutcome(opts);
+        outcome = parseOutcome(opts);
         t = await resolveExecTask(task);
-        r = await apiClient.post(execPath(t.id, 'end'), endBody(sessionId, !!opts.force, outcome, skillExtra(t.ref)));
       } catch (e) {
         return failExec('结束执行失败', e, opts.json, !opts.force);
       }
+      // DD13: the local slot holds a run step of this task → report the step first (the run engine moves the task),
+      // then release the lease without an outcome. A failed report stops here; the lease waits for expiry / next end.
+      const store = new AgentStateStore();
+      let stepLine: string | undefined;
+      if (outcome) {
+        const slot = store.read();
+        if (slotHoldsStep(slot, t.id)) {
+          try {
+            stepLine = await reportSlotStep(store, slot, { blocked: outcome.outcome === 'blocked', summary: outcome.summary });
+          } catch (e) {
+            failStep(e);
+          }
+        }
+      }
+      let r;
+      try {
+        r = await apiClient.post(execPath(t.id, 'end'), endBody(sessionId, !!opts.force, stepLine ? undefined : outcome, skillExtra(t.ref)));
+      } catch (e) {
+        if (!stepLine) return failExec('结束执行失败', e, opts.json, !opts.force);
+        // the step is reported, which is what counts; the lease expires on its own
+        console.log(stepLine);
+        console.error(`! 步骤已回报，但释放执行占用失败: ${msgOf(e)}（占用到期后自动释放）`);
+        return;
+      }
+      if (stepLine && !opts.json) console.log(stepLine);
       exitIfIgnored(r, opts.json);
       forgetSessionTask(sessionId, t.id);
-      console.log(opts.json ? JSON.stringify(r, null, 2) : withSignal(describeEnd(r), r));
+      // an end with a result also frees a work slot holding this task (as `agent done` does); a plain end leaves it
+      if (outcome && !stepLine) {
+        try {
+          await store.withLock(async () => {
+            const cur = store.read();
+            if (cur.status !== 'idle' && cur.taskId === t.id) store.write(IDLE);
+          });
+        } catch {
+          /* the server side is done; a stale slot is cleared by agent reset */
+        }
+      }
+      if (opts.json) console.log(JSON.stringify(stepLine ? { ...r, stepReport: stepLine } : r, null, 2));
+      else console.log(withSignal(describeEnd(r), r));
     });
 
   agent

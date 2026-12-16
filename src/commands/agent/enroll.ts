@@ -235,9 +235,10 @@ export function onPath(cmd: string, pathEnv = process.env.PATH ?? ''): boolean {
 
 /**
  * Prompt of the default forward command: the generic version of the self-hosted runner prompt (read the task,
- * report steps, one `agent done`). A decision that belongs to a person (scope beyond the linked RPs, delivery level,
- * cost, deleting data, release, accept / reject: prd-0104 rp-pm-wf-0058 / 0059) goes to the task owner as a Question
- * and the run stops as blocked (`agent done --status blocked`); the AI never answers it itself.
+ * report steps, one `agent end --done`). A decision that belongs to a person (scope beyond the linked RPs, delivery
+ * level, cost, deleting data, release, accept / reject: prd-0104 rp-pm-wf-0058 / 0059) goes to the task owner as a
+ * Question and the run stops as blocked (`agent end --blocked`); the AI never answers it itself. `agent end` reports
+ * the slot's run step and releases the lease in one command (prd-0192 DD13).
  * Double-quoted in the shell line, so it uses no `"`, `$`, backquote or backslash, and only the {taskId} placeholder.
  * The PR title carries {taskId}, the internal id: the platform links PRs by `g7b #<internal id>`, a taskNo mislinks.
  */
@@ -248,8 +249,8 @@ export const DEFAULT_PROMPT = [
   '【进度】每完成一小步用 good7ob run 相关命令上报；PR、文档、测试运行等成果按要求上报。',
   '【不替人决定】只做任务关联的需求（RP）范围内的事。遇到这些情况不要自己决定，也不要先做：要做任务没有关联的需求（扩大范围）；交付等级、范围取舍、费用、删除数据、发布、接受或驳回。',
   "这时用 good7ob question create --type choice --source ai --task {taskId} --title '<要决定什么>' --option a=<方案A> --option b=<方案B> --description '<背景、各方案代价、你的建议和依据>' 向任务负责人提问（不要加 --assignee-employee，不要自己回答），记下问题 ID。",
-  "不依赖这个决定的部分照常完成并上报；依赖它的部分不做，运行 good7ob agent done {taskId} --status blocked --summary '等待 Question #<问题ID> 答复：<还差什么>' 后结束本次执行，不再继续。纯实现细节自己定，不用提问。",
-  '【结束】全部完成后只运行一次 good7ob agent done {taskId}。',
+  "不依赖这个决定的部分照常完成并上报；依赖它的部分不做，运行 good7ob agent end {taskId} --blocked '等待 Question #<问题ID> 答复：<还差什么>' 后结束本次执行，不再继续。纯实现细节自己定，不用提问。",
+  "【结束】全部完成并提交后只运行一次 good7ob agent end {taskId} --done --summary '<交付了什么>'。",
 ].join('');
 
 const ALLOWED_TOOLS = '"Bash(good7ob *)" "Bash(git *)" "Bash(gh *)" "Bash(npm *)" "Bash(npx *)" Read Edit Write Glob Grep';
