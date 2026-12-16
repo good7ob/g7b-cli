@@ -14,6 +14,7 @@
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { PRE_COMMIT_LINE } from './foreignHook';
 import type { HooksDeps, HooksOptions, PartResult } from './install';
 import { InstallManifest, ensureDir } from './manifest';
 
@@ -26,21 +27,23 @@ const LEGACY = `${HOOK}.legacy`;
 const VERSION = 1;
 
 /**
- * api-0004 §6.6, with two changes: the trailing `x` keeps the stdin byte for byte (`$(…)` drops trailing newlines, and
- * an empty push would hand the old hook a blank line), and `cmp` stops the two hooks from calling each other when
- * pre-commit has been installed again on top of ours.
+ * api-0004 §6.6, with three changes: the trailing `x` keeps the stdin byte for byte (`$(…)` drops trailing newlines, and
+ * an empty push would hand the old hook a blank line); run as `pre-push.legacy`, so by pre-commit, an older pre-commit
+ * hook in `prev` is left out (the two would call each other; pre-commit notices and refuses the push); and what a CLI
+ * that cannot start prints (no node on this PATH) is dropped instead of showing on every push.
  */
 export function prePushScript(cli: string): string {
   return `#!/bin/sh
 ${PRE_PUSH_MARKER}
 input=$(cat; printf x)
 input=\${input%x}
-dir=$(dirname "$0")
-prev="$dir/${HOOK}${PREV_SUFFIX}"
-if [ -x "$prev" ] && ! cmp -s "$prev" "$dir/${HOOK}"; then
+prev="$(dirname "$0")/${HOOK}${PREV_SUFFIX}"
+case "$0" in *.legacy) grep -q '${PRE_COMMIT_LINE}' "$prev" 2>/dev/null && prev= ;; esac
+if [ -x "$prev" ]; then
   printf '%s' "$input" 2>/dev/null | "$prev" "$@" || exit $?
 fi
-command -v ${cli} >/dev/null 2>&1 && printf '%s' "$input" 2>/dev/null | ${cli} agent hook git-pre-push "$@" || true
+command -v ${cli} >/dev/null 2>&1 || exit 0
+out=$(printf '%s' "$input" 2>/dev/null | ${cli} agent hook git-pre-push "$@" 2>&1) && [ -n "$out" ] && printf '%s\\n' "$out" >&2
 exit 0
 `;
 }
@@ -88,6 +91,14 @@ export function hooksDirOf(cwd: string, git: HooksDeps['git']): { dir: string; h
 // ---- files -------------------------------------------------------------------------------------------------------
 
 const sha256 = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
+
+const readBytes = (f: string) => {
+  try {
+    return fs.readFileSync(f);
+  } catch {
+    return null;
+  }
+};
 
 /** lstat, so a dangling symlink counts as there. */
 function exists(p: string): boolean {
@@ -173,10 +184,18 @@ function hooksPathResult(o: HooksOptions, hooksPath: string): PartResult {
   return { part: 'git', path: path.join(hooksPath, HOOK), action: 'skipped', note, snippet: manualSnippet(o.cli) };
 }
 
-/** Our script where pre-commit moved it (`pre-push.legacy`), while the pre-push there now is not ours. */
+const byPreCommit = (file: string) => new RegExp(PRE_COMMIT_LINE, 'm').test(readBytes(file)?.toString() ?? '');
+
+/** Our script where pre-commit moved it (`pre-push.legacy`), while the pre-push there now is pre-commit's and runs it. */
 function chainedLegacy(dir: string, m: InstallManifest): string | undefined {
   const legacy = path.join(dir, LEGACY);
-  return ownerOf(path.join(dir, HOOK), m).owner === 'foreign' && ownerOf(legacy, m).owner === 'ours' ? legacy : undefined;
+  return byPreCommit(path.join(dir, HOOK)) && ownerOf(legacy, m).owner === 'ours' ? legacy : undefined;
+}
+
+/** Our script left at `pre-push.legacy` with no pre-commit to run it: nothing but a way to run twice. */
+function dropStrayLegacy(dir: string, m: InstallManifest): void {
+  const legacy = path.join(dir, LEGACY);
+  if (!byPreCommit(path.join(dir, HOOK)) && ownerOf(legacy, m).owner === 'ours') dropScript(legacy, m);
 }
 
 const EDITED = (file: string) => `${file} 里有本工具的脚本，但内容被改过，不动；不再需要时请手动处理`;
@@ -210,7 +229,10 @@ export function installGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest
         return { part: 'git', path: file, action: 'skipped', note: '已有的 pre-push 靠自己的文件名工作，改名会让它失效，不改；请手动加入下面的片段', snippet: manualSnippet(o.cli) };
       }
     }
-    if (!o.dryRun) placeScript(file, script, m, cur.owner === 'foreign' ? prev : undefined);
+    if (!o.dryRun) {
+      dropStrayLegacy(at.dir, m);
+      placeScript(file, script, m, cur.owner === 'foreign' ? prev : undefined);
+    }
     return {
       part: 'git', path: file, action: cur.owner === 'ours' ? 'updated' : 'installed', version: VERSION,
       note: cur.owner === 'foreign' ? `原 hook 改名为 ${path.basename(prev)}，推送时先运行` : undefined,
@@ -233,14 +255,15 @@ export function uninstallGitHook(o: HooksOptions, d: HooksDeps, m: InstallManife
     // the place our script has now, which is where the old hook goes back to
     const slot = owner === 'ours' || owner === 'none' ? file : chainedLegacy(at.dir, m);
     const hasPrev = exists(prev);
+    if (!o.dryRun) dropStrayLegacy(at.dir, m);
     if (!slot) {
       if (!hasPrev) return { part: 'git', path: file, action: 'absent', note };
       return { part: 'git', path: file, action: 'skipped', note: `pre-push 已被别的工具改写，不动；安装前的 hook 还在 ${prev}，请自行处理` };
     }
     if (owner === 'none' && !hasPrev) return { part: 'git', path: file, action: 'absent', note };
     if (!o.dryRun) {
-      if (hasPrev && slot !== file && fs.readFileSync(prev).equals(fs.readFileSync(file))) {
-        fs.rmSync(prev); // the same hook is back at pre-push already
+      if (hasPrev && slot !== file && byPreCommit(prev)) {
+        fs.rmSync(prev); // pre-commit is back at pre-push already; as .legacy its old hook would refuse every push
         dropScript(slot, m);
       } else if (hasPrev) {
         fs.renameSync(prev, slot); // replaces our script in one step: content, mode and mtime as before
@@ -288,14 +311,6 @@ function globalConfigFiles(home: string): string[] {
   const xdg = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
   return [process.env.GIT_CONFIG_GLOBAL, path.join(home, '.gitconfig'), path.join(xdg, 'git', 'config')].filter((f): f is string => !!f);
 }
-
-const readBytes = (f: string) => {
-  try {
-    return fs.readFileSync(f);
-  } catch {
-    return null;
-  }
-};
 
 /** Sets init.templateDir and records the config file's size and hash before it (never its text: it may hold tokens). */
 function setTemplateConfig(o: HooksOptions, d: HooksDeps, m: InstallManifest): void {
