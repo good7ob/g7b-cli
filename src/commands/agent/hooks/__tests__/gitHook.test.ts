@@ -52,8 +52,16 @@ const writeHook = (f: string, t: string, mode = 0o755) => {
 /** The files next to pre-push that are not git's samples. */
 const ours = () => fs.readdirSync(path.dirname(hook())).filter((f) => /^pre-push\.(?!sample)/.test(f));
 /** Runs the installed hook the way git does; `good7ob` is a stub that records its arguments and stdin. */
-const push = (input: string, env: NodeJS.ProcessEnv = {}) =>
-  spawnSync('.git/hooks/pre-push', ['origin', 'u r l'], { cwd: repo, input, encoding: 'utf-8', env: { PATH: `${bin}:/usr/bin:/bin`, ...env } });
+const push = (input: string, env: NodeJS.ProcessEnv = {}) => {
+  // stdin from a file: spawnSync can hang on macOS when it has to write more than the pipe takes
+  fs.writeFileSync(path.join(root, 'stdin'), input);
+  const fd = fs.openSync(path.join(root, 'stdin'), 'r');
+  try {
+    return spawnSync('.git/hooks/pre-push', ['origin', 'u r l'], { cwd: repo, encoding: 'utf-8', stdio: [fd, 'pipe', 'pipe'], env: { PATH: `${bin}:/usr/bin:/bin`, ...env } });
+  } finally {
+    fs.closeSync(fd);
+  }
+};
 const stubSaw = () => (fs.existsSync(path.join(root, 'saw')) ? text(path.join(root, 'saw')) : undefined);
 /** Every file under the repository's .git/hooks and its config, with content and mode. */
 const snapshot = () => {
@@ -326,7 +334,7 @@ describe('git 部件：不冲掉别人的 hook', () => {
     expect(push(LINE)).toMatchObject({ status: 0, stderr: '' });
     expect(text(path.join(root, 'pc'))).toBe(`${again}\n`);
     expect(stubSaw()).toContain(LINE);
-    expect(uninstall().action).toBe('removed');
+    expect(uninstall()).toMatchObject({ action: 'removed', note: undefined });
     expect(text(hook())).toBe(preCommit(again));
     expect(ours()).toEqual([]);
     expect(push(LINE)).toMatchObject({ status: 0, stderr: '' });
@@ -344,6 +352,10 @@ describe('git 部件：不冲掉别人的 hook', () => {
     expect(install().action).toBe('unchanged');
     expect(push(LINE).status).toBe(0);
     expect(stubSaw()).toContain(LINE);
+    expect(uninstall()).toMatchObject({ action: 'absent', note: expect.stringContaining('pre-push.legacy 里手动加的片段请自行删除') });
+    writeHook(hook('pre-push.legacy'), prePushScript('good7ob').replace('exit 0\n', 'echo mine\n')); // ours, edited
+    expect(install().action).toBe('unchanged');
+    expect(ours()).toEqual(['pre-push.legacy']);
   });
   it('pre-push.legacy 里是我们的脚本，但现在的 pre-push 不是 pre-commit 的：卸载只删它，原 hook 的备份留着并说明', () => {
     writeHook(hook(), NO_MAIN);

@@ -215,7 +215,7 @@ const EDITED = (file: string) => `${file} 里有本工具的脚本，但内容�
  */
 function ownHookUnderPreCommit(dir: string): string | undefined {
   const legacy = path.join(dir, LEGACY);
-  return byPreCommit(path.join(dir, HOOK)) && ownerOf(legacy).owner === 'foreign' ? legacy : undefined;
+  return byPreCommit(path.join(dir, HOOK)) && ['foreign', 'edited'].includes(ownerOf(legacy).owner) ? legacy : undefined;
 }
 const WOULD_LOSE = '现在的 pre-push 是 pre-commit 的，它还会运行你自己的 pre-push.legacy；再装一层，重装 pre-commit 时会把它覆盖';
 
@@ -269,7 +269,8 @@ export function uninstallGitHook(o: HooksOptions, d: HooksDeps): PartResult {
   if ('skip' in at) return { part: 'git', path: o.cwd, action: 'skipped', note: at.skip };
   const file = path.join(at.dir, HOOK);
   const prev = file + PREV_SUFFIX;
-  const advice = adviceFor(at.root, path.join(at.hooksPath ?? at.dir, HOOK), o.cli);
+  const own = at.hooksPath ? undefined : ownHookUnderPreCommit(at.dir);
+  const advice = adviceFor(at.root, own ?? path.join(at.hooksPath ?? at.dir, HOOK), o.cli);
   const byUs = !at.hooksPath && ownerOf(file).owner !== 'foreign'; // our own script calls the CLI as well
   const note = advice.added && !byUs ? `${advice.file} 里手动加的片段请自行删除` : undefined;
   if (at.linked) return { part: 'git', path: file, action: 'absent', note };
@@ -285,15 +286,17 @@ export function uninstallGitHook(o: HooksOptions, d: HooksDeps): PartResult {
       return { part: 'git', path: file, action: 'skipped', note: `pre-push 已被别的工具改写，不动；安装前的 hook 还在 ${prev}，请自行处理` };
     }
     if (owner === 'none' && !hasPrev) return { part: 'git', path: file, action: 'absent', note };
+    // pre-commit is back at pre-push already; as .legacy its old hook would refuse every push
+    const outdated = hasPrev && slot !== file && byPreCommit(prev);
     if (!o.dryRun) {
-      if (hasPrev && slot !== file && byPreCommit(prev)) {
-        fs.rmSync(prev); // pre-commit is back at pre-push already; as .legacy its old hook would refuse every push
+      if (outdated) {
+        fs.rmSync(prev);
         dropScript(slot);
       } else if (hasPrev) {
         fs.renameSync(prev, slot); // replaces our script in one step: content, mode and mtime as before
       } else dropScript(slot);
     }
-    return { part: 'git', path: slot, action: 'removed', note: hasPrev ? '已还原原来的 hook' : note };
+    return { part: 'git', path: slot, action: 'removed', note: hasPrev && !outdated ? '已还原原来的 hook' : note };
   } catch (e) {
     return { part: 'git', path: file, action: 'failed', note: msgOf(e) };
   }
