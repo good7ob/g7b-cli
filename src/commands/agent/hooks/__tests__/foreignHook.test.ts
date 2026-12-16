@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import { dependsOnItsName } from '../foreignHook';
+import { spawnSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { dependsOnItsName, huskySnippet, manualSnippet } from '../foreignHook';
 import { PRE_COMMIT } from './preCommitFixture';
 
 const GIT_LFS = `#!/bin/sh
@@ -42,4 +46,50 @@ describe('dependsOnItsName：改名会不会弄坏原 hook', () => {
     ['引入变量指的文件', '#!/bin/sh\nif [ -f "$f" ]; then . "$f"; fi\n'],
     ['二进制', '\x7fELF\0\0\0'],
   ])('依赖：%s', (_n, body) => expect(dependsOnItsName(Buffer.from(body))).toBe(true));
+});
+
+describe('手动片段真的能跑', () => {
+  let dir: string;
+  const LINE = 'refs/heads/a 1 refs/heads/a 0\n';
+  beforeEach(() => {
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'snippet-')));
+    stub(`{ printf '%s|' "$@"; cat; } > '${dir}/saw'; echo 'good7ob：#41' >&2`);
+  });
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stub = (body: string, shebang = '#!/bin/sh') => fs.writeFileSync(path.join(dir, 'good7ob'), `${shebang}\n${body}\n`, { mode: 0o755 });
+  const saw = () => (fs.existsSync(path.join(dir, 'saw')) ? fs.readFileSync(path.join(dir, 'saw'), 'utf-8') : undefined);
+  const sh = (args: string[], env: NodeJS.ProcessEnv = {}) =>
+    spawnSync('/bin/sh', args, { input: LINE, encoding: 'utf-8', env: { PATH: `${dir}:/usr/bin:/bin`, ...env } });
+  const run = (hook: string, env?: NodeJS.ProcessEnv) => sh(['-c', hook, 'pre-push', 'origin', 'url'], env);
+
+  it.each([
+    ['普通命令', 'true', 0],
+    ['普通命令失败', 'false', 1],
+    ['exit X → (exit X)，X 为 0', 'rc=0; [ $rc -ne 0 ] && echo failed\n(exit $rc)', 0],
+    ['exit X → (exit X)，X 非 0', 'rc=6\n(exit $rc)', 6],
+    ['set -e（husky 9）', 'set -e\ntrue', 0],
+  ])('sh 片段：%s', (_n, before, code) => {
+    const r = run(`${before}\n${manualSnippet('good7ob')}`);
+    expect([r.status, r.stdout, r.stderr]).toEqual([code, '', code ? '' : 'good7ob：#41\n']);
+    expect(saw()).toBe(code ? undefined : `agent|hook|git-pre-push|origin|url|${LINE}`);
+  });
+  it('husky 4 的命令：单独用，或接在原命令后面', () => {
+    const cmd = JSON.parse(huskySnippet('good7ob')).hooks['pre-push'];
+    expect(JSON.parse(huskySnippet('good7ob', true)).husky.hooks['pre-push']).toBe(cmd);
+    const env = { HUSKY_GIT_STDIN: LINE.trim(), HUSKY_GIT_PARAMS: 'origin url' };
+    for (const [line, code] of [[cmd, 0], [`true && ${cmd}`, 0], [`(exit 4) && ${cmd}`, 4]] as const) {
+      fs.rmSync(path.join(dir, 'saw'), { force: true });
+      const r = run(line, env);
+      expect([r.status, r.stderr]).toEqual([code, code ? '' : 'good7ob：#41\n']);
+      expect(saw()).toBe(code ? undefined : `agent|hook|git-pre-push|origin|url|${LINE}`);
+    }
+  });
+  it.each([['没有这个命令', undefined], ['命令启动不了', '#!/usr/bin/env no-such-node'], ['命令失败', '#!/bin/sh\necho oops >&2; exit 1;']])('%s：不打印、不拦', (_n, shebang) => {
+    fs.rmSync(path.join(dir, 'good7ob'));
+    if (shebang) stub('', shebang);
+    for (const hook of [manualSnippet('good7ob'), JSON.parse(huskySnippet('good7ob')).hooks['pre-push']]) {
+      const r = run(hook);
+      expect([r.status, r.stdout, r.stderr]).toEqual([0, '', '']);
+    }
+  });
 });

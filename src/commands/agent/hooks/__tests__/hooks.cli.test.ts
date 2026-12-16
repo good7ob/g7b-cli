@@ -5,7 +5,7 @@ import * as path from 'path';
 import { registerAgentCommands } from '../../index';
 import { runCli } from '../../../../utils/__tests__/cliHarness';
 import { UNLINKED_HINT } from '../../hook/linkGate';
-import { manualSnippet } from '../gitHook';
+import { manualSnippet } from '../foreignHook';
 
 vi.mock('os', async () => {
   const actual = (await vi.importActual('os')) as typeof import('os');
@@ -117,6 +117,6 @@ describe('good7ob agent hooks', () => {
     const h = await runCli(registerAgentCommands, args);
     expect(h.exitCode).toBeUndefined();
     expect(h.stdout).toMatch(/git pre-push  跳过  /);
-    expect(h.stdout.split('\n')).toContain(manualSnippet('good7ob').trim().split('\n').pop());
+    expect(h.stdout.split('\n')).toEqual(expect.arrayContaining(manualSnippet('good7ob').trim().split('\n')));
   });
 });

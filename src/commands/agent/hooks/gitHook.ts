@@ -14,7 +14,7 @@
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { PRE_COMMIT_LINE, dependsOnItsName } from './foreignHook';
+import { Advice, PRE_COMMIT_LINE, adviceFor, dependsOnItsName } from './foreignHook';
 import type { HooksDeps, HooksOptions, PartResult } from './install';
 import { InstallManifest, ensureDir } from './manifest';
 
@@ -45,14 +45,6 @@ fi
 command -v ${cli} >/dev/null 2>&1 || exit 0
 out=$(printf '%s' "$input" 2>/dev/null | ${cli} agent hook git-pre-push "$@" 2>&1) && [ -n "$out" ] && printf '%s\\n' "$out" >&2
 exit 0
-`;
-}
-
-/** For a hook we do not manage: goes at its end, keeps the failure of the command before it, never fails itself. */
-export function manualSnippet(cli: string): string {
-  return `# good7ob 任务同步：加到你的 pre-push 末尾（这个 hook 不由 good7ob 管理；前面的命令读过 stdin 的话，先存下来再分别传入）
-g7b_rc=$?; [ "$g7b_rc" -eq 0 ] || exit "$g7b_rc"
-command -v ${cli} >/dev/null 2>&1 && ${cli} agent hook git-pre-push "$@" || true
 `;
 }
 
@@ -91,7 +83,7 @@ function leadsOutside(dir: string, common: string): boolean {
  * The shared hooks directory. `hooksPath` is set when the hooks git runs are not ours to change: `core.hooksPath` (any
  * level) names another directory, or `dir` itself is a link out of .git (`linked`; then nothing in it is touched).
  */
-export function hooksDirOf(cwd: string, git: HooksDeps['git']): { dir: string; hooksPath?: string; linked?: boolean } | { skip: string } {
+export function hooksDirOf(cwd: string, git: HooksDeps['git']): { root: string; dir: string; hooksPath?: string; linked?: boolean } | { skip: string } {
   const root = repoRootOf(cwd, git);
   const common = root && git(['rev-parse', '--git-common-dir'], root);
   if (!root || !common || common.status !== 0) return { skip: '不是 git 仓库' };
@@ -100,8 +92,8 @@ export function hooksDirOf(cwd: string, git: HooksDeps['git']): { dir: string; h
   const linked = leadsOutside(dir, gitDir);
   const conf = git(['config', '--type=path', '--get', 'core.hooksPath'], root);
   const configured = conf.status === 0 ? path.resolve(root, conf.stdout.trim()) : undefined;
-  if (configured && real(configured) !== real(dir)) return { dir, hooksPath: configured, linked };
-  return linked ? { dir, hooksPath: dir, linked } : { dir };
+  if (configured && real(configured) !== real(dir)) return { root, dir, hooksPath: configured, linked };
+  return linked ? { root, dir, hooksPath: dir, linked } : { root, dir };
 }
 
 // ---- files -------------------------------------------------------------------------------------------------------
@@ -180,22 +172,20 @@ const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // ---- part: git ---------------------------------------------------------------------------------------------------
 
-/** The person's own hook under core.hooksPath that already has our snippet (husky 9 keeps it one level up from `_`). */
-function snippetIn(hooksPath: string): string | undefined {
-  const files = [path.join(hooksPath, HOOK), ...(path.basename(hooksPath) === '_' ? [path.join(path.dirname(hooksPath), HOOK)] : [])];
-  return files.find((f) => {
-    try {
-      return fs.readFileSync(f, 'utf-8').includes('agent hook git-pre-push');
-    } catch {
-      return false;
-    }
-  });
+/** Not ours to change: what the person adds by hand, or that it is there already (`unchanged` / `installed`). */
+function byHand(a: Advice, why: string, present: 'unchanged' | 'installed'): PartResult {
+  if (a.added) return { part: 'git', path: a.file, action: present, note: '已手动加入' };
+  return { part: 'git', path: a.file, action: 'skipped', note: `${why}，不改。${a.how}`, snippet: a.snippet };
 }
 
-function hooksPathResult(o: HooksOptions, { dir, hooksPath }: { dir: string; hooksPath: string }): PartResult {
-  const why = hooksPath === dir ? `${dir} 是指向 ${real(dir)} 的链接` : `仓库设置了 core.hooksPath（${hooksPath}）`;
-  const note = `${why}，不改；推送要同步任务，请手动把 ${o.cli} agent hook git-pre-push 加进那里的 pre-push`;
-  return { part: 'git', path: path.join(hooksPath, HOOK), action: 'skipped', note, snippet: manualSnippet(o.cli) };
+const whyElsewhere = (at: { dir: string; hooksPath?: string }) =>
+  at.hooksPath === at.dir ? `${at.dir} 是指向 ${real(at.dir)} 的链接` : `仓库设置了 core.hooksPath（${at.hooksPath}）`;
+const MAY_BREAK = '已有的 pre-push 改名后可能失效（用到自己的文件名、引入别的文件，或读不出来）';
+
+/** The renamed hook would still do its work; an unreadable one is taken as one that would not. */
+function renamable(file: string): boolean {
+  const bytes = readBytes(file);
+  return !!bytes && !dependsOnItsName(bytes);
 }
 
 const byPreCommit = (file: string) => new RegExp(PRE_COMMIT_LINE, 'm').test(readBytes(file)?.toString() ?? '');
@@ -223,10 +213,8 @@ export function installGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest
   // project-map has run before this part, so the link is in place; only --dry-run has to look ahead
   const linked = /^\d+$/.test(mappedProject(o.cwd, d.git) ?? '') || (o.dryRun && (o.projectId ?? d.configuredProjectId()) != null);
   if (!linked) return { part: 'git', path: file, action: 'skipped', note: '仓库未关联项目' };
-  if (at.hooksPath) {
-    const added = snippetIn(at.hooksPath);
-    return added ? { part: 'git', path: added, action: 'unchanged', note: '已手动加入' } : hooksPathResult(o, { dir: at.dir, hooksPath: at.hooksPath });
-  }
+  const advice = adviceFor(at.root, path.join(at.hooksPath ?? at.dir, HOOK), o.cli);
+  if (at.hooksPath) return byHand(advice, whyElsewhere(at), 'unchanged');
   const prev = file + PREV_SUFFIX;
   const script = prePushScript(o.cli);
   try {
@@ -236,13 +224,11 @@ export function installGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest
     if (cur.owner === 'edited') return { part: 'git', path: file, action: 'skipped', note: EDITED(file) };
     if (cur.owner === 'ours' && cur.text === script && executable(file)) return { part: 'git', path: file, action: 'unchanged', version: VERSION };
     if (cur.owner === 'foreign') {
+      if (advice.added) return byHand(advice, '', 'unchanged');
       if (exists(prev)) {
         return { part: 'git', path: file, action: 'skipped', note: `pre-push 已被别的工具改写，而 ${prev} 里还有更早的 hook，不覆盖；请合并后重新安装` };
       }
-      const bytes = readBytes(file);
-      if (!bytes || dependsOnItsName(bytes)) {
-        return { part: 'git', path: file, action: 'skipped', note: '已有的 pre-push 改名后可能失效（用到自己的文件名、引入别的文件，或读不出来），不改；请手动加入下面的片段', snippet: manualSnippet(o.cli) };
-      }
+      if (!renamable(file)) return byHand(advice, MAY_BREAK, 'unchanged');
     }
     if (!o.dryRun) {
       dropStrayLegacy(at.dir, m);
@@ -262,8 +248,9 @@ export function uninstallGitHook(o: HooksOptions, d: HooksDeps, m: InstallManife
   if ('skip' in at) return { part: 'git', path: o.cwd, action: 'skipped', note: at.skip };
   const file = path.join(at.dir, HOOK);
   const prev = file + PREV_SUFFIX;
-  const added = at.hooksPath && snippetIn(at.hooksPath);
-  const note = added ? `${added} 里手动加的片段请自行删除` : undefined;
+  const advice = adviceFor(at.root, path.join(at.hooksPath ?? at.dir, HOOK), o.cli);
+  const byUs = !at.hooksPath && ownerOf(file, m).owner !== 'foreign'; // our own script calls the CLI as well
+  const note = advice.added && !byUs ? `${advice.file} 里手动加的片段请自行删除` : undefined;
   if (at.linked) return { part: 'git', path: file, action: 'absent', note };
   try {
     const { owner } = ownerOf(file, m);
@@ -296,13 +283,12 @@ export function uninstallGitHook(o: HooksOptions, d: HooksDeps, m: InstallManife
 export function statusGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
   const at = hooksDirOf(o.cwd, d.git);
   if ('skip' in at) return { part: 'git', path: o.cwd, action: 'skipped', note: at.skip };
-  if (at.hooksPath) {
-    const added = snippetIn(at.hooksPath);
-    return added ? { part: 'git', path: added, action: 'installed', note: '已手动加入' } : hooksPathResult(o, { dir: at.dir, hooksPath: at.hooksPath });
-  }
+  const advice = adviceFor(at.root, path.join(at.hooksPath ?? at.dir, HOOK), o.cli);
+  if (at.hooksPath) return byHand(advice, whyElsewhere(at), 'installed');
   const file = chainedLegacy(at.dir, m) ?? path.join(at.dir, HOOK);
   const { owner, text } = ownerOf(file, m);
   if (owner === 'ours') return { part: 'git', path: file, action: text === prePushScript(o.cli) ? 'installed' : 'outdated', version: VERSION };
+  if (owner === 'foreign' && (advice.added || !renamable(file))) return byHand(advice, MAY_BREAK, 'installed');
   return { part: 'git', path: file, action: owner === 'edited' ? 'outdated' : 'absent', note: owner === 'edited' ? '内容被改过' : undefined };
 }
 
