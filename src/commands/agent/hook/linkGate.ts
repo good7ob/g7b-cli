@@ -1,8 +1,10 @@
 /**
- * Whether a user-level hook may signal in this repository (12-16 product decision, TS-113): only in a repository
- * linked to a platform project (`git config --local good7ob.projectId`), or in a session the Runner started
- * (GOOD7OB_TASK_ID). A project-level hook (installed inside the repository) is not limited. In an unlinked repository
- * nothing is recognised and no platform call is made; at most one hint line per repository per day.
+ * Whether a hook may signal in this repository (12-16 product decision, TS-113; N6 for project level): only in a
+ * repository linked to a platform project (`git config --local good7ob.projectId`, never the global
+ * GOOD7OB_PROJECT_ID), or in a session the Runner started (GOOD7OB_TASK_ID). The same for a project-level hook: its
+ * settings file is committed, the local link is not, so a teammate's fresh clone stays silent. In an unlinked
+ * repository nothing is recognised and no platform call is made (log outcome UNLINKED); at most one hint line per
+ * repository per day.
  */
 
 import * as fs from 'fs';
@@ -14,14 +16,17 @@ export type HookScope = 'user' | 'project';
 export type LinkState = 'linked' | 'env' | 'project-scope' | 'unlinked';
 
 export function linkState(scope: HookScope, env: NodeJS.ProcessEnv, gitProject: number | undefined): LinkState {
-  if (scope === 'project') return 'project-scope';
   if ((env.GOOD7OB_TASK_ID ?? '').trim()) return 'env';
-  if (gitProject !== undefined) return 'linked';
+  if (gitProject !== undefined) return scope === 'project' ? 'project-scope' : 'linked';
   return 'unlinked';
 }
 
 export const UNLINKED_HINT =
   '本仓库未关联 Good7ob 项目，任务同步未启用：good7ob pm project use <id> 后在本仓库运行 good7ob agent hooks install（或 good7ob agent hooks install --project <id>）';
+
+/** N6: a project-level hook in a clone without the local link (the settings file came with the repository). */
+export const UNLINKED_PROJECT_HINT =
+  '本仓库未关联 Good7ob 项目，仓库里的任务同步 hook 不发信号：运行 good7ob agent hooks install --scope project --project <id>（只写本机 git config --local good7ob.projectId）';
 
 const MAX_REPOS = 200;
 

@@ -446,6 +446,8 @@ export function configureHooks(d: SetupDeps, e: Enrollment): 'installed' | 'fail
     const rows = d.installHooks({
       scope: 'project', cwd: work, home: d.home, cli: 'good7ob',
       claude: true, skill: true, codex: true, git: true, gitTemplate: false, dryRun: false,
+      // N6: the runner's sessions carry GOOD7OB_TASK_ID, so this work dir needs no repository link
+      runnerWorkDir: true,
     });
     const failed = rows.filter((r) => r.action === 'failed');
     if (failed.length) {

@@ -448,7 +448,7 @@ describe('runSetup', () => {
   it('TS-30 MCP 之后安装任务同步 hooks（--scope project，目录为配置档 work）', async () => {
     const h = harness();
     const r = await runSetup(opts({ service: false }), h);
-    expect(h.hookCalls).toEqual([expect.objectContaining({ scope: 'project', cwd: path.join(r.profileDir, 'work'), home, cli: 'good7ob', claude: true, skill: true, codex: true, dryRun: false })]);
+    expect(h.hookCalls).toEqual([expect.objectContaining({ scope: 'project', cwd: path.join(r.profileDir, 'work'), home, cli: 'good7ob', claude: true, skill: true, codex: true, dryRun: false, runnerWorkDir: true })]);
     expect(r.hooks).toBe('installed');
     const out = h.out.join('\n');
     expect(out).toContain(`✓ 已安装任务同步 hooks（${path.join(r.profileDir, 'work')}，--scope project）`);

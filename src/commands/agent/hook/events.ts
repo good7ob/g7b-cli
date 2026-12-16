@@ -12,7 +12,7 @@ import { ClientInfo, IdSource, SignalResult, SignalTrigger, clientInfo, describe
 import { session10Of } from '../../../services/session';
 import { BY_NO_CAP_MS, Budget } from './budget';
 import { HookHttp } from './hookHttp';
-import { HookScope, UNLINKED_HINT, UnlinkedHintStore, linkState } from './linkGate';
+import { HookScope, UNLINKED_HINT, UNLINKED_PROJECT_HINT, UnlinkedHintStore, linkState } from './linkGate';
 import { TaskRef, pickTaskRef, refsFromBranch, refsFromEnv, refsFromPrompt } from './refs';
 import { SessionStateStore, SessionTask } from './sessionState';
 import { installedSkillVersion, loadRules, versionNotice } from './versionCheck';
@@ -167,10 +167,14 @@ async function renew(held: SessionTask, sid: string, cwd: string, hookEvent: Hoo
   }
 }
 
-/** Not linked (user-level hook, no project, no Runner task): nothing is sent; one hint per repository per day. */
+/**
+ * Not linked (no local project link, no Runner task), user- or project-level hook alike (N6): nothing is sent, the
+ * log says UNLINKED, one hint per repository per day.
+ */
 function unlinked(cwd: string, d: HookDeps): HookOutcome {
   const root = d.repoRoot(cwd);
-  const hint = root && d.hints.shouldHint(root, d.now()) ? UNLINKED_HINT : undefined;
+  const text = d.scope === 'project' ? UNLINKED_PROJECT_HINT : UNLINKED_HINT;
+  const hint = root && d.hints.shouldHint(root, d.now()) ? text : undefined;
   return { additionalContext: hint, outcome: 'UNLINKED' };
 }
 

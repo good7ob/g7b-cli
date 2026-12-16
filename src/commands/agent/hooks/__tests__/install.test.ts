@@ -31,6 +31,10 @@ const opts = (o: Partial<HooksOptions> = {}): HooksOptions => ({
   scope: 'user', claude: true, codex: true, skill: true, git: false, gitTemplate: false, cli: 'good7ob', dryRun: false, cwd, home, ...o,
 });
 const read = (...p: string[]) => fs.readFileSync(path.join(...p), 'utf-8');
+const linkedRepo = (id = '7') => {
+  execFileSync('git', ['init', '-q', cwd]);
+  execFileSync('git', ['-C', cwd, 'config', '--local', 'good7ob.projectId', id]);
+};
 
 describe('installTaskSync', () => {
   it('TS-26 默认 user：settings、skill、Codex 各一行「已安装」，不含 Key', () => {
@@ -100,20 +104,46 @@ describe('installTaskSync', () => {
     expect(r.find((x) => x.part === 'codex')?.action).toBe('installed');
   });
   it('TS-29 --scope project：写 ./.claude/settings.json、./.claude/skills、./AGENTS.md', () => {
+    linkedRepo();
     fs.writeFileSync(path.join(cwd, 'AGENTS.md'), '# repo rules\n');
-    installTaskSync(opts({ scope: 'project' }), deps);
+    installTaskSync(opts({ scope: 'project' }), realGitDeps);
     expect(read(cwd, 'AGENTS.md')).toMatch(/^# repo rules\n\n<!-- good7ob:task-sync:begin v1 -->/);
     expect(fs.existsSync(path.join(cwd, '.claude/skills/good7ob-task-sync/SKILL.md'))).toBe(true);
     expect(fs.existsSync(path.join(home, '.claude'))).toBe(false);
-    uninstallTaskSync(opts({ scope: 'project' }), deps);
+    uninstallTaskSync(opts({ scope: 'project' }), realGitDeps);
     expect(read(cwd, 'AGENTS.md')).toBe('# repo rules\n');
     expect(fs.existsSync(path.join(cwd, '.claude'))).toBe(false);
   });
   it('--scope project 写入的会话 hook 命令带 --scope project', () => {
-    installTaskSync(opts({ scope: 'project' }), deps);
+    linkedRepo();
+    installTaskSync(opts({ scope: 'project' }), realGitDeps);
     const s = JSON.parse(read(cwd, '.claude/settings.json'));
     expect(s.hooks.UserPromptSubmit[0].hooks[0].command).toBe('good7ob agent hook prompt --scope project');
     expect(s.hooks.Stop[0].hooks[0].command).toBe('good7ob agent report-usage --hook');
+  });
+  describe('N6 --scope project 只装在已关联的仓库里', () => {
+    it('git 仓库但没有映射、也没给 --project：拒绝安装，什么都不写', () => {
+      execFileSync('git', ['init', '-q', cwd]);
+      expect(() => installTaskSync(opts({ scope: 'project' }), { ...realGitDeps, configuredProjectId: () => 3 })).toThrow(/未关联 Good7ob 项目.*--project <N>/);
+      expect(fs.existsSync(path.join(cwd, '.claude'))).toBe(false);
+      expect(fs.existsSync(path.join(cwd, 'AGENTS.md'))).toBe(false);
+      expect(gitProjectId(cwd)).toBeUndefined();
+    });
+    it('不是 git 仓库：拒绝（关联写不进去）；--dry-run 也拒绝', () => {
+      expect(() => installTaskSync(opts({ scope: 'project', projectId: 7 }), deps)).toThrow(/不是 git 仓库/);
+      execFileSync('git', ['init', '-q', cwd]);
+      expect(() => installTaskSync(opts({ scope: 'project', dryRun: true }), realGitDeps)).toThrow(/未关联/);
+    });
+    it('带 --project N：写入映射后安装；已有映射：直接安装', () => {
+      execFileSync('git', ['init', '-q', cwd]);
+      installTaskSync(opts({ scope: 'project', projectId: 7 }), realGitDeps);
+      expect(gitProjectId(cwd)).toBe(7);
+      expect(fs.existsSync(path.join(cwd, '.claude/settings.json'))).toBe(true);
+      expect(() => installTaskSync(opts({ scope: 'project' }), realGitDeps)).not.toThrow();
+    });
+    it('setup 给 Runner 工作目录装（runnerWorkDir）：不要求关联，靠 GOOD7OB_TASK_ID', () => {
+      expect(installTaskSync(opts({ scope: 'project', runnerWorkDir: true }), deps).find((x) => x.part === 'claude')?.action).toBe('installed');
+    });
   });
   it('--no-claude / --no-skill / --no-codex 只装其余部件', () => {
     const r = installTaskSync(opts({ claude: false, codex: false }), deps);
@@ -261,7 +291,8 @@ describe('taskSyncStatus', () => {
     expect(taskSyncStatus(opts(), deps).find((x) => x.part === 'skill')).toMatchObject({ action: 'outdated', version: 0 });
   });
   it('project 级装的是 user 级命令（没有 --scope project）：版本落后', () => {
-    installTaskSync(opts({ scope: 'project' }), deps);
+    linkedRepo();
+    installTaskSync(opts({ scope: 'project' }), realGitDeps);
     const f = path.join(cwd, '.claude/settings.json');
     fs.writeFileSync(f, read(f).replace(/ --scope project/g, ''));
     expect(taskSyncStatus(opts({ scope: 'project' }), deps)[0].action).toBe('outdated');

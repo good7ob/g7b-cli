@@ -83,12 +83,20 @@ describe('onPrompt', () => {
     expect(d.http.post).not.toHaveBeenCalled();
     expect(o.additionalContext).toBe('提示词里出现了 #41-5、#41-6 共 2 个任务，请确认任务号：确定本次做哪个后运行 good7ob agent start <任务>');
   });
-  it('TS-34 显示号但无作用域（project 级 hook、仓库没有 projectId）：不发信号，提示 pm project use', async () => {
-    const d = fakeDeps({ scope: 'project', gitProject: undefined, configured: {} });
-    const o = await onPrompt({ session_id: 's1', prompt: '做 #41-5' }, d);
+  it('TS-34 显示号但无作用域（Runner 会话、仓库没有 projectId、也没配项目）：不发信号，提示 pm project use', async () => {
+    const d = fakeDeps({ scope: 'project', gitProject: undefined, configured: {}, env: { GOOD7OB_TASK_ID: '41-5' } });
+    const o = await onPrompt({ session_id: 's1', prompt: '继续' }, d);
     expect(d.http.get).not.toHaveBeenCalled();
     expect(d.http.post).not.toHaveBeenCalled();
     expect(o.additionalContext).toBe('无法确定项目，请运行 good7ob pm project use <id>');
+  });
+  it('N6 project 级 hook 在未关联仓库（队友 clone 下来，没有 local 关联）：不发信号，日志 outcome=UNLINKED', async () => {
+    const d = fakeDeps({ scope: 'project', gitProject: undefined, configured: { projectId: 1 }, env: { GOOD7OB_PROJECT_ID: '1' } });
+    const o = await onPrompt({ session_id: 's1', prompt: '做 #41-5' }, d);
+    expect(d.http.get).not.toHaveBeenCalled();
+    expect(d.http.post).not.toHaveBeenCalled();
+    expect(o.outcome).toBe('UNLINKED');
+    expect(o.additionalContext).toContain('good7ob agent hooks install --scope project --project <id>');
   });
   it('M7 提示词的显示号解析不到：保持安静（同分支来源），不发开始信号', async () => {
     const d = fakeDeps({ configured: { projectId: 1 } });
@@ -210,11 +218,14 @@ describe('onSessionStart', () => {
     d.http.post.mockResolvedValue({ signal: { taskId: null, taskNo: null, ref: '123', source: 'HOOK', outcome: 'IGNORED', reason: 'NOT_FOUND' } });
     expect((await onSessionStart({ session_id: 's1', cwd: '/r' }, d)).additionalContext).toBeUndefined();
   });
-  it('TS-113 project 级 hook 不受关联判断影响', async () => {
-    const d = fakeDeps({ scope: 'project', gitProject: undefined, branch: 'fix/123-typo' });
+  it('N6 project 级 hook：已关联仓库照常发信号，未关联不发（session-start）', async () => {
+    const d = fakeDeps({ scope: 'project', gitProject: 1, branch: 'fix/123-typo' });
     d.http.post.mockResolvedValue({ signal: { taskId: 123, source: 'HOOK', outcome: 'ADVANCED' } });
     await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
     expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/123/agent-exec/start', expect.anything(), d.budget);
+    const u = fakeDeps({ scope: 'project', gitProject: undefined, branch: 'fix/123-typo' });
+    expect((await onSessionStart({ session_id: 's1', cwd: '/r' }, u)).outcome).toBe('UNLINKED');
+    expect(u.http.post).not.toHaveBeenCalled();
   });
   it('TS-40 / TS-41：只在 session-start 检查版本；prompt 不读 rules', async () => {
     const d = fakeDeps({ cliVersion: '0.3.0', rules: { rulesVersion: 1, hookMinCliVersion: '0.5.0' }, branch: 'main' });

@@ -78,6 +78,14 @@ describe('good7ob agent hooks', () => {
     const r = await runCli(registerAgentCommands, ['agent', 'hooks', 'install', '--scope', 'global']);
     expect(r.exitCode).toBe(1);
   });
+  it('N6 install --scope project 在未关联的仓库：非 0 退出，提示先关联或带 --project', async () => {
+    const { execFileSync } = await import('child_process');
+    execFileSync('git', ['init', '-q', tmpCwd]);
+    const r = await runCli(registerAgentCommands, ['agent', 'hooks', 'install', '--scope', 'project']);
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toMatch(/✗ 安装失败: 本仓库未关联 Good7ob 项目.*--project <N>/);
+    expect(fs.existsSync(path.join(tmpCwd, '.claude'))).toBe(false);
+  });
   it('install-hook 兼容：只装 Stop，并提示已并入（arc §8.7）', async () => {
     const r = await runCli(registerAgentCommands, ['agent', 'install-hook']);
     const s = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude/settings.json'), 'utf-8'));

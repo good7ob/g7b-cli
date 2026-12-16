@@ -40,6 +40,11 @@ export interface HooksOptions {
   dryRun: boolean;
   cwd: string;
   home: string;
+  /**
+   * N6: set only by `setup` for the runner's work dir, whose sessions all come with GOOD7OB_TASK_ID: a project-level
+   * install there needs no repository link. Not a command-line option.
+   */
+  runnerWorkDir?: boolean;
 }
 
 export interface HooksDeps {
@@ -393,7 +398,21 @@ function withManifest(o: HooksOptions, d: HooksDeps, run: (m: InstallManifest) =
   return results;
 }
 
+/**
+ * N6 (12-16 decision): a project-level hook signals only in a repository linked through `git config --local
+ * good7ob.projectId` (the settings file is committed, the link is not: a teammate's clone must not signal into a
+ * guessed project). So installing one needs the link, or `--project N` to write it.
+ */
+function requireProjectLink(o: HooksOptions, d: HooksDeps): void {
+  if (o.scope !== 'project' || o.runnerWorkDir) return;
+  if (!repoRootOf(o, d)) throw new Error(`${o.cwd} 不是 git 仓库：--scope project 的 hook 只在关联了 Good7ob 项目的仓库里发信号`);
+  if (o.projectId == null && !mappedProject(o, d)) {
+    throw new Error('本仓库未关联 Good7ob 项目，--scope project 的 hook 不会发信号：带上 --project <N> 重新安装（写入 git config --local good7ob.projectId）');
+  }
+}
+
 export function installTaskSync(o: HooksOptions, d: HooksDeps = realHooksDeps()): PartResult[] {
+  requireProjectLink(o, d);
   return withManifest(o, d, (m) => {
     const r: PartResult[] = [];
     if (o.claude) r.push(installClaude(o, m));

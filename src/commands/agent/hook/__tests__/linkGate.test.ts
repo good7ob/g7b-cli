@@ -11,12 +11,18 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 describe('linkGate', () => {
-  it('TS-113 关联判断：未关联仓库 unlinked；GOOD7OB_TASK_ID → env；有 projectId → linked；project 级不受限', () => {
+  it('TS-113 关联判断：未关联仓库 unlinked；GOOD7OB_TASK_ID → env；有 projectId → linked；project 级有 projectId → project-scope', () => {
     expect(linkState('user', {}, undefined)).toBe('unlinked');
     expect(linkState('user', { GOOD7OB_TASK_ID: '165' }, undefined)).toBe('env');
     expect(linkState('user', { GOOD7OB_TASK_ID: '' }, undefined)).toBe('unlinked');
     expect(linkState('user', {}, 7)).toBe('linked');
-    expect(linkState('project', {}, undefined)).toBe('project-scope');
+    expect(linkState('project', {}, 7)).toBe('project-scope');
+  });
+  it('N6 project 级也只在已关联仓库（git config --local）发信号；GOOD7OB_TASK_ID 例外照旧；全局 GOOD7OB_PROJECT_ID 不算', () => {
+    expect(linkState('project', {}, undefined)).toBe('unlinked');
+    expect(linkState('project', { GOOD7OB_PROJECT_ID: '7' }, undefined)).toBe('unlinked');
+    expect(linkState('user', { GOOD7OB_PROJECT_ID: '7' }, undefined)).toBe('unlinked');
+    expect(linkState('project', { GOOD7OB_TASK_ID: '165' }, undefined)).toBe('env');
   });
   it('TS-113 未关联提示：同一仓库同一天只一次，第二天再提示，不同仓库各自计', () => {
     const h = new UnlinkedHintStore(path.join(dir, 'unlinked-hints.json'));
