@@ -12,6 +12,7 @@ import { SESSION_HEADER, sessionHeaderValue } from '../../../services/session';
 import { USER_AGENT } from '../../../services/version';
 import { longSafeTransformResponse } from '../../../utils/longSafeJson';
 import { Budget } from './budget';
+import { childLookup } from './dnsLookup';
 
 /** `exhausted` = the budget was used up before the request could be sent (12-16 review M2). */
 export type HookErrorKind = 'timeout' | 'exhausted' | 'network' | 'auth' | 'upgrade' | 'http' | 'biz';
@@ -91,7 +92,7 @@ export function createHookHttp(o: { apiUrl?: string; apiKey?: string; env?: Node
 
   return {
     hasKey: () => !!apiKey,
-    get: (url, params, budget, capMs) => send(budget, capMs, (i, timeout) => i.get(url, { params, timeout, signal: budget.signal })),
-    post: (url, body, budget) => send(budget, undefined, (i, timeout) => i.post(url, body, { timeout, signal: budget.signal })),
+    get: (url, params, budget, capMs) => send(budget, capMs, (i, timeout) => i.get(url, { params, timeout, signal: budget.signal, lookup: childLookup(timeout) })),
+    post: (url, body, budget) => send(budget, undefined, (i, timeout) => i.post(url, body, { timeout, signal: budget.signal, lookup: childLookup(timeout) })),
   };
 }

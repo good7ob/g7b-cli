@@ -8,6 +8,7 @@ export const BY_NO_CAP_MS = 1200;
 
 export interface Budget {
   signal: AbortSignal;
+  /** Whole milliseconds: child_process refuses a fractional timeout, and t0 comes from the uptime. */
   remainingMs(): number;
   /** The remaining time, capped (a request gets no more than `capMs`). */
   timeoutFor(capMs?: number): number;
@@ -25,7 +26,7 @@ export function createBudget(o: { t0Ms?: number; deadlineMs?: number; now?: () =
   const t0 = o.t0Ms ?? now();
   const deadlineAt = t0 + (o.deadlineMs ?? HOOK_DEADLINE_MS);
   const controller = new AbortController();
-  const remainingMs = () => Math.max(0, deadlineAt - now());
+  const remainingMs = () => Math.max(0, Math.floor(deadlineAt - now()));
   const timer = setTimeout(() => controller.abort(), remainingMs());
   timer.unref?.();
   return {
