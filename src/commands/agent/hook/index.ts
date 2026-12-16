@@ -16,7 +16,7 @@ import { Budget, createBudget, processStartMs } from './budget';
 import { HookDeps, HookOutcome, onPrompt, onSessionEnd, onSessionStart, renderHookStdout } from './events';
 import { createHookHttp } from './hookHttp';
 import { HookEvent, appendHookLog } from './hookLog';
-import { HookScope, UnlinkedHintStore } from './linkGate';
+import { HookScope, UnlinkedHintStore, projectHookInstalled } from './linkGate';
 import { SessionStateStore, taskSyncDir } from './sessionState';
 import { StdinRead, readStdinWithin } from './stdin';
 
@@ -103,6 +103,11 @@ export async function runHook(event: keyof typeof HANDLERS, scope: HookScope, fa
     }
     if (!input || typeof input !== 'object') input = {};
     const h = HANDLERS[event];
+    const projectDir = String(d.env.CLAUDE_PROJECT_DIR ?? '').trim() || (typeof input.cwd === 'string' ? input.cwd : undefined);
+    if (scope === 'user' && projectHookInstalled(projectDir, h.name)) {
+      entry = { outcome: 'DEFER_PROJECT' }; // L6: the project-level hook of this event does the work
+      return;
+    }
     const o = await h.run(input, d);
     entry = { taskId: o.taskId, outcome: o.outcome, err: o.err };
     if (h.name !== 'SessionEnd') out = renderHookStdout(h.name, o.additionalContext);

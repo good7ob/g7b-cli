@@ -8,6 +8,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { taskSyncDir } from './sessionState';
+import { ManagedEvent, SUBCOMMAND } from '../hooks/settingsHooks';
 
 export type HookScope = 'user' | 'project';
 export type LinkState = 'linked' | 'env' | 'project-scope' | 'unlinked';
@@ -60,4 +61,27 @@ export class UnlinkedHintStore {
     }
     return true;
   }
+}
+
+const escapeRe = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * L6: with both a user-level and a project-level hook installed Claude Code runs both. The project-level one wins
+ * (it is not limited to linked repositories, so letting it yield could lose a signal in an unlinked repository):
+ * the user-level hook sees our `--scope project` command for the same event in the project's settings and does
+ * nothing. Any cli name counts (`hooks install --cli`). Unreadable settings = not installed.
+ */
+export function projectHookInstalled(projectDir: string | undefined, event: ManagedEvent): boolean {
+  if (!projectDir) return false;
+  const ours = new RegExp(`(^|\\s)${escapeRe(SUBCOMMAND[event])} --scope project(\\s|$)`);
+  for (const name of ['settings.json', 'settings.local.json']) {
+    try {
+      const groups = JSON.parse(fs.readFileSync(path.join(projectDir, '.claude', name), 'utf-8'))?.hooks?.[event];
+      if (!Array.isArray(groups)) continue;
+      if (groups.some((g: any) => Array.isArray(g?.hooks) && g.hooks.some((h: any) => typeof h?.command === 'string' && ours.test(h.command)))) return true;
+    } catch {
+      /* missing or not JSON */
+    }
+  }
+  return false;
 }

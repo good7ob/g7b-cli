@@ -10,7 +10,7 @@ import * as fs from 'fs';
 export type ManagedEvent = 'SessionStart' | 'UserPromptSubmit' | 'SessionEnd' | 'Stop';
 export const ALL_EVENTS: ManagedEvent[] = ['SessionStart', 'UserPromptSubmit', 'SessionEnd', 'Stop'];
 
-const SUBCOMMAND: Record<ManagedEvent, string> = {
+export const SUBCOMMAND: Record<ManagedEvent, string> = {
   SessionStart: 'agent hook session-start',
   UserPromptSubmit: 'agent hook prompt',
   SessionEnd: 'agent hook session-end',

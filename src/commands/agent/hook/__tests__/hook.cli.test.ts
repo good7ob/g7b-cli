@@ -115,6 +115,51 @@ describe('good7ob agent hook (command level)', () => {
     expect(d.http.post).not.toHaveBeenCalled();
     expect(logOf('.good7ob')).toMatch(/prompt task=- outcome=- ms=\d+ err=stdin timeout/);
   });
+  describe('L6 user 级与 project 级同时装了：只跑一次（project 级优先，user 级让出）', () => {
+    const projectWith = (events: Record<string, string>) => {
+      const dir = fs.mkdtempSync(path.join(tmpHome, 'proj-'));
+      fs.mkdirSync(path.join(dir, '.claude'));
+      const hooks = Object.fromEntries(Object.entries(events).map(([e, cmd]) => [e, [{ hooks: [{ type: 'command', command: cmd, timeout: 5 }] }]]));
+      fs.writeFileSync(path.join(dir, '.claude', 'settings.json'), JSON.stringify({ hooks }));
+      return dir;
+    };
+    const signalling = () => depsWith({
+      hasKey: () => true,
+      get: vi.fn().mockResolvedValue({ id: 165, taskNo: '41-5' }),
+      post: vi.fn().mockResolvedValue({ signal: { taskId: 165, taskNo: '41-5', source: 'HOOK', outcome: 'ADVANCED', message: '已开始' } }),
+    });
+    it('项目里装了同一事件的 --scope project hook：user 级直接退出 0，不发请求，日志记 DEFER_PROJECT', async () => {
+      const dir = projectWith({ UserPromptSubmit: 'good7ob agent hook prompt --scope project' });
+      stdin(JSON.stringify({ session_id: 's1', prompt: '开始做 #41-5', cwd: dir }));
+      const d = signalling();
+      const r = await runCli(registerWith(() => d), ['agent', 'hook', 'prompt'], ok(null));
+      expect(r.exitCode).toBeUndefined();
+      expect(r.stdout).toBe('');
+      expect(d.http.get).not.toHaveBeenCalled();
+      expect(d.http.post).not.toHaveBeenCalled();
+      expect(logOf('.good7ob')).toMatch(/prompt task=- outcome=DEFER_PROJECT ms=\d+ err=-/);
+    });
+    it('CLAUDE_PROJECT_DIR 优先于 stdin 的 cwd', async () => {
+      const dir = projectWith({ SessionStart: 'g7b agent hook session-start --scope project' });
+      stdin(JSON.stringify({ session_id: 's1', cwd: path.join(tmpHome, 'elsewhere') }));
+      const d = { ...signalling(), env: { CLAUDE_PROJECT_DIR: dir } };
+      await runCli(registerWith(() => d), ['agent', 'hook', 'session-start'], ok(null));
+      expect(d.http.post).not.toHaveBeenCalled();
+      expect(logOf('.good7ob')).toContain('outcome=DEFER_PROJECT');
+    });
+    it('project 级 hook 自己照常运行；项目里只装了别的事件、或只是 user 级写法时，user 级也照常', async () => {
+      const dir = projectWith({ UserPromptSubmit: 'good7ob agent hook prompt --scope project' });
+      stdin(JSON.stringify({ session_id: 's1', prompt: '开始做 #41-5', cwd: dir }));
+      const p = { ...signalling(), scope: 'project' as const };
+      await runCli(registerWith(() => p), ['agent', 'hook', 'prompt', '--scope', 'project'], ok(null));
+      expect(p.http.post).toHaveBeenCalled();
+      const other = projectWith({ SessionStart: 'good7ob agent hook session-start --scope project', UserPromptSubmit: 'good7ob agent hook prompt' });
+      stdin(JSON.stringify({ session_id: 's2', prompt: '开始做 #41-5', cwd: other }));
+      const u = signalling();
+      await runCli(registerWith(() => u), ['agent', 'hook', 'prompt'], ok(null));
+      expect(u.http.post).toHaveBeenCalled();
+    });
+  });
   it('事件里抛出的异常也被吞掉', async () => {
     stdin('{"session_id":"s1","prompt":"#41-5"}');
     const d = depsWith({ hasKey: () => true, get: vi.fn(), post: vi.fn() });
