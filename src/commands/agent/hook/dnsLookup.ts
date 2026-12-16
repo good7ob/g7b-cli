@@ -29,7 +29,8 @@ export function childLookup(timeoutMs: number, script: string = SCRIPT): Lookup 
     const child = execFile(
       process.execPath,
       ['-e', script, '--', hostname],
-      { timeout: Math.max(1, timeoutMs), killSignal: 'SIGKILL', encoding: 'utf-8', windowsHide: true },
+      // without the user's NODE_OPTIONS: a preload or --inspect there would slow this process down or break it
+      { timeout: Math.max(1, timeoutMs), killSignal: 'SIGKILL', encoding: 'utf-8', windowsHide: true, env: { ...process.env, NODE_OPTIONS: undefined } },
       (err, stdout) => {
         process.removeListener('exit', kill);
         if (err && Date.now() - started >= timeoutMs) return cb(failure('ETIMEDOUT', hostname, child.pid), []);

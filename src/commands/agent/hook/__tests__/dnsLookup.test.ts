@@ -52,6 +52,16 @@ describe('childLookup：DNS 在可杀掉的子进程里解析（getaddrinfo 挂�
     await new Promise((r) => setTimeout(r, 100));
     expect(alive(pid)).toBe(false);
   });
+  it('用户环境里的 NODE_OPTIONS（预加载、inspect）不带进子进程', async () => {
+    const saved = process.env.NODE_OPTIONS;
+    process.env.NODE_OPTIONS = '--require /nonexistent/preload.js';
+    try {
+      expect((await lookup('localhost', 5000)).length).toBeGreaterThan(0);
+    } finally {
+      if (saved === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = saved;
+    }
+  });
   it('解析失败：带上系统的错误码', async () => {
     const script = 'process.stdout.write(JSON.stringify({code:"ENOTFOUND"}))';
     await expect(lookup('nope', 5000, script)).rejects.toMatchObject({ code: 'ENOTFOUND' });
