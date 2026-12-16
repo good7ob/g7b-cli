@@ -1,0 +1,263 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { createBudget } from '../budget';
+import { HookDeps, onPrompt, onSessionEnd, onSessionStart, renderHookStdout } from '../events';
+import { UNLINKED_HINT, UnlinkedHintStore } from '../linkGate';
+import { SessionStateStore } from '../sessionState';
+
+let dir: string;
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-events-'));
+});
+afterEach(() => {
+  fs.rmSync(dir, { recursive: true, force: true });
+  vi.restoreAllMocks();
+});
+
+type Fake = HookDeps & { http: { get: ReturnType<typeof vi.fn>; post: ReturnType<typeof vi.fn>; hasKey: () => boolean } };
+
+/** Default: a linked repository (user scope, good7ob.projectId = 1, repo root /r). */
+function fakeDeps(o: {
+  configured?: { projectId?: number; orgId?: number };
+  gitProject?: number | undefined;
+  branch?: string;
+  env?: NodeJS.ProcessEnv;
+  scope?: 'user' | 'project';
+  cliVersion?: string;
+  rules?: { rulesVersion: number; hookMinCliVersion: string };
+  repoRoot?: string | undefined;
+} = {}): Fake {
+  const sub = fs.mkdtempSync(path.join(dir, 'd-'));
+  const get = vi.fn(async (url: string) => (url === '/progress/task-sync/rules' ? o.rules : undefined));
+  return {
+    http: { hasKey: () => true, get, post: vi.fn() },
+    budget: createBudget(),
+    store: new SessionStateStore(path.join(sub, 'sessions')),
+    env: o.env ?? {},
+    home: path.join(sub, 'home'),
+    now: () => Date.now(),
+    gitBranch: () => o.branch,
+    gitProjectId: () => ('gitProject' in o ? o.gitProject : 1),
+    repoRoot: () => ('repoRoot' in o ? o.repoRoot : '/r'),
+    scope: o.scope ?? 'user',
+    hints: new UnlinkedHintStore(path.join(sub, 'unlinked-hints.json')),
+    configured: o.configured ?? {},
+    rulesFile: path.join(sub, 'rules.json'),
+    cliVersion: o.cliVersion ?? '0.6.0',
+    upgrade: 'npm i -g @good7ob/cli',
+  } as unknown as Fake;
+}
+
+describe('onPrompt', () => {
+  it('TS-31 提示词带 #41-5：by-no 解析后以 HOOK 开始，注入结果与结束提示', async () => {
+    const d = fakeDeps({ configured: { projectId: 1 } });
+    d.http.get.mockResolvedValue({ id: 165, taskNo: '41-5', name: '信号统一处理' });
+    d.http.post.mockResolvedValue({ enforced: true, signal: { taskId: 165, taskNo: '41-5', source: 'HOOK', outcome: 'ADVANCED', message: '已开始 #41-5《信号统一处理》' } });
+    const o = await onPrompt({ session_id: 'aaaaaaaaaa-bbbb', prompt: '开始做 #41-5', cwd: '/r' }, d);
+    expect(d.http.get).toHaveBeenCalledWith('/progress/tasks/by-no', { no: '41-5', projectId: 1 }, d.budget, 1200);
+    expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start', {
+      sessionId: 'aaaaaaaaaa', source: 'HOOK',
+      trigger: { type: 'PROMPT', idSource: 'PROMPT', ref: '#41-5', hookEvent: 'UserPromptSubmit' },
+      client: { cliVersion: '0.6.0', rulesVersion: null },
+    }, d.budget);
+    expect(o.additionalContext).toContain('已开始 #41-5《信号统一处理》');
+    expect(o.additionalContext).toContain('good7ob agent end 165 --done --summary');
+    expect(o.additionalContext).toContain('good7ob agent end 165 --blocked');
+    expect(o).toMatchObject({ taskId: 165, outcome: 'ADVANCED' });
+    expect(d.store.read('aaaaaaaaaa')).toMatchObject({ taskId: 165, displayNo: '41-5' });
+  });
+  it('任务链接是内部 id，不查 by-no', async () => {
+    const d = fakeDeps();
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, taskNo: '41-5', source: 'HOOK', outcome: 'ADVANCED' } });
+    await onPrompt({ session_id: 's1', prompt: '看 https://good7ob.com/project-management/detail/1?taskId=165' }, d);
+    expect(d.http.get).not.toHaveBeenCalled();
+    expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start',
+      expect.objectContaining({ trigger: expect.objectContaining({ idSource: 'LINK', ref: 'taskId=165' }) }), d.budget);
+  });
+  it('TS-32 两个任务号：不发信号，提示确认任务号', async () => {
+    const d = fakeDeps({ configured: { projectId: 1 } });
+    const o = await onPrompt({ session_id: 's1', prompt: '#41-5 和 #41-6' }, d);
+    expect(d.http.post).not.toHaveBeenCalled();
+    expect(o.additionalContext).toBe('提示词里出现了 #41-5、#41-6 共 2 个任务，请确认任务号：确定本次做哪个后运行 good7ob agent start <任务>');
+  });
+  it('TS-34 显示号但无作用域（project 级 hook、仓库没有 projectId）：不发信号，提示 pm project use', async () => {
+    const d = fakeDeps({ scope: 'project', gitProject: undefined, configured: {} });
+    const o = await onPrompt({ session_id: 's1', prompt: '做 #41-5' }, d);
+    expect(d.http.get).not.toHaveBeenCalled();
+    expect(d.http.post).not.toHaveBeenCalled();
+    expect(o.additionalContext).toBe('无法确定项目，请运行 good7ob pm project use <id>');
+  });
+  it('显示号解析不到：提示确认任务号，不发开始信号', async () => {
+    const d = fakeDeps({ configured: { projectId: 1 } });
+    d.http.get.mockRejectedValue(Object.assign(new Error('任务不存在'), { kind: 'biz', code: 1002 }));
+    const o = await onPrompt({ session_id: 's1', prompt: '做 #99-1' }, d);
+    expect(d.http.post).not.toHaveBeenCalled();
+    expect(o.additionalContext).toBe('任务 #99-1 不存在或无权编辑，请确认任务号');
+  });
+  it('TS-36 已完成：不改状态，提示「已完成，请确认任务号」', async () => {
+    const d = fakeDeps({ configured: { projectId: 1 } });
+    d.http.get.mockResolvedValue({ id: 165, taskNo: '41-5' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, taskNo: '41-5', source: 'HOOK', outcome: 'IGNORED', reason: 'STATUS_NOT_ALLOWED', fromStatus: 'completed' } });
+    const o = await onPrompt({ session_id: 's1', prompt: '继续做 #41-5' }, d);
+    expect(o.additionalContext).toBe('任务 #41-5 已完成，请确认任务号');
+    expect(d.store.read('s1')).toBeUndefined();
+  });
+  it('TS-39 已占用：续期，不注入；提示词点名另一个任务只提示不切换（DD4）', async () => {
+    const d = fakeDeps({ configured: { projectId: 1 } });
+    d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, taskNo: '41-5', source: 'HOOK', kind: 'RENEW', outcome: 'RENEWED' } });
+    const quiet = await onPrompt({ session_id: 's1', prompt: '继续' }, d);
+    expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start', expect.objectContaining({ source: 'HOOK' }), d.budget);
+    expect(quiet.additionalContext).toBeUndefined();
+    expect(d.store.read('s1')?.renewedAt).not.toBe('a');
+    const other = await onPrompt({ session_id: 's1', prompt: '参考 #41-6' }, d);
+    expect(other.additionalContext).toBe('本会话正在做 #41-5；提示词提到了 #41-6。要切换请先运行 good7ob agent end 165，再运行 good7ob agent start 41-6');
+    expect(d.http.get).not.toHaveBeenCalled();
+    expect(d.store.read('s1')?.taskId).toBe(165);
+    expect((await onPrompt({ session_id: 's1', prompt: '#41-5 继续' }, d)).additionalContext).toBeUndefined();
+  });
+  it('续期被拒（任务已不在进行中）：删状态，同一次调用里重新识别', async () => {
+    const d = fakeDeps({ configured: { projectId: 1 } });
+    d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    d.http.post
+      .mockResolvedValueOnce({ signal: { taskId: 165, taskNo: '41-5', source: 'HOOK', outcome: 'IGNORED', reason: 'STATUS_NOT_ALLOWED', fromStatus: 'awaiting_completion_approval' } })
+      .mockResolvedValueOnce({ signal: { taskId: 166, taskNo: '41-6', source: 'HOOK', outcome: 'ADVANCED' } });
+    d.http.get.mockResolvedValue({ id: 166, taskNo: '41-6' });
+    const o = await onPrompt({ session_id: 's1', prompt: '下一个 #41-6' }, d);
+    expect(d.http.post).toHaveBeenLastCalledWith('/progress/tasks/166/agent-exec/start', expect.anything(), d.budget);
+    expect(o.additionalContext).toContain('已开始 #41-6');
+    expect(d.store.read('s1')?.taskId).toBe(166);
+  });
+  it('旧服务端（没有 signal 字段、或 1001）：不注入错误，只记日志', async () => {
+    const d = fakeDeps({ configured: { projectId: 1 } });
+    d.http.get.mockResolvedValue({ id: 165, taskNo: '41-5' });
+    d.http.post.mockRejectedValue(Object.assign(new Error('参数错误'), { kind: 'biz', code: 1001 }));
+    const o = await onPrompt({ session_id: 's1', prompt: '#41-5' }, d);
+    expect(o.additionalContext).toBeUndefined();
+    expect(o.err).toContain('1001');
+    const legacy = fakeDeps({ configured: { projectId: 1 } });
+    legacy.http.get.mockResolvedValue({ id: 165, taskNo: '41-5' });
+    legacy.http.post.mockResolvedValue({ enforced: false, taskId: 165 });
+    const l = await onPrompt({ session_id: 's1', prompt: '#41-5' }, legacy);
+    expect(l.additionalContext).toBeUndefined();
+    expect(legacy.store.read('s1')?.taskId).toBe(165);
+  });
+  it('没有识别到任务号：什么都不注入、不调接口', async () => {
+    const d = fakeDeps({ branch: 'main' });
+    expect(await onPrompt({ session_id: 's1', prompt: '帮我看下这个函数' }, d)).toEqual({});
+    expect(d.http.post).not.toHaveBeenCalled();
+  });
+});
+
+describe('onSessionStart', () => {
+  it('session-start：env 优先于分支；没有识别到时不注入任何内容（TS-33）', async () => {
+    const d = fakeDeps({ env: { GOOD7OB_TASK_ID: '165', G7B_SESSION_ID: 'rnr12t165' }, branch: 'feat/83-x' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, taskNo: '41-5', source: 'HOOK', outcome: 'ALREADY' } });
+    await onSessionStart({ session_id: 'claude-uuid', cwd: '/r' }, d);
+    expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start',
+      expect.objectContaining({ sessionId: 'rnr12t165', trigger: expect.objectContaining({ type: 'SESSION', idSource: 'ENV', hookEvent: 'SessionStart' }) }), d.budget);
+    const quiet = fakeDeps({ branch: 'main' });
+    expect((await onSessionStart({ session_id: 's2' }, quiet)).additionalContext).toBeUndefined();
+  });
+  it('TS-113 未关联仓库 + 分支 fix/123-typo：不发信号、不读 rules，只注入一次未关联提示', async () => {
+    const d = fakeDeps({ gitProject: undefined, branch: 'fix/123-typo', cliVersion: '0.3.0', rules: { rulesVersion: 1, hookMinCliVersion: '0.6.0' } });
+    const first = await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(d.http.get).not.toHaveBeenCalled();
+    expect(d.http.post).not.toHaveBeenCalled();
+    expect(first.additionalContext).toBe(UNLINKED_HINT);
+    expect(first.outcome).toBe('UNLINKED');
+    const p = await onPrompt({ session_id: 's1', cwd: '/r', prompt: '修一下 #41-5 的错别字' }, d);
+    expect(d.http.get).not.toHaveBeenCalled();
+    expect(d.http.post).not.toHaveBeenCalled();
+    expect(p.additionalContext).toBeUndefined();
+    expect(p.outcome).toBe('UNLINKED');
+    const notRepo = fakeDeps({ gitProject: undefined, repoRoot: undefined });
+    expect((await onSessionStart({ session_id: 's2', cwd: '/tmp' }, notRepo)).additionalContext).toBeUndefined();
+  });
+  it('TS-113 未关联仓库 + GOOD7OB_TASK_ID=165：照常以 HOOK 开始', async () => {
+    const d = fakeDeps({ gitProject: undefined, branch: 'fix/123-typo', env: { GOOD7OB_TASK_ID: '165' } });
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, taskNo: '41-5', source: 'HOOK', outcome: 'ADVANCED' } });
+    await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start',
+      expect.objectContaining({ trigger: expect.objectContaining({ idSource: 'ENV' }) }), d.budget);
+  });
+  it('TS-113 已关联仓库 + 分支 fix/123-typo：以 HOOK 对内部 id 123 开始', async () => {
+    const d = fakeDeps({ gitProject: 7, branch: 'fix/123-typo' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 123, taskNo: '9-2', source: 'HOOK', outcome: 'ADVANCED' } });
+    await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/123/agent-exec/start',
+      expect.objectContaining({ trigger: expect.objectContaining({ idSource: 'BRANCH', branch: 'fix/123-typo' }) }), d.budget);
+  });
+  it('分支里的号不是自己的任务（NOT_FOUND）：保持安静', async () => {
+    const d = fakeDeps({ branch: 'fix/123-typo' });
+    d.http.post.mockResolvedValue({ signal: { taskId: null, taskNo: null, ref: '123', source: 'HOOK', outcome: 'IGNORED', reason: 'NOT_FOUND' } });
+    expect((await onSessionStart({ session_id: 's1', cwd: '/r' }, d)).additionalContext).toBeUndefined();
+  });
+  it('TS-113 project 级 hook 不受关联判断影响', async () => {
+    const d = fakeDeps({ scope: 'project', gitProject: undefined, branch: 'fix/123-typo' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 123, source: 'HOOK', outcome: 'ADVANCED' } });
+    await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/123/agent-exec/start', expect.anything(), d.budget);
+  });
+  it('TS-40 / TS-41：只在 session-start 检查版本；prompt 不读 rules', async () => {
+    const d = fakeDeps({ cliVersion: '0.3.0', rules: { rulesVersion: 1, hookMinCliVersion: '0.5.0' }, branch: 'main' });
+    expect((await onSessionStart({ session_id: 's1' }, d)).additionalContext)
+      .toBe('good7ob CLI / 任务同步 skill 版本过低，请运行：npm i -g @good7ob/cli，然后 good7ob agent hooks install');
+    d.http.get.mockClear();
+    await onPrompt({ session_id: 's1', prompt: 'hi' }, d);
+    expect(d.http.get).not.toHaveBeenCalledWith('/progress/task-sync/rules', expect.anything(), expect.anything(), undefined);
+  });
+  it('已占用（resume / compact）：续期，不重新识别', async () => {
+    const d = fakeDeps({ branch: 'feat/83-x' });
+    d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, source: 'HOOK', kind: 'RENEW', outcome: 'RENEWED' } });
+    const o = await onSessionStart({ session_id: 's1', source: 'resume' }, d);
+    expect(d.http.post).toHaveBeenCalledTimes(1);
+    expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start', expect.objectContaining({ trigger: { type: 'SESSION', hookEvent: 'SessionStart' } }), d.budget);
+    expect(o.additionalContext).toBeUndefined();
+  });
+  it('session-start 清理 7 天前的状态文件', async () => {
+    const d = fakeDeps({ branch: 'main' });
+    d.store.write('old', { taskId: 1, displayNo: null, startedAt: 'x', renewedAt: 'x' });
+    const old = (Date.now() - 8 * 24 * 3600_000) / 1000;
+    fs.utimesSync(path.join((d.store as any).dir, 'old.json'), old, old);
+    await onSessionStart({ session_id: 's1' }, d);
+    expect(d.store.read('old')).toBeUndefined();
+  });
+});
+
+describe('onSessionEnd', () => {
+  it('未关联仓库里本会话已占用的任务：prompt 照常续期，session-end 照常释放', async () => {
+    const d = fakeDeps({ gitProject: undefined });
+    d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, source: 'HOOK', kind: 'RENEW', outcome: 'RENEWED' } });
+    await onPrompt({ session_id: 's1', cwd: '/r', prompt: '继续' }, d);
+    expect(d.http.post).toHaveBeenLastCalledWith('/progress/tasks/165/agent-exec/start', expect.anything(), d.budget);
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, source: 'HOOK', kind: 'END', outcome: 'RELEASED' } });
+    await onSessionEnd({ session_id: 's1', cwd: '/r' }, d);
+    expect(d.http.post).toHaveBeenLastCalledWith('/progress/tasks/165/agent-exec/end', expect.anything(), d.budget);
+  });
+  it('TS-38 session-end：有占用 → 不带结果的结束信号并删状态；没有 → 不调接口', async () => {
+    const d = fakeDeps();
+    d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 165, source: 'HOOK', kind: 'END', outcome: 'RELEASED' } });
+    const o = await onSessionEnd({ session_id: 's1' }, d);
+    expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/end',
+      { sessionId: 's1', source: 'HOOK', trigger: { type: 'SESSION', hookEvent: 'SessionEnd' }, client: { cliVersion: '0.6.0', rulesVersion: null } }, d.budget);
+    expect(o.additionalContext).toBeUndefined();
+    expect(o).toMatchObject({ taskId: 165, outcome: 'RELEASED' });
+    expect(d.store.read('s1')).toBeUndefined();
+    const none = fakeDeps();
+    await onSessionEnd({ session_id: 's9' }, none);
+    expect(none.http.post).not.toHaveBeenCalled();
+  });
+});
+
+describe('renderHookStdout', () => {
+  it('renderHookStdout 与 api §6.6 一致；没有内容不输出', () => {
+    expect(renderHookStdout('SessionStart', 'x')).toBe('{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"x"}}');
+    expect(renderHookStdout('UserPromptSubmit', undefined)).toBe('');
+  });
+});
