@@ -78,11 +78,11 @@ describe('hookHttp', () => {
     expect(seen['x-g7b-session']).toBe('aaaaaaaaaa');
     b.dispose();
   });
-  it('预算已用完时不发请求直接 timeout', async () => {
+  it('预算已用完时不发请求，报 budget exhausted（M2）', async () => {
     let now = 0;
     const b = createBudget({ t0Ms: 0, now: () => now });
     now = 5000;
-    await expect(createHookHttp({ apiUrl: base, apiKey: 'k' }).post('/ok', {}, b)).rejects.toMatchObject({ kind: 'timeout' });
+    await expect(createHookHttp({ apiUrl: base, apiKey: 'k' }).post('/ok', {}, b)).rejects.toMatchObject({ kind: 'exhausted', message: 'budget exhausted' });
     b.dispose();
   });
   it('没有 Key 时 hasKey() 为 false', () => {

@@ -13,7 +13,8 @@ import { USER_AGENT } from '../../../services/version';
 import { longSafeTransformResponse } from '../../../utils/longSafeJson';
 import { Budget } from './budget';
 
-export type HookErrorKind = 'timeout' | 'network' | 'auth' | 'upgrade' | 'http' | 'biz';
+/** `exhausted` = the budget was used up before the request could be sent (12-16 review M2). */
+export type HookErrorKind = 'timeout' | 'exhausted' | 'network' | 'auth' | 'upgrade' | 'http' | 'biz';
 
 export class HookHttpError extends Error {
   kind: HookErrorKind;
@@ -79,7 +80,7 @@ export function createHookHttp(o: { apiUrl?: string; apiKey?: string; env?: Node
 
   const send = async (budget: Budget, capMs: number | undefined, run: (i: AxiosInstance, timeout: number) => Promise<any>) => {
     const timeout = budget.timeoutFor(capMs);
-    if (timeout <= 0 || budget.signal.aborted) throw new HookHttpError('timeout', 'timeout');
+    if (timeout <= 0 || budget.signal.aborted) throw new HookHttpError('exhausted', 'budget exhausted');
     try {
       const res = await run(http(), timeout);
       return unwrap(res.data);

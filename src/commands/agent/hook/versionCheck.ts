@@ -56,8 +56,14 @@ function isRules(v: any): v is SyncRules {
   return v && typeof v.rulesVersion === 'number' && typeof v.hookMinCliVersion === 'string';
 }
 
-/** Cached rules when fresh; else refreshed within the budget; a failed refresh falls back to the stale cache. */
-export async function loadRules(http: HookHttp, budget: Budget, file: string, nowMs: number): Promise<SyncRules | null> {
+/** A rules refresh never takes more than this, so it cannot eat the budget of the start signal (12-16 review M2). */
+export const RULES_CAP_MS = 700;
+
+/**
+ * Cached rules when fresh; else refreshed within the budget (at most RULES_CAP_MS); a failed refresh falls back to the
+ * stale cache and is reported to `onError`.
+ */
+export async function loadRules(http: HookHttp, budget: Budget, file: string, nowMs: number, onError?: (e: unknown) => void): Promise<SyncRules | null> {
   let cached: { fetchedAt: number; rules: SyncRules } | undefined;
   try {
     const v = JSON.parse(fs.readFileSync(file, 'utf-8'));
@@ -67,7 +73,7 @@ export async function loadRules(http: HookHttp, budget: Budget, file: string, no
   }
   if (cached && nowMs - cached.fetchedAt < RULES_TTL_MS) return cached.rules;
   try {
-    const rules = await http.get(RULES_PATH, {}, budget, undefined);
+    const rules = await http.get(RULES_PATH, {}, budget, RULES_CAP_MS);
     if (!isRules(rules)) return cached?.rules ?? null;
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -76,7 +82,8 @@ export async function loadRules(http: HookHttp, budget: Budget, file: string, no
       /* cache is best effort */
     }
     return rules;
-  } catch {
+  } catch (e) {
+    onError?.(e);
     return cached?.rules ?? null;
   }
 }

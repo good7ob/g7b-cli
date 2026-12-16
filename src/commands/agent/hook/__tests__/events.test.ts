@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { createBudget } from '../budget';
+import { HookHttpError } from '../hookHttp';
 import { HookDeps, onPrompt, onSessionEnd, onSessionStart, renderHookStdout } from '../events';
 import { UNLINKED_HINT, UnlinkedHintStore } from '../linkGate';
 import { SessionStateStore } from '../sessionState';
@@ -208,6 +209,41 @@ describe('onSessionStart', () => {
     d.http.get.mockClear();
     await onPrompt({ session_id: 's1', prompt: 'hi' }, d);
     expect(d.http.get).not.toHaveBeenCalledWith('/progress/task-sync/rules', expect.anything(), expect.anything(), undefined);
+  });
+  it('M2 session-start 顺序：先本地 git，再发开始信号，最后拉 rules（上限 700 ms）', async () => {
+    const d = fakeDeps({ branch: 'fix/123-typo', rules: { rulesVersion: 1, hookMinCliVersion: '0.5.0' } });
+    const order: string[] = [];
+    d.gitBranch = () => (order.push('git'), 'fix/123-typo');
+    d.http.post.mockImplementation(async () => (order.push('start'), { signal: { taskId: 123, source: 'HOOK', outcome: 'ADVANCED' } }));
+    d.http.get.mockImplementation(async (url: string) => (order.push(url === '/progress/task-sync/rules' ? 'rules' : url), { rulesVersion: 1, hookMinCliVersion: '0.5.0' }));
+    await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(order).toEqual(['git', 'start', 'rules']);
+    expect(d.http.get).toHaveBeenCalledWith('/progress/task-sync/rules', {}, d.budget, 700);
+  });
+  it('M2 已占用：先续期，再拉 rules', async () => {
+    const d = fakeDeps({ branch: 'main' });
+    d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    const order: string[] = [];
+    d.http.post.mockImplementation(async () => (order.push('renew'), { signal: { taskId: 165, source: 'HOOK', outcome: 'RENEWED' } }));
+    d.http.get.mockImplementation(async () => (order.push('rules'), undefined));
+    await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(order).toEqual(['renew', 'rules']);
+  });
+  it('M2 预算耗尽：开始信号没发出去 → err=budget exhausted（算失败）', async () => {
+    const d = fakeDeps({ branch: 'fix/123-typo' });
+    d.http.post.mockRejectedValue(new HookHttpError('exhausted', 'budget exhausted'));
+    d.http.get.mockRejectedValue(new HookHttpError('exhausted', 'budget exhausted'));
+    const o = await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(o.err).toBe('budget exhausted');
+    expect(o.additionalContext).toBeUndefined();
+  });
+  it('M2 开始成功但没时间拉 rules：也记 budget exhausted', async () => {
+    const d = fakeDeps({ branch: 'fix/123-typo' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 123, source: 'HOOK', outcome: 'ADVANCED', message: '已开始 #9-2' } });
+    d.http.get.mockRejectedValue(new HookHttpError('exhausted', 'budget exhausted'));
+    const o = await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(o).toMatchObject({ taskId: 123, outcome: 'ADVANCED', err: 'budget exhausted' });
+    expect(o.additionalContext).toContain('已开始 #9-2');
   });
   it('已占用（resume / compact）：续期，不重新识别', async () => {
     const d = fakeDeps({ branch: 'feat/83-x' });

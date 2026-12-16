@@ -42,7 +42,7 @@ describe('versionCheck', () => {
     expect(http.get).toHaveBeenCalledTimes(1);
     await loadRules(http, b, file, RULES_TTL_MS + 1);
     expect(http.get).toHaveBeenCalledTimes(2);
-    expect(http.get).toHaveBeenCalledWith('/progress/task-sync/rules', {}, b, undefined);
+    expect(http.get).toHaveBeenCalledWith('/progress/task-sync/rules', {}, b, 700);   // M2: rules never take the whole budget
     b.dispose();
   });
   it('刷新失败时退回旧缓存；没有缓存返回 null', async () => {
@@ -52,6 +52,9 @@ describe('versionCheck', () => {
     expect(await loadRules(bad, b, path.join(dir, 'none.json'), 0)).toBeNull();
     await loadRules(ok, b, file, 0);
     expect(await loadRules(bad, b, file, RULES_TTL_MS * 2)).toEqual({ rulesVersion: 1, hookMinCliVersion: '0.5.0' });
+    const seen: unknown[] = [];
+    await loadRules(bad, b, file, RULES_TTL_MS * 3, (e) => seen.push(e));
+    expect(seen).toHaveLength(1);
     b.dispose();
   });
   it('installedSkillVersion 读 front matter：项目级优先，其次用户级，都没有 null', () => {

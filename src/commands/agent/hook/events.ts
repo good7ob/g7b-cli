@@ -64,6 +64,7 @@ function sessionOf(input: { session_id?: string }, env: NodeJS.ProcessEnv): stri
 }
 
 function errText(e: any): string {
+  if (e?.kind === 'exhausted') return 'budget exhausted';
   const kind = e?.kind ?? 'error';
   const code = e?.code != null && e.code !== e?.status ? ` ${e.code}` : '';
   const status = e?.status != null ? ` ${e.status}` : '';
@@ -185,30 +186,33 @@ export async function onSessionStart(i: SessionStartInput, d: HookDeps): Promise
     /* best effort */
   }
   if (!sid) return { err: 'no session id' };
+  // 12-16 review M2: local git first, then the start signal, the rules last (capped), so the signal gets the budget
   const held = d.store.read(sid);
-  const gitProject = held ? undefined : d.gitProjectId(cwd);
-  if (!held && linkState(d.scope, d.env, gitProject) === 'unlinked') return unlinked(cwd, d);
+  if (!held && linkState(d.scope, d.env, d.gitProjectId(cwd)) === 'unlinked') return unlinked(cwd, d);
 
-  const rules = await loadRules(d.http, d.budget, d.rulesFile, d.now());
-  const notice = versionNotice(rules, d.cliVersion, installedSkillVersion(cwd, d.home), d.upgrade);
-
+  let o: HookOutcome | undefined;
   if (held) {
     // resume / compact: the session goes on with its task
     const r = await renew(held, sid, cwd, 'SessionStart', d);
-    if (!r.dropped) return { ...r, additionalContext: join(notice) };
+    if (!r.dropped) o = r;
     // the held task is gone: from here on this is an unheld session, so the link gate applies again
-    if (linkState(d.scope, d.env, d.gitProjectId(cwd)) === 'unlinked') {
-      const u = unlinked(cwd, d);
-      return { ...u, additionalContext: join(u.additionalContext, notice) };
-    }
+    else if (linkState(d.scope, d.env, d.gitProjectId(cwd)) === 'unlinked') return unlinked(cwd, d);
   }
-  const branch = d.gitBranch(cwd);
-  const pick = pickTaskRef([refsFromEnv(d.env.GOOD7OB_TASK_ID), refsFromBranch(branch)]);
-  if (pick.status === 'none') return { additionalContext: join(notice) };
-  if (pick.status === 'many') return { additionalContext: join(manyText(pick.refs), notice), outcome: 'MANY' };
-  const gp = held ? d.gitProjectId(cwd) : gitProject;
-  const o = await startFrom(pick.ref, { sid, cwd, gitProject: gp, type: 'SESSION', hookEvent: 'SessionStart', branch }, d);
-  return { ...o, additionalContext: join(o.additionalContext, notice) };
+  if (!o) {
+    const gitProject = d.gitProjectId(cwd);
+    const branch = d.gitBranch(cwd);
+    const pick = pickTaskRef([refsFromEnv(d.env.GOOD7OB_TASK_ID), refsFromBranch(branch)]);
+    if (pick.status === 'none') o = {};
+    else if (pick.status === 'many') o = { additionalContext: manyText(pick.refs), outcome: 'MANY' };
+    else o = await startFrom(pick.ref, { sid, cwd, gitProject, type: 'SESSION', hookEvent: 'SessionStart', branch }, d);
+  }
+
+  let rulesErr: unknown;
+  const rules = await loadRules(d.http, d.budget, d.rulesFile, d.now(), (e) => (rulesErr = e));
+  const notice = versionNotice(rules, d.cliVersion, installedSkillVersion(cwd, d.home), d.upgrade);
+  // a budget used up before the rules could be asked counts as a failure in the log (TS-42)
+  const err = o.err ?? ((rulesErr as any)?.kind === 'exhausted' ? 'budget exhausted' : undefined);
+  return { ...o, additionalContext: join(o.additionalContext, notice), ...(err ? { err } : {}) };
 }
 
 export async function onPrompt(i: PromptInput, d: HookDeps): Promise<HookOutcome> {
