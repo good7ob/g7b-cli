@@ -1,0 +1,63 @@
+/**
+ * Whether a user-level hook may signal in this repository (12-16 product decision, TS-113): only in a repository
+ * linked to a platform project (`git config --local good7ob.projectId`), or in a session the Runner started
+ * (GOOD7OB_TASK_ID). A project-level hook (installed inside the repository) is not limited. In an unlinked repository
+ * nothing is recognised and no platform call is made; at most one hint line per repository per day.
+ */
+
+import * as fs from 'fs';
+import * as path from 'path';
+import { taskSyncDir } from './sessionState';
+
+export type HookScope = 'user' | 'project';
+export type LinkState = 'linked' | 'env' | 'project-scope' | 'unlinked';
+
+export function linkState(scope: HookScope, env: NodeJS.ProcessEnv, gitProject: number | undefined): LinkState {
+  if (scope === 'project') return 'project-scope';
+  if ((env.GOOD7OB_TASK_ID ?? '').trim()) return 'env';
+  if (gitProject !== undefined) return 'linked';
+  return 'unlinked';
+}
+
+export const UNLINKED_HINT =
+  '本仓库未关联 Good7ob 项目，任务同步未启用：good7ob pm project use <id> 后在本仓库运行 good7ob agent hooks install（或 good7ob agent hooks install --project <id>）';
+
+const MAX_REPOS = 200;
+
+function localDay(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/** `{ "<repo root>": "YYYY-MM-DD" }`: the day the unlinked hint was last shown for each repository. */
+export class UnlinkedHintStore {
+  constructor(private readonly file: string = path.join(taskSyncDir(), 'unlinked-hints.json')) {}
+
+  private read(): Record<string, string> {
+    try {
+      const v = JSON.parse(fs.readFileSync(this.file, 'utf-8'));
+      return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /** True once per repository per local day, recorded at once; a write failure counts as shown (no spamming). */
+  shouldHint(repoRoot: string, nowMs: number): boolean {
+    const day = localDay(nowMs);
+    const all = this.read();
+    if (all[repoRoot] === day) return false;
+    delete all[repoRoot];
+    all[repoRoot] = day;
+    const keys = Object.keys(all);
+    const kept = keys.length > MAX_REPOS ? Object.fromEntries(keys.slice(-MAX_REPOS).map((k) => [k, all[k]])) : all;
+    try {
+      fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(this.file, JSON.stringify(kept), { encoding: 'utf-8', mode: 0o600 });
+    } catch {
+      return false;
+    }
+    return true;
+  }
+}
