@@ -99,7 +99,35 @@ export function readCommits(cwd: string, line: PushLine, timeoutMs: number): Pus
     .reverse();
 }
 
-const clip = (s: string, max: number) => s.slice(0, max).replace(/[\ud800-\udbff]$/, '');
+const MAX_SUBJECT = 300;
+const MAX_BRANCH = 255;
+/** `#165`, `#41-5`: the whole number, as the server reads it. */
+const TASK_NUMBER = /#\d+(?:-\d+)?/g;
+
+/**
+ * A subject within the limit. A task number across the cut goes as a whole: half of `#165` is `#16`, somebody else's
+ * task, and the server cannot see that it was cut.
+ */
+export function clipSubject(subject: string): string {
+  if (subject.length <= MAX_SUBJECT) return subject;
+  let end = MAX_SUBJECT;
+  for (const m of subject.matchAll(TASK_NUMBER)) {
+    const at = m.index ?? 0;
+    if (at < MAX_SUBJECT && at + m[0].length > MAX_SUBJECT) end = at;
+  }
+  return subject.slice(0, end).replace(/[\ud800-\udbff]$/, '');
+}
+
+/**
+ * A branch name within the limit that still names the same task. The number is read from the start of the last segment
+ * (refs.ts), so that is the part to keep: cutting the end could halve the number, or make a middle segment the last.
+ */
+export function clipBranch(branch: string): string {
+  if (branch.length <= MAX_BRANCH) return branch;
+  const last = branch.slice(branch.lastIndexOf('/') + 1);
+  const kept = last.length >= MAX_BRANCH ? last.slice(0, MAX_BRANCH) : branch.slice(-MAX_BRANCH).replace(/^[\udc00-\udfff]/, '').replace(/^\/+/, '');
+  return kept.replace(/[\ud800-\udbff]$/, '');
+}
 
 /** The request body, within K1's limits (a longer branch or a SHA-256 id would have the whole event refused). */
 export function codeEventBody(o: { branch: string; repo: string; projectId: number; commits: PushCommit[]; pushedAt: string; client: ReturnType<typeof clientInfo> }): Record<string, unknown> {
@@ -107,9 +135,9 @@ export function codeEventBody(o: { branch: string; repo: string; projectId: numb
     kind: 'PUSHED',
     projectId: o.projectId,
     repo: { name: o.repo },
-    branch: clip(o.branch, 255),
+    branch: clipBranch(o.branch),
     pushedAt: o.pushedAt,
-    commits: o.commits.filter((c) => /^[0-9a-f]{40}$/.test(c.sha)).map((c) => ({ ...c, subject: clip(c.subject, 300) })),
+    commits: o.commits.filter((c) => /^[0-9a-f]{40}$/.test(c.sha)).map((c) => ({ ...c, subject: clipSubject(c.subject) })),
     client: o.client,
   };
 }

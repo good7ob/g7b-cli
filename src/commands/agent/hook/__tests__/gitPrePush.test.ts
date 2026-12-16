@@ -9,9 +9,10 @@ import { AddressInfo } from 'net';
 import { ok, runCli } from '../../../../utils/__tests__/cliHarness';
 import { createBudget } from '../budget';
 import { HookDeps } from '../events';
-import { GitPrePushDeps, NO_TASK_HINT, PushCommit, commitRange, describePushResult, onGitPrePush, parsePushLines, readCommits, repoNameOf } from '../gitPrePush';
+import { GitPrePushDeps, NO_TASK_HINT, PushCommit, clipBranch, clipSubject, commitRange, describePushResult, onGitPrePush, parsePushLines, readCommits, repoNameOf } from '../gitPrePush';
 import { HookHttp, HookHttpError, createHookHttp } from '../hookHttp';
 import { hookIo, registerHookCommands } from '../index';
+import { refKey, refsFromBranch } from '../refs';
 import { UnlinkedHintStore } from '../linkGate';
 import { SessionStateStore } from '../sessionState';
 
@@ -84,6 +85,47 @@ describe('解析 git 给的参数', () => {
     const fmt = '--format=%H%x09%cI%x09%s';
     expect(commitRange(l('0000'))).toEqual(['log', fmt, 'a', '--not', '--remotes', '-n', '50']);
     expect(commitRange(l('b'))).toEqual(['log', fmt, 'b..a', '--not', '--remotes', '-n', '50']);
+  });
+});
+
+describe('截断不产生别的任务号', () => {
+  /** `head` up to the 300th character, with `cut` characters of `ref` inside the limit. */
+  const subjectWith = (ref: string, cut: number) => `g7b ${'x'.repeat(300 - 4 - cut - 1)} ${ref} 后面还有`;
+  it.each([
+    ['#165', 1], ['#165', 2], ['#165', 3],
+    ['#41-5', 3], ['#41-5', 4], // before and after the `-`
+    ['#41-52', 5],
+  ])('标题第 300 字落在 %s 的第 %i 字后：整个号去掉', (ref, cut) => {
+    const full = subjectWith(ref, cut);
+    expect(full.slice(0, 300).endsWith(ref.slice(0, cut))).toBe(true);
+    const out = clipSubject(full);
+    expect(out).toBe(full.slice(0, 300 - cut));
+    expect(out).not.toContain('#');
+  });
+  it.each(['#165', '#41-5'])('正好在 %s 末尾：保留', (ref) => {
+    const out = clipSubject(subjectWith(ref, ref.length));
+    expect(out).toHaveLength(300);
+    expect(out.endsWith(` ${ref}`)).toBe(true);
+  });
+  it('前面完整的号不受影响；不超长的原样；不切开 emoji', () => {
+    expect(clipSubject(`g7b #165 ${'x'.repeat(289)}, #166`)).toBe(`g7b #165 ${'x'.repeat(289)}, `);
+    expect(clipSubject('feat: x g7b #165')).toBe('feat: x g7b #165');
+    expect(clipSubject(`${'x'.repeat(299)}😀`)).toBe('x'.repeat(299));
+  });
+  it.each([
+    ['最后一段很长', `feat/165-${'b'.repeat(300)}`],
+    ['显示号，最后一段很长', `feat/41-5-${'b'.repeat(300)}`],
+    ['号正好跨过 255', `${'a/'.repeat(126)}a/165-x`],
+    ['显示号正好跨过 255', `${'a/'.repeat(126)}41-5-x`],
+    ['中间段带号、最后一段不带', `x/165-${'b'.repeat(245)}/${'c'.repeat(30)}`],
+    ['最后一段 254 字', `feat/165-${'b'.repeat(250)}`],
+  ])('分支名超过 255：识别结果和原来一样（%s）', (_n, branch) => {
+    const key = (b: string) => refsFromBranch(b).map(refKey);
+    const out = clipBranch(branch);
+    expect(branch.length).toBeGreaterThan(255);
+    expect(out.length).toBeLessThanOrEqual(255);
+    expect(out).toMatch(/^[^/]/);
+    expect(key(out)).toEqual(key(branch));
   });
 });
 
