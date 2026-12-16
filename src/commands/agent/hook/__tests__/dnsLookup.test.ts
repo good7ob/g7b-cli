@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { spawn } from 'child_process';
 import * as http from 'http';
 import { AddressInfo } from 'net';
+import * as path from 'path';
 import { createBudget, processStartMs } from '../budget';
 import { childLookup } from '../dnsLookup';
 import { createHookHttp } from '../hookHttp';
@@ -70,4 +72,36 @@ describe('childLookup：DNS 在可杀掉的子进程里解析（getaddrinfo 挂�
     const h = createHookHttp({ apiUrl: `http://localhost:${port}`, apiKey: 'k' });
     expect(await h.get('/x', {}, createBudget({ t0Ms: processStartMs(Date.now(), 0.0123456), deadlineMs: 10_000 }))).toBe('pong');
   });
+});
+
+describe('父进程结束时不留下子进程', () => {
+  const ROOT = path.resolve(__dirname, '..', '..', '..', '..', '..');
+  const MODULE = path.resolve(__dirname, '..', 'dnsLookup.ts');
+  /** A real parent with a lookup that hangs: runs `before`, prints the lookup child's pid, then does `then`. */
+  const parent = async (then: string, signal?: NodeJS.Signals, before = '') => {
+    const code = `
+      const cp = require('child_process'); const ef = cp.execFile; let pid;
+      cp.execFile = (...a) => { const c = ef(...a); pid = c.pid; return c; };
+      require(${JSON.stringify(MODULE)}).childLookup(20000, ${JSON.stringify(HANGS)})('h', {}, () => undefined);
+      ${before};
+      process.stdout.write(String(pid), () => { ${then} });`;
+    const p = spawn(process.execPath, ['-r', 'ts-node/register/transpile-only', '-e', code], { cwd: ROOT, stdio: ['ignore', 'pipe', 'inherit'] });
+    const pid = Number(await new Promise<string>((r) => p.stdout.once('data', (c) => r(String(c)))));
+    expect(pid).toBeGreaterThan(0);
+    if (signal) p.kill(signal);
+    const end = await new Promise<[number | null, string | null]>((r) => p.once('exit', (c, s) => r([c, s])));
+    await new Promise((r) => setTimeout(r, 150));
+    const left = alive(pid);
+    if (left) process.kill(pid, 'SIGKILL');
+    return { end, left };
+  };
+  it('process.exit', async () => {
+    expect(await parent('process.exit(0)')).toEqual({ end: [0, null], left: false });
+  }, 20000);
+  it('SIGTERM：杀掉子进程，自己仍按 SIGTERM 结束', async () => {
+    expect(await parent('', 'SIGTERM')).toEqual({ end: [null, 'SIGTERM'], left: false });
+  }, 20000);
+  it('SIGTERM 时别处已有处理：只杀子进程，怎么退出由它决定', async () => {
+    expect(await parent('', 'SIGTERM', "process.on('SIGTERM', () => setTimeout(() => process.exit(7), 50))")).toEqual({ end: [7, null], left: false });
+  }, 20000);
 });
