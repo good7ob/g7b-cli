@@ -27,7 +27,7 @@ export interface SlotTask {
   stopRequestedAt?: string;
   /** BUG-634: ISO time the step's session-usage work record was written; a re-run report does not write it again. */
   usageRecordedAt?: string;
-  /** prd-0192 (arc-0008 §8.11): agent-exec session the claim opened (`rnr<runnerId>t<taskId>`); listen renews it. */
+  /** prd-0192 (arc-0008 §8.11): agent-exec session the claim opened (`runnerSessionId`, ≤ 10 characters); listen renews it. */
   sessionId?: string | null;
 }
 

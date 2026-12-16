@@ -187,7 +187,13 @@ export async function onSessionStart(i: SessionStartInput, d: HookDeps): Promise
   }
   if (!sid) return { err: 'no session id' };
   // 12-16 review M2: local git first, then the start signal, the rules last (capped), so the signal gets the budget
-  const held = d.store.read(sid);
+  let held = d.store.read(sid);
+  // M3: a runner session handed another task (GOOD7OB_TASK_ID) does not go on with the old one
+  const envRef = refsFromEnv(d.env.GOOD7OB_TASK_ID)[0];
+  if (held && envRef && !sameTask(held, envRef)) {
+    d.store.remove(sid);
+    held = undefined;
+  }
   if (!held && linkState(d.scope, d.env, d.gitProjectId(cwd)) === 'unlinked') return unlinked(cwd, d);
 
   let o: HookOutcome | undefined;

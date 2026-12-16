@@ -275,6 +275,24 @@ describe('onSessionStart', () => {
     expect(d.http.get).not.toHaveBeenCalledWith('/progress/tasks/by-no', expect.anything(), expect.anything(), expect.anything());
     expect(o.outcome).toBe('UNLINKED');
   });
+  it('M3 session-start：GOOD7OB_TASK_ID 与状态文件里的任务不同 → 丢弃旧状态，按 env 开始新任务', async () => {
+    const d = fakeDeps({ env: { GOOD7OB_TASK_ID: '200' }, branch: 'main' });
+    d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    d.http.post.mockResolvedValue({ signal: { taskId: 200, source: 'HOOK', outcome: 'ADVANCED' } });
+    await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(d.http.post).toHaveBeenCalledTimes(1);
+    expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/200/agent-exec/start', expect.objectContaining({ trigger: expect.objectContaining({ idSource: 'ENV' }) }), d.budget);
+    expect(d.store.read('s1')?.taskId).toBe(200);
+  });
+  it('M3 session-start：GOOD7OB_TASK_ID 与状态一致（id 或显示号）→ 照常续期', async () => {
+    for (const env of ['165', '41-5']) {
+      const d = fakeDeps({ env: { GOOD7OB_TASK_ID: env } });
+      d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+      d.http.post.mockResolvedValue({ signal: { taskId: 165, source: 'HOOK', outcome: 'RENEWED' } });
+      await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+      expect(d.http.post).toHaveBeenCalledWith('/progress/tasks/165/agent-exec/start', expect.objectContaining({ trigger: { type: 'SESSION', hookEvent: 'SessionStart' } }), d.budget);
+    }
+  });
   it('session-start 清理 7 天前的状态文件', async () => {
     const d = fakeDeps({ branch: 'main' });
     d.store.write('old', { taskId: 1, displayNo: null, startedAt: 'x', renewedAt: 'x' });
