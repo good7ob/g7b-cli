@@ -54,6 +54,7 @@ import { updateListenStatus } from './listenStatus';
 import { AgentState, AgentStateStore, IDLE, RunnerRegistration } from './state';
 import { registerUsageCommands } from './usageCommand';
 import { registerHookCommands } from './hook';
+import { registerHooksCommands } from './hooks';
 
 /** Step failure message of `agent done --status blocked` without --summary. */
 const BLOCKED_DEFAULT_MESSAGE = '等待人决定后继续（AI 已停止，未替人决定）';
@@ -569,6 +570,7 @@ export function registerAgentCommands(program: Command) {
 
   registerUsageCommands(agent);
   registerHookCommands(agent);
+  registerHooksCommands(agent);
 
   return agent;
 }

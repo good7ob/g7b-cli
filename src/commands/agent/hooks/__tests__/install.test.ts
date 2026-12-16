@@ -1,0 +1,162 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { gitProjectId } from '../../../pm/task/ref';
+import { HooksDeps, HooksOptions, installTaskSync, isTaskSyncInstalled, realHooksDeps, taskSyncStatus, uninstallTaskSync } from '../install';
+import { ManifestStore } from '../manifest';
+import { readBundledSkill } from '../skill';
+
+let root: string;
+let home: string;
+let cwd: string;
+let deps: HooksDeps;
+let realGitDeps: HooksDeps;
+
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'hooks-install-'));
+  home = path.join(root, 'home');
+  cwd = path.join(root, 'cwd');
+  fs.mkdirSync(home);
+  fs.mkdirSync(cwd);
+  const manifest = new ManifestStore(path.join(root, 'data', 'task-sync', 'install-manifest.json'));
+  // not a repository, no `pm project use`
+  deps = { manifest, configuredProjectId: () => undefined, git: () => ({ status: 128, stdout: '' }) };
+  realGitDeps = { ...realHooksDeps(), manifest, configuredProjectId: () => undefined };
+});
+afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+const opts = (o: Partial<HooksOptions> = {}): HooksOptions => ({
+  scope: 'user', claude: true, codex: true, skill: true, git: false, gitTemplate: false, cli: 'good7ob', dryRun: false, cwd, home, ...o,
+});
+const read = (...p: string[]) => fs.readFileSync(path.join(...p), 'utf-8');
+
+describe('installTaskSync', () => {
+  it('TS-26 默认 user：settings、skill、Codex 各一行「已安装」，不含 Key', () => {
+    const r = installTaskSync(opts({ scope: 'user' }), deps);
+    expect(r.map((x) => [x.part, x.action])).toEqual([['claude', 'installed'], ['skill', 'installed'], ['codex', 'installed'], ['project-map', 'skipped']]);
+    expect(r.find((x) => x.part === 'project-map')?.note).toBe('不是 git 仓库');
+    expect(read(home, '.claude/skills/good7ob-task-sync/SKILL.md')).toBe(readBundledSkill());
+    const s = JSON.parse(read(home, '.claude/settings.json'));
+    expect(s.hooks.SessionStart[0].hooks[0].command).toBe('good7ob agent hook session-start');
+    const all = ['.claude/settings.json', '.claude/skills/good7ob-task-sync/SKILL.md', '.codex/AGENTS.md'].map((f) => read(home, f)).join('');
+    expect(all).not.toMatch(/g7k_|Bearer|apiKey/);
+    expect(read(home, '.codex/AGENTS.md')).toMatch(/^<!-- good7ob:task-sync:begin v1 -->\n/);
+    expect(isTaskSyncInstalled(home, cwd)).toBe(true);
+  });
+  it('TS-27 再装一次全部「无需改动」；卸载后与安装前逐字节相同', () => {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    const original = '{\n    "model": "sonnet",\n    "hooks": {\n        "Stop": [\n            {\n                "hooks": [\n                    {\n                        "type": "command",\n                        "command": "echo hi"\n                    }\n                ]\n            }\n        ]\n    }\n}';
+    fs.writeFileSync(path.join(home, '.claude/settings.json'), original);
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.codex/AGENTS.md'), '# mine');
+    installTaskSync(opts(), deps);
+    expect(read(home, '.claude/settings.json')).toMatch(/^\{\n {4}"model"/);
+    expect(installTaskSync(opts(), deps).filter((x) => x.part !== 'project-map').every((x) => x.action === 'unchanged')).toBe(true);
+    const u = uninstallTaskSync(opts(), deps);
+    expect(u.filter((x) => x.part !== 'project-map').map((x) => x.action)).toEqual(['removed', 'removed', 'removed']);
+    expect(read(home, '.claude/settings.json')).toBe(original);
+    expect(read(home, '.codex/AGENTS.md')).toBe('# mine');
+    expect(fs.existsSync(path.join(home, '.claude/skills'))).toBe(false);
+    expect(uninstallTaskSync(opts(), deps).filter((x) => x.part !== 'project-map').every((x) => x.action === 'absent')).toBe(true);
+  });
+  it('AGENTS.md 里已有旧版区块：替换为「已更新」，分隔符沿用首次安装记下的，卸载仍逐字节还原', () => {
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.codex/AGENTS.md'), '# mine');
+    installTaskSync(opts(), deps);
+    const file = path.join(home, '.codex/AGENTS.md');
+    fs.writeFileSync(file, read(file).replace('begin v1 -->', 'begin v0 -->').replace('规则版本：1', '规则版本：0'));
+    expect(installTaskSync(opts(), deps).find((x) => x.part === 'codex')?.action).toBe('updated');
+    uninstallTaskSync(opts(), deps);
+    expect(read(file)).toBe('# mine');
+  });
+  it('旧版我们的条目：「已更新」', () => {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude/settings.json'), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'good7ob agent report-usage --hook' }] }] } }));
+    expect(installTaskSync(opts(), deps)[0]).toMatchObject({ part: 'claude', action: 'updated' });
+  });
+  it('原来没有 ~/.claude 与 ~/.codex：卸载后什么都不留', () => {
+    installTaskSync(opts(), deps);
+    uninstallTaskSync(opts(), deps);
+    expect(fs.existsSync(path.join(home, '.claude'))).toBe(false);
+    expect(fs.existsSync(path.join(home, '.codex'))).toBe(false);
+    expect(fs.readdirSync(home)).toEqual([]);
+  });
+  it('安装后用户自己改过 settings：卸载只删我们的，保留用户的改动', () => {
+    installTaskSync(opts(), deps);
+    const f = path.join(home, '.claude/settings.json');
+    fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(read(f)), model: 'opus' }, null, 2) + '\n');
+    uninstallTaskSync(opts(), deps);
+    expect(JSON.parse(read(f))).toEqual({ model: 'opus' });
+  });
+  it('settings.json 不是合法 JSON：claude 部件 failed 且文件不变，skill 与 codex 照装', () => {
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.claude/settings.json'), '{ broken');
+    const r = installTaskSync(opts(), deps);
+    expect(r.find((x) => x.part === 'claude')).toMatchObject({ action: 'failed', note: expect.stringContaining('不是合法 JSON') });
+    expect(read(home, '.claude/settings.json')).toBe('{ broken');
+    expect(r.find((x) => x.part === 'skill')?.action).toBe('installed');
+    expect(r.find((x) => x.part === 'codex')?.action).toBe('installed');
+  });
+  it('TS-29 --scope project：写 ./.claude/settings.json、./.claude/skills、./AGENTS.md', () => {
+    fs.writeFileSync(path.join(cwd, 'AGENTS.md'), '# repo rules\n');
+    installTaskSync(opts({ scope: 'project' }), deps);
+    expect(read(cwd, 'AGENTS.md')).toMatch(/^# repo rules\n\n<!-- good7ob:task-sync:begin v1 -->/);
+    expect(fs.existsSync(path.join(cwd, '.claude/skills/good7ob-task-sync/SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(home, '.claude'))).toBe(false);
+    uninstallTaskSync(opts({ scope: 'project' }), deps);
+    expect(read(cwd, 'AGENTS.md')).toBe('# repo rules\n');
+    expect(fs.existsSync(path.join(cwd, '.claude'))).toBe(false);
+  });
+  it('--scope project 写入的会话 hook 命令带 --scope project', () => {
+    installTaskSync(opts({ scope: 'project' }), deps);
+    const s = JSON.parse(read(cwd, '.claude/settings.json'));
+    expect(s.hooks.UserPromptSubmit[0].hooks[0].command).toBe('good7ob agent hook prompt --scope project');
+    expect(s.hooks.Stop[0].hooks[0].command).toBe('good7ob agent report-usage --hook');
+  });
+  it('--no-claude / --no-skill / --no-codex 只装其余部件', () => {
+    const r = installTaskSync(opts({ claude: false, codex: false }), deps);
+    expect(r.map((x) => x.part)).toEqual(['skill', 'project-map']);
+    expect(fs.existsSync(path.join(home, '.claude/settings.json'))).toBe(false);
+  });
+  it('--project 7 在仓库里写 good7ob.projectId，卸载时删除', () => {
+    execFileSync('git', ['init', '-q', cwd]);
+    const r = installTaskSync(opts({ projectId: 7 }), realGitDeps);
+    expect(r.find((x) => x.part === 'project-map')).toMatchObject({ action: 'installed', version: 7 });
+    expect(gitProjectId(cwd)).toBe(7);
+    expect(installTaskSync(opts({ projectId: 7 }), realGitDeps).find((x) => x.part === 'project-map')?.action).toBe('unchanged');
+    uninstallTaskSync(opts(), realGitDeps);
+    expect(gitProjectId(cwd)).toBeUndefined();
+  });
+  it('仓库里没指定项目：project-map 跳过（未指定项目）；有 pm project use 时写它', () => {
+    execFileSync('git', ['init', '-q', cwd]);
+    expect(installTaskSync(opts(), realGitDeps).find((x) => x.part === 'project-map')).toMatchObject({ action: 'skipped', note: '未指定项目' });
+    installTaskSync(opts(), { ...realGitDeps, configuredProjectId: () => 3 });
+    expect(gitProjectId(cwd)).toBe(3);
+  });
+  it('--dry-run 什么都不写', () => {
+    const r = installTaskSync(opts({ dryRun: true }), deps);
+    expect(r.slice(0, 3).map((x) => x.action)).toEqual(['installed', 'installed', 'installed']);
+    expect(fs.existsSync(path.join(home, '.claude'))).toBe(false);
+    expect(fs.existsSync(path.join(home, '.codex'))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'data'))).toBe(false);
+  });
+});
+
+describe('taskSyncStatus', () => {
+  it('status：装前「未装」，装后「已安装」，skill 版本低于包内为「版本落后」', () => {
+    expect(taskSyncStatus(opts(), deps).slice(0, 3).map((x) => x.action)).toEqual(['absent', 'absent', 'absent']);
+    installTaskSync(opts(), deps);
+    expect(taskSyncStatus(opts(), deps).slice(0, 3).map((x) => x.action)).toEqual(['installed', 'installed', 'installed']);
+    const f = path.join(home, '.claude/skills/good7ob-task-sync/SKILL.md');
+    fs.writeFileSync(f, read(f).replace('version: 1', 'version: 0'));
+    expect(taskSyncStatus(opts(), deps).find((x) => x.part === 'skill')).toMatchObject({ action: 'outdated', version: 0 });
+  });
+  it('project 级装的是 user 级命令（没有 --scope project）：版本落后', () => {
+    installTaskSync(opts({ scope: 'project' }), deps);
+    const f = path.join(cwd, '.claude/settings.json');
+    fs.writeFileSync(f, read(f).replace(/ --scope project/g, ''));
+    expect(taskSyncStatus(opts({ scope: 'project' }), deps)[0].action).toBe('outdated');
+  });
+});

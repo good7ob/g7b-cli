@@ -1,0 +1,386 @@
+/**
+ * `agent hooks install / uninstall / status` (arc-0008 §8.7, api-0004 §6.6) as functions over one options object.
+ * Parts, in order: claude (settings.json hooks), skill, codex (AGENTS.md block), project-map (git config).
+ * Each part computes its target, compares it with what is there (idempotent: same → "unchanged"), writes unless
+ * --dry-run, and records what it created in the manifest so uninstall restores the machine byte for byte.
+ * A failing part (e.g. settings.json not JSON) is reported as failed and the others go on.
+ */
+
+import { spawnSync } from 'child_process';
+import * as fs from 'fs';
+import * as path from 'path';
+import configService from '../../../services/ConfigService';
+import { removeAgentsBlock, renderAgentsBlock, upsertAgentsBlock } from './agentsMdBlock';
+import { InstallManifest, ManifestStore } from './manifest';
+import { ManagedEvent, hasManagedHooks, readSettings, serializeLike, withManagedHooks, withoutManagedHooks } from './settingsHooks';
+import { readBundledSkill, skillBody, skillDir, skillVersionOf } from './skill';
+
+export type Scope = 'user' | 'project';
+/** git / git-template come with the pre-push runtime (PR2). */
+export type PartName = 'claude' | 'skill' | 'codex' | 'project-map' | 'git' | 'git-template';
+export type PartAction = 'installed' | 'updated' | 'unchanged' | 'skipped' | 'removed' | 'failed' | 'absent' | 'outdated';
+
+export interface PartResult {
+  part: PartName;
+  path: string;
+  action: PartAction;
+  version?: string | number;
+  note?: string;
+}
+
+export interface HooksOptions {
+  scope: Scope;
+  claude: boolean;
+  codex: boolean;
+  skill: boolean;
+  git: boolean;
+  gitTemplate: boolean;
+  projectId?: number;
+  cli: string;
+  dryRun: boolean;
+  cwd: string;
+  home: string;
+}
+
+export interface HooksDeps {
+  manifest: ManifestStore;
+  configuredProjectId(): number | undefined;
+  git(args: string[], cwd: string): { status: number; stdout: string };
+}
+
+export const ACTION_TEXT: Record<PartAction, string> = {
+  installed: '已安装',
+  updated: '已更新',
+  unchanged: '无需改动',
+  skipped: '跳过',
+  removed: '已删除',
+  failed: '失败',
+  absent: '未装',
+  outdated: '版本落后',
+};
+
+/** Any version of our AGENTS.md block. */
+const BLOCK_BEGIN = /<!-- good7ob:task-sync:begin v\d+ -->/;
+
+const SESSION_EVENTS: ManagedEvent[] = ['SessionStart', 'UserPromptSubmit', 'SessionEnd', 'Stop'];
+
+export function realHooksDeps(): HooksDeps {
+  return {
+    manifest: new ManifestStore(),
+    configuredProjectId: () => {
+      const v = configService.get('projectId');
+      return v != null && Number(v) > 0 ? Number(v) : undefined;
+    },
+    git: (args, cwd) => {
+      const r = spawnSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000 });
+      return { status: r.error ? 1 : r.status ?? 1, stdout: String(r.stdout ?? '') };
+    },
+  };
+}
+
+const settingsPath = (o: HooksOptions) => path.join(o.scope === 'user' ? o.home : o.cwd, '.claude', 'settings.json');
+const agentsPath = (o: HooksOptions) => (o.scope === 'user' ? path.join(o.home, '.codex', 'AGENTS.md') : path.join(o.cwd, 'AGENTS.md'));
+const skillFile = (o: HooksOptions) => path.join(skillDir(o.scope, o.home, o.cwd), 'SKILL.md');
+const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+function readText(file: string): string | null {
+  try {
+    return fs.readFileSync(file, 'utf-8');
+  } catch {
+    return null;
+  }
+}
+
+/** Creates `dir` and records each directory that did not exist yet. */
+function ensureDir(dir: string, m: InstallManifest): void {
+  const missing: string[] = [];
+  for (let p = dir; !fs.existsSync(p); p = path.dirname(p)) {
+    missing.unshift(p);
+    if (path.dirname(p) === p) break;
+  }
+  if (!missing.length) return;
+  fs.mkdirSync(dir, { recursive: true });
+  for (const p of missing) if (!m.created.includes(p)) m.created.push(p);
+}
+
+function writeTracked(file: string, text: string, m: InstallManifest): void {
+  ensureDir(path.dirname(file), m);
+  if (!fs.existsSync(file) && !m.created.includes(file)) m.created.push(file);
+  fs.writeFileSync(file, text, 'utf-8');
+}
+
+function forget(m: InstallManifest, p: string): void {
+  m.created = m.created.filter((x) => x !== p);
+}
+
+/** Removes the directories we created that are empty now (deepest first), and stale manifest entries. */
+function cleanupCreated(m: InstallManifest): void {
+  for (const p of [...m.created].sort((a, b) => b.length - a.length)) {
+    try {
+      const st = fs.statSync(p);
+      if (st.isDirectory() && fs.readdirSync(p).length === 0) {
+        fs.rmdirSync(p);
+        forget(m, p);
+      }
+    } catch {
+      forget(m, p);
+    }
+  }
+}
+
+// ---- parts -------------------------------------------------------------------------------------------------------
+
+function installClaude(o: HooksOptions, m: InstallManifest): PartResult {
+  const file = settingsPath(o);
+  try {
+    const cur = readSettings(file);
+    const { settings, changed } = withManagedHooks(cur.value, o.cli, SESSION_EVENTS, o.scope);
+    if (!changed && cur.exists) return { part: 'claude', path: file, action: 'unchanged' };
+    if (!o.dryRun) writeTracked(file, serializeLike(cur.raw, settings), m);
+    return { part: 'claude', path: file, action: cur.exists && hasAny(cur.value, o.cli) ? 'updated' : 'installed' };
+  } catch (e) {
+    return { part: 'claude', path: file, action: 'failed', note: msgOf(e) };
+  }
+}
+
+function hasAny(settings: any, cli: string): boolean {
+  return SESSION_EVENTS.some((e) => hasManagedHooks(settings, cli, [e]));
+}
+
+function uninstallClaude(o: HooksOptions, m: InstallManifest): PartResult {
+  const file = settingsPath(o);
+  try {
+    const cur = readSettings(file);
+    if (!cur.exists) return { part: 'claude', path: file, action: 'absent' };
+    const { settings, changed } = withoutManagedHooks(cur.value, o.cli, SESSION_EVENTS);
+    if (!changed) return { part: 'claude', path: file, action: 'absent' };
+    if (!o.dryRun) {
+      if (m.created.includes(file) && Object.keys(settings ?? {}).length === 0) {
+        fs.rmSync(file, { force: true });
+        forget(m, file);
+      } else {
+        fs.writeFileSync(file, serializeLike(cur.raw, settings), 'utf-8');
+      }
+    }
+    return { part: 'claude', path: file, action: 'removed' };
+  } catch (e) {
+    return { part: 'claude', path: file, action: 'failed', note: msgOf(e) };
+  }
+}
+
+function statusClaude(o: HooksOptions): PartResult {
+  const file = settingsPath(o);
+  try {
+    const cur = readSettings(file);
+    if (!hasAny(cur.value, o.cli)) return { part: 'claude', path: file, action: 'absent' };
+    return { part: 'claude', path: file, action: withManagedHooks(cur.value, o.cli, SESSION_EVENTS, o.scope).changed ? 'outdated' : 'installed' };
+  } catch (e) {
+    return { part: 'claude', path: file, action: 'failed', note: msgOf(e) };
+  }
+}
+
+function installSkill(o: HooksOptions, m: InstallManifest): PartResult {
+  const file = skillFile(o);
+  try {
+    const text = readBundledSkill();
+    const version = skillVersionOf(text) ?? undefined;
+    const cur = readText(file);
+    if (cur === text) return { part: 'skill', path: file, action: 'unchanged', version };
+    if (!o.dryRun) writeTracked(file, text, m);
+    return { part: 'skill', path: file, action: cur == null ? 'installed' : 'updated', version };
+  } catch (e) {
+    return { part: 'skill', path: file, action: 'failed', note: msgOf(e) };
+  }
+}
+
+function uninstallSkill(o: HooksOptions, m: InstallManifest): PartResult {
+  const dir = skillDir(o.scope, o.home, o.cwd);
+  if (!fs.existsSync(dir)) return { part: 'skill', path: path.join(dir, 'SKILL.md'), action: 'absent' };
+  try {
+    if (!o.dryRun) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      forget(m, dir);
+      forget(m, path.join(dir, 'SKILL.md'));
+    }
+    return { part: 'skill', path: path.join(dir, 'SKILL.md'), action: 'removed' };
+  } catch (e) {
+    return { part: 'skill', path: path.join(dir, 'SKILL.md'), action: 'failed', note: msgOf(e) };
+  }
+}
+
+function statusSkill(o: HooksOptions): PartResult {
+  const file = skillFile(o);
+  const cur = readText(file);
+  if (cur == null) return { part: 'skill', path: file, action: 'absent' };
+  let bundled: number | null = null;
+  try {
+    bundled = skillVersionOf(readBundledSkill());
+  } catch {
+    /* package without assets: compare nothing */
+  }
+  const installed = skillVersionOf(cur);
+  const old = bundled != null && (installed == null || installed < bundled);
+  return { part: 'skill', path: file, action: old ? 'outdated' : 'installed', version: installed ?? undefined };
+}
+
+function agentsBlock(): { block: string; version: number } {
+  const text = readBundledSkill();
+  const version = skillVersionOf(text) ?? 1;
+  return { block: renderAgentsBlock(skillBody(text), version), version };
+}
+
+function installCodex(o: HooksOptions, m: InstallManifest): PartResult {
+  const file = agentsPath(o);
+  try {
+    const { block, version } = agentsBlock();
+    const cur = readText(file);
+    const hadBlock = BLOCK_BEGIN.test(cur ?? '');
+    const up = upsertAgentsBlock(cur ?? '', block);
+    if (!up.changed && cur != null) return { part: 'codex', path: file, action: 'unchanged', version };
+    if (!o.dryRun) {
+      writeTracked(file, up.content, m);
+      // the separator is only ours when this install put the block in; replacing a block keeps the recorded one
+      if (!hadBlock) m.agentsSep[file] = up.sepAdded;
+    }
+    return { part: 'codex', path: file, action: hadBlock ? 'updated' : 'installed', version };
+  } catch (e) {
+    return { part: 'codex', path: file, action: 'failed', note: msgOf(e) };
+  }
+}
+
+function uninstallCodex(o: HooksOptions, m: InstallManifest): PartResult {
+  const file = agentsPath(o);
+  const cur = readText(file);
+  if (cur == null) return { part: 'codex', path: file, action: 'absent' };
+  const r = removeAgentsBlock(cur, m.agentsSep[file] ?? '\n');
+  if (!r.changed) return { part: 'codex', path: file, action: 'absent' };
+  try {
+    if (!o.dryRun) {
+      if (m.created.includes(file) && r.content === '') {
+        fs.rmSync(file, { force: true });
+        forget(m, file);
+      } else {
+        fs.writeFileSync(file, r.content, 'utf-8');
+      }
+      delete m.agentsSep[file];
+    }
+    return { part: 'codex', path: file, action: 'removed' };
+  } catch (e) {
+    return { part: 'codex', path: file, action: 'failed', note: msgOf(e) };
+  }
+}
+
+function statusCodex(o: HooksOptions): PartResult {
+  const file = agentsPath(o);
+  const cur = readText(file);
+  const m = cur && /<!-- good7ob:task-sync:begin v(\d+) -->/.exec(cur);
+  if (!m) return { part: 'codex', path: file, action: 'absent' };
+  try {
+    const { block, version } = agentsBlock();
+    return { part: 'codex', path: file, action: cur!.includes(block) ? 'installed' : 'outdated', version };
+  } catch {
+    return { part: 'codex', path: file, action: 'installed', version: Number(m[1]) };
+  }
+}
+
+function repoRootOf(o: HooksOptions, d: HooksDeps): string | undefined {
+  const r = d.git(['rev-parse', '--show-toplevel'], o.cwd);
+  return r.status === 0 ? r.stdout.trim() || o.cwd : undefined;
+}
+
+function mappedProject(o: HooksOptions, d: HooksDeps): string | undefined {
+  const r = d.git(['config', '--local', '--get', 'good7ob.projectId'], o.cwd);
+  return r.status === 0 ? r.stdout.trim() || undefined : undefined;
+}
+
+function installProjectMap(o: HooksOptions, d: HooksDeps): PartResult {
+  const root = repoRootOf(o, d);
+  if (!root) return { part: 'project-map', path: o.cwd, action: 'skipped', note: '不是 git 仓库' };
+  const projectId = o.projectId ?? d.configuredProjectId();
+  if (projectId == null) return { part: 'project-map', path: root, action: 'skipped', note: '未指定项目' };
+  const cur = mappedProject(o, d);
+  if (cur === String(projectId)) return { part: 'project-map', path: root, action: 'unchanged', version: projectId };
+  if (!o.dryRun) {
+    const r = d.git(['config', '--local', 'good7ob.projectId', String(projectId)], o.cwd);
+    if (r.status !== 0) return { part: 'project-map', path: root, action: 'failed', note: 'git config 失败' };
+  }
+  return { part: 'project-map', path: root, action: cur ? 'updated' : 'installed', version: projectId };
+}
+
+function uninstallProjectMap(o: HooksOptions, d: HooksDeps): PartResult {
+  const root = repoRootOf(o, d);
+  if (!root) return { part: 'project-map', path: o.cwd, action: 'skipped', note: '不是 git 仓库' };
+  const cur = mappedProject(o, d);
+  if (!cur) return { part: 'project-map', path: root, action: 'absent' };
+  if (!o.dryRun) {
+    const r = d.git(['config', '--local', '--unset', 'good7ob.projectId'], o.cwd);
+    if (r.status !== 0) return { part: 'project-map', path: root, action: 'failed', note: 'git config --unset 失败' };
+  }
+  return { part: 'project-map', path: root, action: 'removed', version: cur };
+}
+
+function statusProjectMap(o: HooksOptions, d: HooksDeps): PartResult {
+  const root = repoRootOf(o, d);
+  if (!root) return { part: 'project-map', path: o.cwd, action: 'skipped', note: '不是 git 仓库' };
+  const cur = mappedProject(o, d);
+  return cur ? { part: 'project-map', path: root, action: 'installed', version: cur } : { part: 'project-map', path: root, action: 'absent' };
+}
+
+// ---- entry points ------------------------------------------------------------------------------------------------
+
+function withManifest(o: HooksOptions, d: HooksDeps, run: (m: InstallManifest) => PartResult[]): PartResult[] {
+  const m = d.manifest.read();
+  const results = run(m);
+  if (!o.dryRun) {
+    try {
+      d.manifest.write(m);
+    } catch {
+      /* the parts are done; a lost manifest only weakens the byte-for-byte uninstall */
+    }
+  }
+  return results;
+}
+
+export function installTaskSync(o: HooksOptions, d: HooksDeps = realHooksDeps()): PartResult[] {
+  return withManifest(o, d, (m) => {
+    const r: PartResult[] = [];
+    if (o.claude) r.push(installClaude(o, m));
+    if (o.skill) r.push(installSkill(o, m));
+    if (o.codex) r.push(installCodex(o, m));
+    r.push(installProjectMap(o, d));
+    return r;
+  });
+}
+
+export function uninstallTaskSync(o: HooksOptions, d: HooksDeps = realHooksDeps()): PartResult[] {
+  return withManifest(o, d, (m) => {
+    const r: PartResult[] = [];
+    if (o.claude) r.push(uninstallClaude(o, m));
+    if (o.skill) r.push(uninstallSkill(o, m));
+    if (o.codex) r.push(uninstallCodex(o, m));
+    r.push(uninstallProjectMap(o, d));
+    if (!o.dryRun) cleanupCreated(m);
+    return r;
+  });
+}
+
+export function taskSyncStatus(o: HooksOptions, d: HooksDeps = realHooksDeps()): PartResult[] {
+  const r: PartResult[] = [];
+  if (o.claude) r.push(statusClaude(o));
+  if (o.skill) r.push(statusSkill(o));
+  if (o.codex) r.push(statusCodex(o));
+  r.push(statusProjectMap(o, d));
+  return r;
+}
+
+/** Our SessionStart hook is in the user's or the project's settings (only local files are read). */
+export function isTaskSyncInstalled(home: string, cwd: string, cli: string = 'good7ob'): boolean {
+  for (const file of [path.join(home, '.claude', 'settings.json'), path.join(cwd, '.claude', 'settings.json')]) {
+    try {
+      if (hasManagedHooks(readSettings(file).value, cli, ['SessionStart'])) return true;
+    } catch {
+      /* unreadable: not ours */
+    }
+  }
+  return false;
+}
