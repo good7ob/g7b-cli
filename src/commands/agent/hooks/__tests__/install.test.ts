@@ -186,6 +186,21 @@ describe('installTaskSync', () => {
     uninstallTaskSync(opts(), realGitDeps);
     expect(gitProjectId(cwd)).toBe(5);
   });
+  it('N7 安装后映射被改过：卸载不还原、保留当前值，并说明', () => {
+    execFileSync('git', ['init', '-q', cwd]);
+    execFileSync('git', ['-C', cwd, 'config', '--local', 'good7ob.projectId', '5']);
+    installTaskSync(opts({ projectId: 9 }), realGitDeps);
+    execFileSync('git', ['-C', cwd, 'config', '--local', 'good7ob.projectId', '11']);
+    const r = uninstallTaskSync(opts(), realGitDeps).find((x) => x.part === 'project-map');
+    expect(r).toMatchObject({ action: 'skipped', version: '11' });
+    expect(r?.note).toContain('安装后已改为项目 11（安装时写的是 9），保留');
+    expect(gitProjectId(cwd)).toBe(11);
+    execFileSync('git', ['-C', cwd, 'config', '--local', '--unset', 'good7ob.projectId']);
+    installTaskSync(opts({ projectId: 7 }), realGitDeps);
+    execFileSync('git', ['-C', cwd, 'config', '--local', 'good7ob.projectId', '8']);
+    uninstallTaskSync(opts(), realGitDeps);
+    expect(gitProjectId(cwd)).toBe(8);
+  });
   it('M5 原文格式特殊（单行 JSON、CRLF 的 AGENTS.md）：卸载后语义没变就写回原文，逐字节还原', () => {
     fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
     const settings = '{"model":"sonnet","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}';

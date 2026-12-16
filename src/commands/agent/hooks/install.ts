@@ -352,7 +352,8 @@ function installProjectMap(o: HooksOptions, d: HooksDeps, m: InstallManifest): P
     const r = d.git(['config', '--local', 'good7ob.projectId', String(projectId)], o.cwd);
     if (r.status !== 0) return { part: 'project-map', path: root, action: 'failed', note: 'git config 失败' };
     m.projectMap ??= {};
-    if (!(root in m.projectMap)) m.projectMap[root] = { prev: cur ?? null };
+    // prev: the value before our first write (kept across re-installs); wrote: what we wrote last (N7)
+    m.projectMap[root] = { prev: root in m.projectMap ? m.projectMap[root].prev : cur ?? null, wrote: String(projectId) };
   }
   return { part: 'project-map', path: root, action: cur ? 'updated' : 'installed', version: projectId };
 }
@@ -365,6 +366,12 @@ function uninstallProjectMap(o: HooksOptions, d: HooksDeps, m: InstallManifest):
   const rec = m.projectMap?.[root];
   // M5: a mapping this tool did not write stays
   if (!rec) return { part: 'project-map', path: root, action: 'skipped', note: '安装前已有，保留', version: cur };
+  // N7: changed by someone after our write → it is theirs now: keep it, say so, and stop tracking it
+  if (rec.wrote !== cur) {
+    if (!o.dryRun) delete m.projectMap![root];
+    const wrote = rec.wrote != null ? `（安装时写的是 ${rec.wrote}）` : '';
+    return { part: 'project-map', path: root, action: 'skipped', version: cur, note: `安装后已改为项目 ${cur}${wrote}，保留；要解除请运行 git config --local --unset good7ob.projectId` };
+  }
   if (!o.dryRun) {
     const args = rec.prev != null ? ['config', '--local', 'good7ob.projectId', rec.prev] : ['config', '--local', '--unset', 'good7ob.projectId'];
     const r = d.git(args, o.cwd);

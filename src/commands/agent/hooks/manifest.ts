@@ -34,8 +34,11 @@ export interface InstallManifest {
   original?: Record<string, string>;
   /** settings file → managed events that were there before the first install (e.g. install-hook's Stop): kept (M5) */
   keptEvents?: Record<string, string[]>;
-  /** repository root → good7ob.projectId before the first install that wrote it (null = none): restored (M5) */
-  projectMap?: Record<string, { prev: string | null }>;
+  /**
+   * repository root → good7ob.projectId before the first install that wrote it (null = none; restored, M5) and the
+   * value written (uninstall restores only while the mapping still has it, N7)
+   */
+  projectMap?: Record<string, { prev: string | null; wrote?: string }>;
 }
 
 const empty = (): InstallManifest => ({ version: 1, created: [], agentsSep: {} });
