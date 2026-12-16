@@ -22,6 +22,8 @@ const ENV_NO = /^\d+-\d+$/;
 // last branch segment only (arc R1): `N-M` first (41-5-signal, 2026-12), else a leading number (83-sync, 165)
 const SEG_NO = /^(\d{1,9})-(\d{1,6})(?=[-_]|$)/;
 const SEG_ID = /^(\d{1,9})(?=[-_]|$)/;
+// a date-like segment (release/2026-12, hotfix/2026-12-16) names no task at all: no fallback to the bare number
+const SEG_DATE = /^(19|20)\d{2}-(0?[1-9]|1[0-2])(?=[-_]|$)/;
 // a rough "might carry a task number" for pre-push; the real parsing is the server's PullRequestTitleParser
 const MAYBE_SUBJECT = /g7b\s*#\d/i;
 
@@ -55,6 +57,7 @@ export function refsFromBranch(branch: string | undefined): TaskRef[] {
   const b = (branch ?? '').trim();
   if (!b || b === 'HEAD') return [];
   const seg = b.slice(b.lastIndexOf('/') + 1);
+  if (SEG_DATE.test(seg)) return [];
   const no = SEG_NO.exec(seg);
   if (no) return [{ kind: 'no', no: `${no[1]}-${no[2]}`, raw: b, idSource: 'BRANCH' }];
   const id = SEG_ID.exec(seg);

@@ -31,7 +31,15 @@ describe('refsFromBranch', () => {
   });
   it('最后一段开头是「数字-数字」按显示号（arc R1）', () => {
     expect(refsFromBranch('feat/41-5-signal')).toMatchObject([{ kind: 'no', no: '41-5' }]);
-    expect(refsFromBranch('release/2026-12')).toMatchObject([{ kind: 'no', no: '2026-12' }]);
+  });
+  it('形如日期的段不算（12-16 审查修正，与后端 #20 一致）', () => {
+    expect(refsFromBranch('release/2026-12')).toEqual([]);
+    expect(refsFromBranch('hotfix/2026-12-16')).toEqual([]);
+    expect(refsFromBranch('release/2026-1_x')).toEqual([]);
+    expect(refsFromBranch('2026-12')).toEqual([]);
+    // not a month / not a 19xx–20xx year: still a display number
+    expect(refsFromBranch('feat/2026-13')).toMatchObject([{ kind: 'no', no: '2026-13' }]);
+    expect(refsFromBranch('feat/1999-0')).toMatchObject([{ kind: 'no', no: '1999-0' }]);
   });
   it('没有数字开头、或数字后面不是 - _ 结尾的不算', () => {
     expect(refsFromBranch('main')).toEqual([]);
