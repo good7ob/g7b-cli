@@ -79,12 +79,11 @@ describe('解析 git 给的参数', () => {
     expect(repoNameOf('..', '..')).toBe('repo');
     expect(repoNameOf(`/x/${'n'.repeat(200)}`, 'origin')).toHaveLength(100);
   });
-  it('提交范围：只算这个远端还没有的提交，最多 50 条；直接推 URL 时看所有远端', () => {
+  it('提交范围：只算任何远端都还没有的提交，已有分支再去掉它的旧 sha，最多 50 条', () => {
     const l = (remoteSha: string) => ({ localRef: 'refs/heads/x', localSha: 'a', remoteRef: 'refs/heads/x', remoteSha });
     const fmt = '--format=%H%x09%cI%x09%s';
-    expect(commitRange(l('0000'), 'origin')).toEqual(['log', fmt, 'a', '--not', '--remotes=origin', '-n', '50']);
-    expect(commitRange(l('b'), 'origin')).toEqual(['log', fmt, 'b..a', '--not', '--remotes=origin', '-n', '50']);
-    expect(commitRange(l('0000'), '/srv/x.git', '/srv/x.git')).toEqual(['log', fmt, 'a', '--not', '--remotes', '-n', '50']);
+    expect(commitRange(l('0000'))).toEqual(['log', fmt, 'a', '--not', '--remotes', '-n', '50']);
+    expect(commitRange(l('b'))).toEqual(['log', fmt, 'b..a', '--not', '--remotes', '-n', '50']);
   });
 });
 
@@ -104,7 +103,7 @@ describe('readCommits（真实 git）', () => {
   it('新分支：从旧到新（首个提交在前，服务端据此取开始时间），标题里的制表符保留', () => {
     git('commit', '-q', '--allow-empty', '-m', 'one\ttab');
     git('commit', '-q', '--allow-empty', '-m', 'two 二\n\nbody g7b #9');
-    const r = readCommits(repo, at(git('rev-parse', 'HEAD')), 'origin', undefined, 5000);
+    const r = readCommits(repo, at(git('rev-parse', 'HEAD')), 5000);
     expect(subjects(r)).toEqual(['one\ttab', 'two 二']);
     expect(r[0].sha).toMatch(/^[0-9a-f]{40}$/);
     expect(r[0].committedAt).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)$/);
@@ -118,18 +117,65 @@ describe('readCommits（真实 git）', () => {
     git('update-ref', 'refs/remotes/origin/main', 'HEAD');
     git('checkout', '-q', 'x');
     git('merge', '-q', '--no-ff', '-m', 'merge main', 'main');
-    expect(subjects(readCommits(repo, at(git('rev-parse', 'HEAD'), pushed), 'origin', undefined, 5000))).toEqual(['merge main']);
+    expect(subjects(readCommits(repo, at(git('rev-parse', 'HEAD'), pushed), 5000))).toEqual(['merge main']);
   });
   it('远端 sha 本地没有（强推盖掉别人的提交）：退回新分支的算法', () => {
     git('commit', '-q', '--allow-empty', '-m', 'mine');
-    expect(subjects(readCommits(repo, at(git('rev-parse', 'HEAD'), 'b'.repeat(40)), 'origin', undefined, 5000))).toEqual(['mine']);
+    expect(subjects(readCommits(repo, at(git('rev-parse', 'HEAD'), 'b'.repeat(40)), 5000))).toEqual(['mine']);
+  });
+  it('新建分支、强推改写过的分支：只报还没推过的', () => {
+    git('checkout', '-qb', 'x');
+    git('commit', '-q', '--allow-empty', '-m', 'v1');
+    const old = git('rev-parse', 'HEAD');
+    expect(subjects(readCommits(repo, at(old), 5000))).toEqual(['v1']);
+    git('update-ref', 'refs/remotes/origin/x', old);
+    git('commit', '-q', '--amend', '--allow-empty', '-m', 'v2');
+    expect(subjects(readCommits(repo, at(git('rev-parse', 'HEAD'), old), 5000))).toEqual(['v2']);
+  });
+  it('直接推 URL，目标分支没有跟踪引用：去掉它的旧 sha 之前的提交', () => {
+    git('update-ref', '-d', 'refs/remotes/origin/main');
+    const old = git('rev-parse', 'HEAD');
+    git('commit', '-q', '--allow-empty', '-m', 'mine');
+    expect(subjects(readCommits(repo, at(git('rev-parse', 'HEAD'), old), 5000))).toEqual(['mine']);
+  });
+  describe('两个远端（upstream + 自己的 fork）', () => {
+    const push = async (branch: string, o: object = advanced) => {
+      const d = fakeDeps();
+      d.readCommits = readCommits;
+      d.http.post.mockResolvedValue(o);
+      const r = await onGitPrePush({ remote: 'origin', url: 'https://x/fork.git', stdin: `refs/heads/${branch} ${git('rev-parse', branch)} refs/heads/${branch} ${ZERO}\n`, cwd: repo }, d);
+      return { r, d, sent: d.http.post.mock.calls.map((c: any[]) => [c[1].branch, subjects(c[1].commits)]) };
+    };
+    beforeEach(() => {
+      git('checkout', '-qb', 'up');
+      git('commit', '-q', '--allow-empty', '-m', 'someone g7b #77');
+      git('update-ref', 'refs/remotes/upstream/main', 'HEAD'); // origin (the fork) is behind
+    });
+    it('从 upstream 拉下来再推到 fork：只报自己的提交', async () => {
+      git('checkout', '-qb', 'work');
+      git('commit', '-q', '--allow-empty', '-m', 'mine g7b #165');
+      expect((await push('work')).sent).toEqual([['work', ['mine g7b #165']]]);
+    });
+    it('只把 upstream 的提交同步到 fork：什么都不报，也不提示', async () => {
+      const { r, d, sent } = await push('up');
+      expect([r, sent, d.stderr.mock.calls]).toEqual([{ outcome: 'NO_TASK' }, [], []]);
+    });
+    it('同一批提交推到第二个远端：提交不重复报；分支名带号仍按分支报，不带号不说「未关联」', async () => {
+      git('checkout', '-qb', 'feat/165-x');
+      git('commit', '-q', '--allow-empty', '-m', 'mine g7b #165');
+      git('branch', 'work');
+      git('update-ref', 'refs/remotes/upstream/feat/165-x', 'HEAD');
+      expect((await push('feat/165-x')).sent).toEqual([['feat/165-x', []]]);
+      const { d, sent } = await push('work');
+      expect([sent, d.stderr.mock.calls]).toEqual([[], []]);
+    });
   });
   it('最多 50 条，取最新的；git 出错时抛出', () => {
     for (let i = 0; i < 52; i++) git('commit', '-q', '--allow-empty', '-m', `c${i}`);
-    const r = subjects(readCommits(repo, at(git('rev-parse', 'HEAD')), 'origin', undefined, 5000));
+    const r = subjects(readCommits(repo, at(git('rev-parse', 'HEAD')), 5000));
     expect([r.length, r[0], r[49]]).toEqual([50, 'c2', 'c51']);
-    expect(() => readCommits(repo, at('c'.repeat(40)), 'origin', undefined, 5000)).toThrow('git log');
-    expect(() => readCommits(repo, at(git('rev-parse', 'HEAD')), 'origin', undefined, 0)).toThrow('git log');
+    expect(() => readCommits(repo, at('c'.repeat(40)), 5000)).toThrow('git log');
+    expect(() => readCommits(repo, at(git('rev-parse', 'HEAD')), 0)).toThrow('git log');
   });
 });
 

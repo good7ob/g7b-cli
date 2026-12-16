@@ -60,21 +60,22 @@ export function repoNameOf(url: string | undefined, remote: string): string {
 }
 
 /**
- * `git log` arguments for the commits this push brings to the remote: the ones it does not have on any branch, so
- * merging main into a branch does not report everybody else's commits as this push. A push to a bare URL has no
- * remote-tracking refs of its own and is compared with all remotes.
+ * `git log` arguments for the commits nobody has pushed anywhere yet: not on any remote, nor below the old tip of the
+ * target branch (a push to a bare URL leaves no remote-tracking ref). Comparing with the target remote alone would
+ * report other people's commits when upstream, or main, is merged and pushed on to a fork or a branch, and start their
+ * tasks; the cost is that pushing the same commits to a second remote reports only what the branch name says, after
+ * the first push has reported them.
  */
-export function commitRange(line: PushLine, remote: string, url?: string): string[] {
+export function commitRange(line: PushLine): string[] {
   const from = ZERO_SHA.test(line.remoteSha) ? line.localSha : `${line.remoteSha}..${line.localSha}`;
-  const known = remote === url ? '--remotes' : `--remotes=${remote}`;
-  return ['log', '--format=%H%x09%cI%x09%s', from, '--not', known, '-n', String(MAX_COMMITS)];
+  return ['log', '--format=%H%x09%cI%x09%s', from, '--not', '--remotes', '-n', String(MAX_COMMITS)];
 }
 
 /** The pushed commits, oldest first (the first one naming a task is when its work began, rp-pm-sync-0032). */
-export function readCommits(cwd: string, line: PushLine, remote: string, url: string | undefined, timeoutMs: number): PushCommit[] {
+export function readCommits(cwd: string, line: PushLine, timeoutMs: number): PushCommit[] {
   const log = (l: PushLine) => {
     if (timeoutMs <= 0) return undefined;
-    const r = spawnSync('git', ['-c', 'log.showSignature=false', '-c', 'i18n.logOutputEncoding=UTF-8', ...commitRange(l, remote, url), '--'], {
+    const r = spawnSync('git', ['-c', 'log.showSignature=false', '-c', 'i18n.logOutputEncoding=UTF-8', ...commitRange(l), '--'], {
       cwd,
       timeout: timeoutMs,
       killSignal: 'SIGKILL',
@@ -132,19 +133,20 @@ export async function onGitPrePush(args: GitPrePushArgs, d: GitPrePushDeps): Pro
   const client = clientInfo(d.cliVersion, installedSkillVersion(args.cwd, d.home));
   const results: SignalResult[] = [];
   let err: string | undefined;
-  let news = false; // a new branch or new commits: something the hint could be about
+  let news = false; // new commits, or a name the server looked at: something the hint could be about
   for (const line of lines) {
     const branch = branchOf(line)!;
     let commits: PushCommit[] = [];
     try {
-      commits = d.readCommits(args.cwd, line, args.remote, args.url, d.budget.timeoutFor(GIT_LOG_CAP_MS));
+      commits = d.readCommits(args.cwd, line, d.budget.timeoutFor(GIT_LOG_CAP_MS));
     } catch (e) {
       err ??= (e as Error).message; // the branch name alone can still name the task
     }
-    news = news || commits.length > 0 || ZERO_SHA.test(line.remoteSha);
+    news = news || commits.length > 0;
     if (!mightHaveTaskRef(branch, commits.map((c) => c.subject))) continue;
     try {
       const r = await d.http.post(CODE_EVENTS_PATH, codeEventBody({ branch, repo, projectId, commits, pushedAt, client }), d.budget);
+      news = true;
       if (Array.isArray(r?.results)) results.push(...r.results);
       else err ??= 'no results';
     } catch (e) {
