@@ -213,11 +213,17 @@ describe('git 部件：不冲掉别人的 hook', () => {
     ['husky 4', '#!/bin/sh\n# husky\n. "$(dirname "$0")/husky.sh"\n'],
     ['basename $0', '#!/bin/sh\nhook=$(basename "$0")\nexec run-hooks "$hook" "$@"\n'],
     ['overcommit', '#!/usr/bin/env ruby\nhook_type = File.basename($0)\n'],
+    ['$0 找附属文件', '#!/bin/sh\nfor f in "$0.d"/*; do "$f" || exit 1; done\n'],
   ])('原 hook 靠自己的文件名分派（%s），改名会让它失效：不改，给出手动片段', (_n, body) => {
     writeHook(hook(), body);
     expect(install()).toMatchObject({ action: 'skipped', note: expect.stringContaining('文件名'), snippet: manualSnippet('good7ob') });
     expect(text(hook())).toBe(body);
     expect(fs.existsSync(hook('pre-push.good7ob-prev'))).toBe(false);
+  });
+  it('读不了的 pre-push（悬空链接）：不改', () => {
+    fs.symlinkSync('../../no/such', hook());
+    expect(install()).toMatchObject({ action: 'skipped', snippet: manualSnippet('good7ob') });
+    expect(fs.readlinkSync(hook())).toBe('../../no/such');
   });
   it('符号链接的 pre-push：改名后照常执行，卸载后仍是同一个链接', () => {
     fs.mkdirSync(path.join(repo, 'tools'));

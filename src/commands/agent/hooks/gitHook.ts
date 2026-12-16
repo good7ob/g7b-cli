@@ -4,8 +4,8 @@
  *   git-template  `~/.good7ob/git-template` + global `init.templateDir`, for repositories created later (--git-template)
  *
  * Somebody else's pre-push is renamed to `pre-push.good7ob-prev`; our script runs it first with the same arguments and
- * stdin, and its exit code stands. It is left alone when renaming would break it (a dispatcher that reads its own file
- * name) or when `core.hooksPath` says git looks elsewhere: then the person gets a snippet to add.
+ * stdin, and its exit code stands. It is left alone when renaming would break it (it looks at its own
+ * file name, see foreignHook.ts) or when `core.hooksPath` says git looks elsewhere: then the person gets a snippet to add.
  *
  * Whether a file is ours is read from its content (the exact script, or the hash recorded when it was written), so a
  * lost manifest does not matter; our script with somebody's edits in it is never overwritten nor deleted.
@@ -14,7 +14,7 @@
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { PRE_COMMIT_LINE } from './foreignHook';
+import { PRE_COMMIT_LINE, dependsOnItsName } from './foreignHook';
 import type { HooksDeps, HooksOptions, PartResult } from './install';
 import { InstallManifest, ensureDir } from './manifest';
 
@@ -160,9 +160,6 @@ function dropScript(file: string, m: InstallManifest): void {
 
 const executable = (file: string) => process.platform === 'win32' || (fs.statSync(file).mode & 0o100) !== 0;
 
-/** A dispatcher that finds out which hook it is from its own file name (husky 4, overcommit, `basename "$0"`). */
-const NAMED_BY_FILE = /basename[^\n]*(\$\{?0|__FILE__|argv|BASH_SOURCE|PROGRAM_NAME)|\$\{0##|husky\.sh/;
-
 const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // ---- part: git ---------------------------------------------------------------------------------------------------
@@ -225,8 +222,9 @@ export function installGitHook(o: HooksOptions, d: HooksDeps, m: InstallManifest
       if (exists(prev)) {
         return { part: 'git', path: file, action: 'skipped', note: `pre-push 已被别的工具改写，而 ${prev} 里还有更早的 hook，不覆盖；请合并后重新安装` };
       }
-      if (NAMED_BY_FILE.test(cur.text)) {
-        return { part: 'git', path: file, action: 'skipped', note: '已有的 pre-push 靠自己的文件名工作，改名会让它失效，不改；请手动加入下面的片段', snippet: manualSnippet(o.cli) };
+      const bytes = readBytes(file);
+      if (!bytes || dependsOnItsName(bytes)) {
+        return { part: 'git', path: file, action: 'skipped', note: '已有的 pre-push 改名后可能失效（用到自己的文件名、引入别的文件，或读不出来），不改；请手动加入下面的片段', snippet: manualSnippet(o.cli) };
       }
     }
     if (!o.dryRun) {
