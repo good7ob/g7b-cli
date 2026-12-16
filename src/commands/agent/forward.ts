@@ -6,6 +6,7 @@
 import axios from 'axios';
 import { spawn } from 'child_process';
 import { createHmac } from 'crypto';
+import { SESSION_ENV } from '../../services/session';
 
 export interface ForwardTask {
   id: number;
@@ -18,6 +19,8 @@ export interface ForwardTask {
   runId?: number | null;
   stepId?: number | null;
   nodeCode?: string | null;
+  /** prd-0192: agent-exec session the claim opened; the child runs `agent start / end` and the hooks as it. */
+  sessionId?: string | null;
 }
 
 const ALLOWED_PLACEHOLDERS = new Set(['taskId', 'taskNo']);
@@ -83,14 +86,26 @@ export async function forwardWebhook(url: string, secret: string, task: ForwardT
 /** Marks the forwarded session with the step it was handed; `run/sessionUsage.ts` charges session tokens only then. */
 export const SLOT_STEP_ENV = 'GOOD7OB_SLOT_STEP_ID';
 
+/** The task the forwarded session works on (prd-0192 DD3: the hook's first id source). */
+export const TASK_ENV = 'GOOD7OB_TASK_ID';
+const SESSION_ID_ENV = SESSION_ENV;
+
 /**
- * Child environment: this process's, the profile's extra variables (model keys), and {@link SLOT_STEP_ENV} for an
- * assigned step (a marker inherited from a parent is dropped so it never names another step).
+ * Child environment: this process's, the profile's extra variables (model keys), {@link SLOT_STEP_ENV} for an
+ * assigned step, {@link TASK_ENV} and the claim's session as `G7B_SESSION_ID` (prd-0192, arc-0008 §8.11). A marker
+ * or session inherited from a parent is dropped so it never names another step / session.
  */
-export function childEnv(task: Pick<ForwardTask, 'stepId'>, extra?: Record<string, string>, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function childEnv(task: Pick<ForwardTask, 'id' | 'stepId' | 'sessionId'>, extra?: Record<string, string>, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   // fix: BUG-634 review M2 — only the forwarded session may charge its tokens to the step
-  const rest: NodeJS.ProcessEnv = Object.fromEntries(Object.entries({ ...base, ...(extra ?? {}) }).filter(([k]) => k !== SLOT_STEP_ENV));
-  return task.stepId != null ? { ...rest, [SLOT_STEP_ENV]: String(task.stepId) } : rest;
+  const rest: NodeJS.ProcessEnv = Object.fromEntries(
+    Object.entries({ ...base, ...(extra ?? {}) }).filter(([k]) => k !== SLOT_STEP_ENV && k !== SESSION_ID_ENV)
+  );
+  return {
+    ...rest,
+    ...(task.stepId != null ? { [SLOT_STEP_ENV]: String(task.stepId) } : {}),
+    [TASK_ENV]: String(task.id),
+    ...(task.sessionId ? { [SESSION_ID_ENV]: task.sessionId } : {}),
+  };
 }
 
 /**

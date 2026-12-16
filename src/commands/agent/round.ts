@@ -8,6 +8,7 @@ import { AgentConfig } from './config';
 import { ForwardTask } from './forward';
 import { isAssignedToOther, isJobMismatch, isKeyRejected } from './runner';
 import { AgentState, AgentStateStore, BusyState, IDLE, RemoteStatus, advance, busyState } from './state';
+import { runnerSessionId } from './leaseRenew';
 
 export interface Api {
   get(url: string, params?: Record<string, any>): Promise<any>;
@@ -43,11 +44,13 @@ export function releaseTask(api: Api, taskId: number, reason: string): Promise<a
   return api.post(`/progress/tasks/${taskId}/release`, { reason });
 }
 
-export function claimPath(taskId: number, runnerId?: number, model?: string): string {
+export function claimPath(taskId: number, runnerId?: number, model?: string, sessionId?: string): string {
   const q = new URLSearchParams();
   if (runnerId != null) q.set('runnerId', String(runnerId));
   const m = model?.trim();
   if (m) q.set('model', m);
+  // prd-0192 (api-0004 §6.3 C3): the claim opens the agent-exec lease for this session
+  if (sessionId) q.set('sessionId', sessionId);
   const qs = q.toString();
   return `/progress/tasks/${taskId}/claim${qs ? `?${qs}` : ''}`;
 }
@@ -63,6 +66,7 @@ export function toForwardTask(state: BusyState): ForwardTask {
     runId: state.runId ?? null,
     stepId: state.stepId ?? null,
     nodeCode: state.nodeCode ?? null,
+    sessionId: state.sessionId ?? null,
   };
 }
 
@@ -125,9 +129,10 @@ async function claimNext(deps: RoundDeps): Promise<{ task: any | null; refused: 
   const refused: number[] = [];
   for (const item of queue) {
     try {
-      const claimed = await api.post(claimPath(item.id, runnerId, model));
+      const sessionId = runnerSessionId(runnerId, item.id);
+      const claimed = await api.post(claimPath(item.id, runnerId, model, sessionId));
       // The claim answer is the bare task; keep the queue item's assignment / node brief next to it.
-      return { task: { ...item, ...(claimed || {}) }, refused };
+      return { task: { ...item, ...(claimed || {}), ...(sessionId ? { sessionId } : {}) }, refused };
     } catch (e) {
       if (isKeyRejected(e)) throw e;
       if (isConflict(e) && isAssignedToOther(e)) {

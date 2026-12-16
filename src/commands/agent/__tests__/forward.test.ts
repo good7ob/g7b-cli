@@ -90,10 +90,18 @@ describe('agent config', () => {
 // fix: BUG-634 review M2 — only the forwarded session may charge its tokens to the step it was handed
 describe('childEnv', () => {
   it('marks the forwarded session with the step it works on, on top of the base and profile env', () => {
-    expect(childEnv({ ...task, stepId: 45 }, { K: 'v' }, { PATH: '/bin' })).toEqual({ PATH: '/bin', K: 'v', GOOD7OB_SLOT_STEP_ID: '45' });
+    expect(childEnv({ ...task, stepId: 45 }, { K: 'v' }, { PATH: '/bin' })).toEqual({ PATH: '/bin', K: 'v', GOOD7OB_SLOT_STEP_ID: '45', GOOD7OB_TASK_ID: '42' });
   });
 
   it('a free-pool task (no step) gets no marker, and a stale marker from the parent is dropped', () => {
-    expect(childEnv({ ...task, stepId: null }, undefined, { PATH: '/bin', GOOD7OB_SLOT_STEP_ID: '9' })).toEqual({ PATH: '/bin' });
+    expect(childEnv({ ...task, stepId: null }, undefined, { PATH: '/bin', GOOD7OB_SLOT_STEP_ID: '9' })).toEqual({ PATH: '/bin', GOOD7OB_TASK_ID: '42' });
+  });
+
+  it('子进程环境有 GOOD7OB_TASK_ID 与 G7B_SESSION_ID；没有会话号时清掉继承来的', () => {
+    expect(childEnv({ id: 165, stepId: null, sessionId: 'rnr12t165' }, undefined, { PATH: '/bin' }))
+      .toMatchObject({ GOOD7OB_TASK_ID: '165', G7B_SESSION_ID: 'rnr12t165', PATH: '/bin' });
+    const env = childEnv({ id: 165, stepId: null, sessionId: null }, undefined, { G7B_SESSION_ID: 'stale', GOOD7OB_TASK_ID: '9' });
+    expect(env.G7B_SESSION_ID).toBeUndefined();
+    expect(env.GOOD7OB_TASK_ID).toBe('165');
   });
 });

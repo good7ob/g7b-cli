@@ -57,7 +57,7 @@ describe('good7ob agent next (registered runner)', () => {
     const r = await runCli(registerAgentCommands, ['agent', 'next'], (m) => (m === 'get' ? ok([assigned]) : ok({ id: 11, status: 'in_progress' })));
     expect(r.exitCode).toBeUndefined();
     expect(r.http.get).toHaveBeenCalledWith('/progress/agent-tasks', expect.objectContaining({ params: { runnerId: 12 } }));
-    expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/11/claim?runnerId=12', undefined);
+    expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/11/claim?runnerId=12&sessionId=rnr12t11', undefined);
     expect(r.stdout).toContain('分配 #9  运行 #3  步骤 #45  节点 DEV（岗位 DEV）');
     expect(r.stdout).toContain('节点提示: 实现并提交 PR');
     expect(r.stdout).toContain('分配: #9  运行: #3  步骤: #45  节点: DEV');
@@ -123,16 +123,16 @@ describe('good7ob agent listen --once', () => {
     const claimUrl = (r: Awaited<ReturnType<typeof runCli>>) => r.http.post.mock.calls.map((c) => String(c[0])).find((u) => u.includes('/claim'));
     try {
       const a = await runCli(registerAgentCommands, ['agent', 'listen', '--once', '--model', 'flag-model'], handler);
-      expect(claimUrl(a)).toBe('/progress/tasks/11/claim?runnerId=12&model=flag-model');
+      expect(claimUrl(a)).toBe('/progress/tasks/11/claim?runnerId=12&model=flag-model&sessionId=rnr12t11');
       expect(a.stdout).toContain('模型 flag-model');
       process.env.GOOD7OB_RUNNER_MODEL = 'env-model';
       new AgentStateStore(path.join(tmpHome, '.good7ob')).write({ status: 'idle' } as any);
       const b = await runCli(registerAgentCommands, ['agent', 'next'], handler);
-      expect(claimUrl(b)).toBe('/progress/tasks/11/claim?runnerId=12&model=env-model');
+      expect(claimUrl(b)).toBe('/progress/tasks/11/claim?runnerId=12&model=env-model&sessionId=rnr12t11');
       delete process.env.GOOD7OB_RUNNER_MODEL;
       new AgentStateStore(path.join(tmpHome, '.good7ob')).write({ status: 'idle' } as any);
       const c = await runCli(registerAgentCommands, ['agent', 'next'], handler);
-      expect(claimUrl(c)).toBe('/progress/tasks/11/claim?runnerId=12&model=cfg-model');
+      expect(claimUrl(c)).toBe('/progress/tasks/11/claim?runnerId=12&model=cfg-model&sessionId=rnr12t11');
     } finally {
       delete process.env.GOOD7OB_RUNNER_MODEL;
     }

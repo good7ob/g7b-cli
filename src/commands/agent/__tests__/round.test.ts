@@ -3,7 +3,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { resolveAgentConfig } from '../config';
-import { Api, runRound } from '../round';
+import { Api, claimPath, runRound } from '../round';
+import { runnerSessionId } from '../leaseRenew';
 import { AgentStateStore, IDLE, busyState } from '../state';
 
 const T0 = Date.parse('2026-10-06T00:00:00.000Z');
@@ -61,7 +62,7 @@ describe('runRound', () => {
     const r = await runRound({ ...deps, runnerId: 7 }, forward);
     expect(r.kind).toBe('claimed');
     expect(api.get).toHaveBeenCalledWith('/progress/agent-tasks', { runnerId: 7 });
-    expect(api.post).toHaveBeenCalledWith('/progress/tasks/11/claim?runnerId=7');
+    expect(api.post).toHaveBeenCalledWith('/progress/tasks/11/claim?runnerId=7&sessionId=rnr7t11');
     expect(store.read()).toMatchObject({ status: 'busy', taskId: 11, assignmentId: 9, runId: 3, stepId: 45, nodeCode: 'DEV' });
     expect(forward).toHaveBeenCalledWith(expect.objectContaining({ id: 11, assignmentId: 9, runId: 3, stepId: 45, nodeCode: 'DEV' }));
     expect((r as any).task.nodePrompt).toBe('do it');
@@ -73,10 +74,10 @@ describe('runRound', () => {
       await runRound({ ...deps, ...extra });
       return api.post.mock.calls[0][0];
     };
-    expect(await run({ runnerId: 7, model: 'claude-sonnet-4-5' })).toBe('/progress/tasks/11/claim?runnerId=7&model=claude-sonnet-4-5');
+    expect(await run({ runnerId: 7, model: 'claude-sonnet-4-5' })).toBe('/progress/tasks/11/claim?runnerId=7&model=claude-sonnet-4-5&sessionId=rnr7t11');
     expect(await run({ model: 'gpt 5/x' })).toBe('/progress/tasks/11/claim?model=gpt+5%2Fx');
-    expect(await run({ runnerId: 7 })).toBe('/progress/tasks/11/claim?runnerId=7');
-    expect(await run({ runnerId: 7, model: '  ' })).toBe('/progress/tasks/11/claim?runnerId=7');
+    expect(await run({ runnerId: 7 })).toBe('/progress/tasks/11/claim?runnerId=7&sessionId=rnr7t11');
+    expect(await run({ runnerId: 7, model: '  ' })).toBe('/progress/tasks/11/claim?runnerId=7&sessionId=rnr7t11');
   });
 
   it('409 ASSIGNED_TO_OTHER is skipped, never fought over; nothing else -> assigned_elsewhere', async () => {
@@ -169,5 +170,25 @@ describe('runRound', () => {
     store.write(slot);
     expect((await runRound(deps)).kind).toBe('busy');
     expect(store.read()).toEqual(slot);
+  });
+});
+
+describe('prd-0192 runner session (arc-0008 §8.11)', () => {
+  it('TS-79 注册过的 Runner 领取时带 sessionId=rnr<runnerId>t<taskId>，槽位记下会话号', async () => {
+    expect(claimPath(165, 12, 'claude-sonnet-4-6', 'rnr12t165')).toBe('/progress/tasks/165/claim?runnerId=12&model=claude-sonnet-4-6&sessionId=rnr12t165');
+    expect(claimPath(165)).toBe('/progress/tasks/165/claim');
+    const { store, api, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165, status: 'in_progress' }) });
+    const forward = vi.fn(async () => undefined);
+    await runRound({ ...deps, runnerId: 12 }, forward);
+    expect(api.post.mock.calls[0][0]).toContain('sessionId=rnr12t165');
+    expect(store.read()).toMatchObject({ status: 'busy', taskId: 165, sessionId: 'rnr12t165' });
+    expect(forward).toHaveBeenCalledWith(expect.objectContaining({ id: 165, sessionId: 'rnr12t165' }));
+  });
+  it('没注册 Runner（agent next 单用）不带 sessionId（DD7 接管）', async () => {
+    expect(runnerSessionId(undefined, 165)).toBeUndefined();
+    const { store, api, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165 }) });
+    await runRound(deps);
+    expect(api.post.mock.calls[0][0]).toBe('/progress/tasks/165/claim');
+    expect((store.read() as any).sessionId).toBeUndefined();
   });
 });

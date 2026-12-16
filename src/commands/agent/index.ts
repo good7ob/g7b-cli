@@ -59,6 +59,7 @@ import { registerUsageCommands } from './usageCommand';
 import { registerHookCommands } from './hook';
 import { registerHooksCommands } from './hooks';
 import { reportSlotStep, slotHoldsStep } from './slotStep';
+import { createLeaseRenewer } from './leaseRenew';
 import { SessionStateStore } from './hook/sessionState';
 import { describeResolved, resolveTaskRefForSync } from '../pm/task/ref';
 import { session10Of } from '../../services/session';
@@ -360,7 +361,14 @@ export function registerAgentCommands(program: Command) {
       });
       let lastBeatFailure = '';
       let beatKeyRejected = false;
+      // prd-0192 (arc-0008 §8.11): a busy slot's agent-exec lease is renewed every 20 minutes on this heartbeat
+      const renewLease = createLeaseRenewer({ api: apiClient, store, log, client: clientInfo(CLI_VERSION, null) });
       const beat = async () => {
+        try {
+          await renewLease();
+        } catch {
+          /* never stops the heartbeat */
+        }
         const r = await sendBeat(hbRunner);
         beatKeyRejected = !!r.keyRejected;
         if (r.result === 'ok') updateListenStatus(statusDir, { lastBeatAt: new Date().toISOString() });
