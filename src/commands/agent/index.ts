@@ -604,6 +604,10 @@ export function registerAgentCommands(program: Command) {
       } catch (e) {
         if (!stepLine) return failExec('结束执行失败', e, opts.json, !opts.force);
         // the step is reported, which is what counts; the lease expires on its own
+        if (opts.json) {
+          console.log(JSON.stringify({ taskId: t.id, stepReport: stepLine, released: false, error: msgOf(e) }, null, 2));
+          return;
+        }
         console.log(stepLine);
         console.error(`! 步骤已回报，但释放执行占用失败: ${msgOf(e)}（占用到期后自动释放）`);
         return;

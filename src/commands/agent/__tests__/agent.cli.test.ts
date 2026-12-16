@@ -216,6 +216,15 @@ describe('good7ob agent end (slot step)', () => {
     expect(r.stdout).toContain('运行 #3 步骤 #45 已回报完成');
     expect(store.read()).toEqual({ status: 'idle' });
   });
+  it('L1 步骤已回报但释放占用失败：--json 下 stdout 是 JSON（stepReport + released:false），退出 0', async () => {
+    heldStep();
+    const handler = (m: string, url: string) => (url.endsWith('/agent-exec/end') ? bizError(1001, '网络抖了') : ok({ status: 'succeeded' }));
+    const r = await runCli(registerAgentCommands, ['agent', 'end', '11', '--done', '--session', 'sess-1', '--json'], handler);
+    expect(r.exitCode).toBeUndefined();
+    const out = JSON.parse(r.stdout);
+    expect(out).toMatchObject({ taskId: 11, released: false, stepReport: expect.stringContaining('运行 #3 步骤 #45 已回报完成') });
+    expect(out.error).toContain('网络抖了');
+  });
   it('--blocked <原因> 回报 run step fail BLOCKED', async () => {
     heldStep();
     const r = await runCli(registerAgentCommands, ['agent', 'end', '11', '--blocked', '等待 Question #5 答复', '--session', 'sess-1'], ok({ status: 'failed' }));
