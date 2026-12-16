@@ -1163,11 +1163,11 @@ API 端点前缀：`/approvals`（需登录 + 组织成员）。没有"创建审
 
 | 命令 | 说明 |
 |------|------|
-| `prd request-approval <document-id> [--description <text>]` | 提交该文档审批（仅会话所有者）；`--description` ≤2000 字 |
+| `prd request-approval <document-id> [--description <text>] [--task <ref>]` | 提交该文档审批（仅会话所有者）；`--description` ≤2000 字；`--task` 见「平台操作的 `--task`」 |
 | `prd approval-status <document-id>` | 该文档最新一次审批状态（`none｜pending｜approved｜rejected｜cancelled`，仅所有者可查） |
 | `prd approval-document <approval-id>` | 通过审批 id 只读查看 PRD 内容（申请人 / 该组织 owner-admin），显示 `⚠ 这不是最新版本`（当后端返回 `isLatest: false` 时） |
 
-业务错误码：`request-approval` — `1001` 说明超 2000 字、`1002` 文档不存在或不属于你、`1006` 已有待处理审批、`1007` 当前状态不允许（会话已归档 / 非最新版本 / 已锁定 / 有未解决的补充问题 / 会话未关联产品）、`2000` 非组织成员；`approval-document` — `1002` 审批不存在或不是 PRD 审批、`2000` 无权查看。
+业务错误码：`request-approval` — `1001` 说明超 2000 字，或 `--task` 的任务不能关联、`1002` 文档不存在或不属于你、`1006` 已有待处理审批、`1007` 当前状态不允许（会话已归档 / 非最新版本 / 已锁定 / 有未解决的补充问题 / 会话未关联产品）、`2000` 非组织成员；`approval-document` — `1002` 审批不存在或不是 PRD 审批、`2000` 无权查看。
 
 ```bash
 good7ob approval list --mine
@@ -1541,6 +1541,21 @@ prd-0192（arc-0008 / api-0004 §6.6）：AI 会话开工、续期、结束时�
 `agent start / end <task>`：`<task>` 接受内部 id 与显示号（`41-5` / `#41-5`，作用域 `git config good7ob.projectId` → `GOOD7OB_PROJECT_ID` → `pm project use` → 组织，没有作用域时不发请求）；请求体加 `source: SKILL`、`trigger {type: MANUAL_CMD, idSource: EXPLICIT, ref}`、`client`；响应里的 `signal` 打印一行，`IGNORED`（如无编辑权限、非开发席位）退出 1；HTTP 403 `SEAT_PERMISSION_DENIED` 说明是席位问题。
 
 Runner：注册过的 Runner 领取时带 `sessionId=rnr<runnerId>t<taskId>`，槽位记下会话号；转交的子进程有 `GOOD7OB_TASK_ID` 与 `G7B_SESSION_ID`；`agent listen` 在工作槽忙时每 20 分钟随心跳续期一次（`source: SKILL`，失败只记日志）。`setup` 在 MCP 之后把 hooks 装进配置档 work 目录（`--scope project`，`--no-hooks` 跳过，失败只警告）；`whoami` 在未安装时末尾提示一行（`--json` 不提示）。
+
+### 平台操作的 `--task`
+
+`prd import-file`、`prd request-approval`、`design create`、`design submit-review`、`ui version create`、`ui preview add` 可加 `--task <ref>`（可重复，最多 10 个）：操作成功后，平台把这些任务关联到该对象并开始它们。
+
+| 项 | 说明 |
+|---|---|
+| `<ref>` | 纯数字是内部 id；`41-5` / `#41-5` 是显示号，先经 `GET /progress/tasks/by-no` 换成 id（作用域同 `agent start`），并在 stderr 打印换到的任务。格式错、超过 10 个、查不到时，不执行操作，退出 1 |
+| 请求 | JSON 体加 `taskIds: [165, 166]`；`ui preview add` 是表单字段 `taskIds=165,166`。不带 `--task` 时请求不变 |
+| 服务端校验 | 任务须属于同一项目，且在对象所属的组织和产品里，否则整个操作返回 1001，什么都不写 |
+| 关联方式 | `ui version create` 会**替换**该页面已关联的任务（只限你看得到的）；其余五个命令是追加 |
+| 结果 | 逐个打印到 stderr：`✓` 已开始 / 已在进行中 / 已续期；`⚠` 其他情况和原因。stdout（含 `--json`）和退出码不变 |
+| AI 员工 | 产品范围外的任务按「不存在或无权编辑」处理；没有写任务的能力时报无编辑权限，也不关联 |
+| 没有结果的任务 | 不当作已开始。一个结果都没有：提示不能确认，可能是服务器还不支持 `--task`（会直接忽略），也可能是任务此前已关联、且已完成或已取消。别的任务有结果：服务器支持 `--task`，通常是后一种原因 |
+| 不带 `--task` | 对象此前关联的任务也会被这次操作开始；服务端有返回时同样打印到 stderr |
 
 ## worktree — 本机 worktree 占用登记
 

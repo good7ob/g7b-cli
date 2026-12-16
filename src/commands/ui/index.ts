@@ -1,6 +1,7 @@
 import { Command } from 'commander';
 import apiClient from '../../services/ApiClient';
 import { InputError, emit, fail, parseId } from '../../utils/cliHelpers';
+import { TASK_OPTION, collectTask, printTaskSync, resolveTasks, taskIdsBody } from '../pm/task/taskOption';
 import {
   appScope, buildAppBody, buildFlowBody, buildNodeBody, buildScreenBody, buildVersionBody, planPreview, planScreenshots,
 } from './input';
@@ -143,12 +144,16 @@ function registerVersionCommands(ui: Command): void {
         emit(o.json, rows, () => renderVersions(rows));
       } catch (e) { fail('获取版本失败', e); }
     });
-  withVersionFlags(version.command('create <screenId>').description('Create a version; --type and --label required'))
+  withVersionFlags(version.command('create <screenId>').description('Create a version; --type and --label required')
+    .option(TASK_OPTION[0], `${TASK_OPTION[1]}。会替换该页面已关联的任务`, collectTask, []))
     .action(async (screenId, o) => {
       try {
         const body = buildVersionBody({ ...o, active: activeFlag(o) });
-        const created = await apiClient.post(`${BASE}/screens/${parseId(screenId, 'screenId')}/versions`, body);
+        const path = `${BASE}/screens/${parseId(screenId, 'screenId')}/versions`;
+        const tasks = await resolveTasks(o.task);
+        const { data: created, taskSync } = await apiClient.postEnvelope(path, { ...body, ...taskIdsBody(tasks) });
         emit(o.json, created, () => `✓ 版本已创建: ${fmtId(created)} ${o.label}${o.active ? '（已设为当前激活）' : ''}`);
+        printTaskSync(taskSync, tasks);
       } catch (e) { fail('创建版本失败', e); }
     });
   withVersionFlags(version.command('update <versionId>').description('Update a version; unspecified fields keep their value')
@@ -241,13 +246,16 @@ function registerPreviewCommands(ui: Command): void {
     .requiredOption('--file <path>', 'html|htm|svg|png|zip, <=10MB')
     .option('--screen <id>', 'Link to a UI design screen (same org)').option('--product <id>', 'Product id')
     .option('--description <text>', 'Description (max 1000)').option('--note <text>', 'Version note (max 500)')
-    .option('--thumbnail <png>', 'Thumbnail PNG (<=5MB) for html/zip').option(...J)
+    .option('--thumbnail <png>', 'Thumbnail PNG (<=5MB) for html/zip').option(...TASK_OPTION, collectTask, []).option(...J)
     .action(async (o) => {
       try {
         const plan = planPreview(o);
         const extra = plan.thumbnail ? { thumbnail: plan.thumbnail } : undefined;
-        const created = await apiClient.uploadFiles(PREVIEWS, [plan.file], 'file', plan.fields, extra);
+        const tasks = await resolveTasks(o.task);
+        const fields = tasks.length ? { ...plan.fields, taskIds: tasks.map((t) => t.id).join(',') } : plan.fields;
+        const { data: created, taskSync } = await apiClient.uploadFilesEnvelope(PREVIEWS, [plan.file], 'file', fields, extra);
         emit(o.json, created, () => `✓ 设计稿预览已创建: ${fmtId(created?.preview ?? created)}`);
+        printTaskSync(taskSync, tasks);
       } catch (e) { fail('上传设计稿预览失败', e); }
     });
 }

@@ -3,6 +3,7 @@ import apiClient from '../../services/ApiClient';
 import { checkMaxLength, emit, fail, fmtDateTime, parseId } from '../../utils/cliHelpers';
 import { extractRecords } from '../../utils/extractRecords';
 import { currentProjectId } from '../../utils/resolveProjectId';
+import { TASK_OPTION, collectTask, printTaskSync, resolveTasks, taskIdsBody } from '../pm/task/taskOption';
 import { registerImportStructureCommand, registerSyncStructureCommand } from './importStructure';
 import { registerImportFileCommand } from './importFile';
 import { registerLibraryCommands } from './library';
@@ -483,6 +484,7 @@ export function registerPrdCommands(program: Command) {
     .command('request-approval <document-id>')
     .description('Submit a PRD document for approval (session owner only)')
     .option('--description <text>', 'Note for the approver (max 2000 chars)')
+    .option(...TASK_OPTION, collectTask, [])
     .option('--json', 'Output as JSON')
     .action(async (documentId, o) => {
       try {
@@ -490,12 +492,15 @@ export function registerPrdCommands(program: Command) {
         const description = o.description !== undefined
           ? checkMaxLength(o.description, 2000, '--description')
           : undefined;
-        const body = description === undefined ? {} : { description };
-        const approval = await apiClient.post(`/forge/prd/${id}/request-approval`, body);
+        const tasks = await resolveTasks(o.task);
+        const body = { ...(description === undefined ? {} : { description }), ...taskIdsBody(tasks) };
+        const { data: approval, taskSync } = await apiClient.postEnvelope(`/forge/prd/${id}/request-approval`, body);
         emit(o.json, approval, () => `✓ 文档 #${id} 已提交审批` +
           (approval?.id ? `，审批 #${approval.id}（good7ob approval get ${approval.id}）` : ''));
+        printTaskSync(taskSync, tasks);
       } catch (error) {
-        fail('提交 PRD 审批失败', error, PRD_APPROVAL_ERROR_CODES);
+        // with --task a 1001 is about the tasks (the note's length was checked above): keep the server's text
+        fail('提交 PRD 审批失败', error, o.task.length ? { ...PRD_APPROVAL_ERROR_CODES, 1001: '参数不合法' } : PRD_APPROVAL_ERROR_CODES);
       }
     });
 
