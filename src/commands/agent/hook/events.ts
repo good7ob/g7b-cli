@@ -221,8 +221,9 @@ export async function onSessionStart(i: SessionStartInput, d: HookDeps): Promise
   let rulesErr: unknown;
   const rules = await loadRules(d.http, d.budget, d.rulesFile, d.now(), (e) => (rulesErr = e));
   const notice = versionNotice(rules, d.cliVersion, installedSkillVersion(cwd, d.home), d.upgrade);
-  // a budget used up before the rules could be asked counts as a failure in the log (TS-42)
-  const err = o.err ?? ((rulesErr as any)?.kind === 'exhausted' ? 'budget exhausted' : undefined);
+  // TS-42: a rules request that failed (budget used up, platform unreachable) is a failure line in the log,
+  // unless the signal already logged its own error; it never reaches the session
+  const err = o.err ?? (rulesErr == null ? undefined : (rulesErr as any)?.kind === 'exhausted' ? 'budget exhausted' : `rules ${errText(rulesErr)}`);
   return { ...o, additionalContext: join(o.additionalContext, notice), ...(err ? { err } : {}) };
 }
 

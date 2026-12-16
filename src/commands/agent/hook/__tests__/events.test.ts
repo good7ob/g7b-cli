@@ -259,6 +259,13 @@ describe('onSessionStart', () => {
     expect(o).toMatchObject({ taskId: 123, outcome: 'ADVANCED', err: 'budget exhausted' });
     expect(o.additionalContext).toContain('已开始 #9-2');
   });
+  it('M2 / TS-42 没识别到任务、rules 也拉不到（平台不可达）：日志记 rules 失败，不注入', async () => {
+    const d = fakeDeps({ branch: 'main' });
+    d.http.get.mockRejectedValue(new HookHttpError('timeout', 'timeout'));
+    const o = await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(o.err).toBe('rules timeout');
+    expect(o.additionalContext).toBeUndefined();
+  });
   it('已占用（resume / compact）：续期，不重新识别', async () => {
     const d = fakeDeps({ branch: 'feat/83-x' });
     d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
