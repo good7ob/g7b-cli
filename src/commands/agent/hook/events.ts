@@ -203,7 +203,10 @@ export async function onSessionStart(i: SessionStartInput, d: HookDeps): Promise
     d.store.remove(sid);
     held = undefined;
   }
-  if (!held && linkState(d.scope, d.env, d.gitProjectId(cwd)) === 'unlinked') return unlinked(cwd, d);
+  // N9: one `git config` per event, and only when needed (a held session that renews never asks)
+  let project: { id: number | undefined } | undefined;
+  const gitProjectOnce = () => (project ??= { id: d.gitProjectId(cwd) }).id;
+  if (!held && linkState(d.scope, d.env, gitProjectOnce()) === 'unlinked') return unlinked(cwd, d);
 
   let o: HookOutcome | undefined;
   if (held) {
@@ -211,10 +214,10 @@ export async function onSessionStart(i: SessionStartInput, d: HookDeps): Promise
     const r = await renew(held, sid, cwd, 'SessionStart', d);
     if (!r.dropped) o = r;
     // the held task is gone: from here on this is an unheld session, so the link gate applies again
-    else if (linkState(d.scope, d.env, d.gitProjectId(cwd)) === 'unlinked') return unlinked(cwd, d);
+    else if (linkState(d.scope, d.env, gitProjectOnce()) === 'unlinked') return unlinked(cwd, d);
   }
   if (!o) {
-    const gitProject = d.gitProjectId(cwd);
+    const gitProject = gitProjectOnce();
     const branch = d.gitBranch(cwd);
     const pick = pickTaskRef([refsFromEnv(d.env.GOOD7OB_TASK_ID), refsFromBranch(branch)]);
     if (pick.status === 'none') o = {};

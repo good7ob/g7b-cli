@@ -115,9 +115,10 @@ async function resolveExecTask(ref: string): Promise<{ id: number; ref: string; 
 }
 
 // the rules version a SKILL call follows is the installed skill's (project first, then user), as in the hook
+const skillClient = () => clientInfo(CLI_VERSION, installedSkillVersion(process.cwd(), os.homedir()));
 const skillExtra = (ref: string): SignalExtra => ({
   trigger: { type: 'MANUAL_CMD', idSource: 'EXPLICIT', ref },
-  client: clientInfo(CLI_VERSION, installedSkillVersion(process.cwd(), os.homedir())),
+  client: skillClient(),
 });
 
 /** signal.outcome IGNORED (e.g. NO_PERMISSION / SEAT): the call went through but nothing changed → exit 1. */
@@ -387,7 +388,13 @@ export function registerAgentCommands(program: Command) {
       let lastBeatFailure = '';
       let beatKeyRejected = false;
       // prd-0192 (arc-0008 §8.11): a busy slot's agent-exec lease is renewed every 20 minutes on this heartbeat
-      const renewLease = createLeaseRenewer({ api: apiClient, store, log, client: clientInfo(CLI_VERSION, null), alive: children.alive });
+      const renewLease = createLeaseRenewer({
+        api: apiClient, store, log, alive: children.alive,
+        // read on each renewal: the skill may be upgraded while listen runs
+        get client() {
+          return skillClient();
+        },
+      });
       const beat = async () => {
         // not awaited: a slow renewal (≤ 3 s, never two at once) must not hold up the heartbeat
         void renewLease().catch(() => undefined);
@@ -570,6 +577,7 @@ export function registerAgentCommands(program: Command) {
       let sessionId: string;
       let t: { id: number; ref: string; displayNo: string | null };
       try {
+        apiClient.explainsSeatErrors();
         sessionId = requireSessionId(opts.session);
         const estimate = parseEstimate(opts.estimate);
         t = await resolveExecTask(task);
@@ -596,6 +604,7 @@ export function registerAgentCommands(program: Command) {
       let outcome: ReturnType<typeof parseOutcome>;
       let t: { id: number; ref: string; displayNo: string | null };
       try {
+        apiClient.explainsSeatErrors();
         sessionId = resolveSessionId(opts.session);
         outcome = parseOutcome(opts);
         t = await resolveExecTask(task);

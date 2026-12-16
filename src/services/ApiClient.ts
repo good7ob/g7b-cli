@@ -63,6 +63,8 @@ export class ApiClient {
   private baseURL: string;
   private apiKey: string;
   private infraOrgId: number | undefined;
+  /** See explainsSeatErrors. */
+  private seatErrorsExplained = false;
 
   constructor() {
     // The URL is the install's own (prod for a release, dev-env.json for a dev clone, see flavor.ts), never configurable.
@@ -112,8 +114,9 @@ export class ApiClient {
         if (error.response?.status === 401) {
           console.error('Authentication failed. Please check your API key.');
         } else if (error.response?.status === 403) {
-          // a seat refusal is explained by the command itself (agent start / end): say it once, not twice
-          if (error.response?.data?.code !== 'SEAT_PERMISSION_DENIED') console.error('Permission denied.');
+          // a seat refusal a command explains itself (agent start / end) is said once, not twice
+          const explained = this.seatErrorsExplained && error.response?.data?.code === 'SEAT_PERMISSION_DENIED';
+          if (!explained) console.error('Permission denied.');
         } else if (error.response?.status === 404) {
           console.error('Resource not found.');
         } else if (error.message === 'Network Error') {
@@ -122,6 +125,14 @@ export class ApiClient {
         return Promise.reject(error);
       }
     );
+  }
+
+  /**
+   * Declared by a command that prints its own text for SEAT_PERMISSION_DENIED (agent start / end), for the rest of
+   * this process: the interceptor then leaves that 403 to it. Every other command keeps the generic line.
+   */
+  explainsSeatErrors(): void {
+    this.seatErrorsExplained = true;
   }
 
   /** Send a header with every later request of this process (the file commands mark themselves as the CLI). */

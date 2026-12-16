@@ -8,6 +8,7 @@ import { fmtSeconds, resolveSessionId } from '../exec';
 import { InputError } from '../../../utils/cliHelpers';
 import { CLI_VERSION } from '../../../services/version';
 import { SessionStateStore } from '../hook/sessionState';
+import apiClient from '../../../services/ApiClient';
 
 // agent start / end write <dataDir>/task-sync/sessions and read the work slot: keep them in a temp home
 vi.mock('os', async () => {
@@ -276,6 +277,13 @@ describe('prd-0192: agent start / end with display numbers, source SKILL and the
     expect(r.http.get).not.toHaveBeenCalled();
     expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/2857/agent-exec/start', expect.objectContaining({ sessionId: SID, source: 'SKILL' }));
     expect(sessions().read('aaaaaaaaaa')?.taskId).toBe(2857);
+  });
+  it('N9 agent start / end 声明自己解释席位错误（ApiClient 不再打 Permission denied.）', async () => {
+    const declared = vi.spyOn(apiClient, 'explainsSeatErrors');
+    await runCli(registerAgentCommands, ['agent', 'start', '2857', '--session', SID], ok(started));
+    await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID], ok({ taskId: 2857, endReason: 'END' }));
+    expect(declared).toHaveBeenCalledTimes(2);
+    declared.mockRestore();
   });
   it('Team 套餐非开发席位：HTTP 403 SEAT_PERMISSION_DENIED → 清楚说明，退出 1（12-15 决定）', async () => {
     const r = await runCli(registerAgentCommands, ['agent', 'start', '2857', '--session', SID], httpError(403, { code: 'SEAT_PERMISSION_DENIED', msg: '席位不允许' }));

@@ -143,6 +143,25 @@ describe('leaseRenew', () => {
       expect(t.alive).not.toHaveBeenCalled();
       expect(t.log.mock.calls[0][0]).toContain('子进程');
     });
+    it('N9 续期的 client 每次现读（listen 运行期间 skill 升级后 rulesVersion 跟着变）', async () => {
+      let now = T0;
+      const store = new AgentStateStore(dir);
+      store.write({ ...busyState({ id: 165 } as any, now, 600), sessionId: 'rc_4l' });
+      let rulesVersion: number | null = null;
+      const api = { post: vi.fn().mockResolvedValue({ signal: { outcome: 'RENEWED' } }) };
+      const renew = createLeaseRenewer({
+        api, store, log: vi.fn(), now: () => now, sessions: new SessionStateStore(path.join(dir, 's2')),
+        get client() {
+          return { cliVersion: '0.6.0', rulesVersion };
+        },
+      });
+      now += 21 * 60_000;
+      await renew();
+      rulesVersion = 3;
+      now += 21 * 60_000;
+      await renew();
+      expect(api.post.mock.calls.map((c) => (c[1] as any).client.rulesVersion)).toEqual([null, 3]);
+    });
     it('N8 childTracker：本进程转交的按 exit 事件判断；不认识的 pid（listen 重启后）才查进程', () => {
       const probe = vi.fn(() => true);
       const c = createChildTracker(probe);

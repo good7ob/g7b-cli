@@ -245,6 +245,16 @@ describe('onSessionStart', () => {
     expect(order).toEqual(['git', 'start', 'rules']);
     expect(d.http.get).toHaveBeenCalledWith('/progress/task-sync/rules', {}, d.budget, 700);
   });
+  it('N9 gitProjectId 一次 session-start 只算一次（续期被拒、重新识别的路径也是）', async () => {
+    const d = fakeDeps({ branch: 'fix/123-typo' });
+    d.gitProjectId = vi.fn(() => 1);
+    d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
+    d.http.post.mockImplementation(async (url: string) =>
+      url.includes('/165/') ? { signal: { taskId: 165, source: 'HOOK', kind: 'RENEW', outcome: 'IGNORED', reason: 'NOT_HELD' } } : { signal: { taskId: 123, source: 'HOOK', outcome: 'ADVANCED' } });
+    const o = await onSessionStart({ session_id: 's1', cwd: '/r' }, d);
+    expect(o).toMatchObject({ taskId: 123, outcome: 'ADVANCED' });
+    expect(d.gitProjectId).toHaveBeenCalledTimes(1);
+  });
   it('M2 已占用：先续期，再拉 rules', async () => {
     const d = fakeDeps({ branch: 'main' });
     d.store.write('s1', { taskId: 165, displayNo: '41-5', startedAt: 'a', renewedAt: 'a' });
