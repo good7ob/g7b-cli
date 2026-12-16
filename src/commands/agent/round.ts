@@ -23,6 +23,11 @@ export interface RoundDeps {
   runnerId?: number;
   /** Model id the runner will use, sent as `&model=` on claim (backend model policy); omitted when unset. */
   model?: string;
+  /**
+   * prd-0192: only listen / the Runner opens an agent-exec session with its claim (`&sessionId=`).
+   * A lone `agent next` claims without one, the hook's DD7 takeover owns that session.
+   */
+  leaseSession?: boolean;
   now?: () => number;
   log?: (msg: string) => void;
 }
@@ -120,7 +125,7 @@ export async function reconcile(deps: RoundDeps): Promise<AgentState> {
  * against the assignment, a 409 `ASSIGNED_TO_OTHER` means it is another runner's and is skipped, never fought over.
  */
 async function claimNext(deps: RoundDeps): Promise<{ task: any | null; refused: number[] }> {
-  const { api, cfg, runnerId, model } = deps;
+  const { api, cfg, runnerId, model, leaseSession } = deps;
   const log = deps.log ?? (() => undefined);
   const params: Record<string, any> = {};
   if (cfg.projectId) params.projectId = cfg.projectId;
@@ -129,7 +134,7 @@ async function claimNext(deps: RoundDeps): Promise<{ task: any | null; refused: 
   const refused: number[] = [];
   for (const item of queue) {
     try {
-      const sessionId = runnerSessionId(runnerId, item.id);
+      const sessionId = leaseSession ? runnerSessionId(runnerId, item.id) : undefined;
       const claimed = await api.post(claimPath(item.id, runnerId, model, sessionId));
       // The claim answer is the bare task; keep the queue item's assignment / node brief next to it.
       return { task: { ...item, ...(claimed || {}), ...(sessionId ? { sessionId } : {}) }, refused };

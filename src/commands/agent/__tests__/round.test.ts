@@ -62,7 +62,7 @@ describe('runRound', () => {
     const r = await runRound({ ...deps, runnerId: 7 }, forward);
     expect(r.kind).toBe('claimed');
     expect(api.get).toHaveBeenCalledWith('/progress/agent-tasks', { runnerId: 7 });
-    expect(api.post).toHaveBeenCalledWith('/progress/tasks/11/claim?runnerId=7&sessionId=r7tb');
+    expect(api.post).toHaveBeenCalledWith('/progress/tasks/11/claim?runnerId=7');
     expect(store.read()).toMatchObject({ status: 'busy', taskId: 11, assignmentId: 9, runId: 3, stepId: 45, nodeCode: 'DEV' });
     expect(forward).toHaveBeenCalledWith(expect.objectContaining({ id: 11, assignmentId: 9, runId: 3, stepId: 45, nodeCode: 'DEV' }));
     expect((r as any).task.nodePrompt).toBe('do it');
@@ -74,10 +74,11 @@ describe('runRound', () => {
       await runRound({ ...deps, ...extra });
       return api.post.mock.calls[0][0];
     };
-    expect(await run({ runnerId: 7, model: 'claude-sonnet-4-5' })).toBe('/progress/tasks/11/claim?runnerId=7&model=claude-sonnet-4-5&sessionId=r7tb');
+    expect(await run({ runnerId: 7, model: 'claude-sonnet-4-5' })).toBe('/progress/tasks/11/claim?runnerId=7&model=claude-sonnet-4-5');
     expect(await run({ model: 'gpt 5/x' })).toBe('/progress/tasks/11/claim?model=gpt+5%2Fx');
-    expect(await run({ runnerId: 7 })).toBe('/progress/tasks/11/claim?runnerId=7&sessionId=r7tb');
-    expect(await run({ runnerId: 7, model: '  ' })).toBe('/progress/tasks/11/claim?runnerId=7&sessionId=r7tb');
+    expect(await run({ runnerId: 7 })).toBe('/progress/tasks/11/claim?runnerId=7');
+    expect(await run({ runnerId: 7, leaseSession: true })).toBe('/progress/tasks/11/claim?runnerId=7&sessionId=r7tb');
+    expect(await run({ runnerId: 7, model: '  ' })).toBe('/progress/tasks/11/claim?runnerId=7');
   });
 
   it('409 ASSIGNED_TO_OTHER is skipped, never fought over; nothing else -> assigned_elsewhere', async () => {
@@ -179,10 +180,16 @@ describe('prd-0192 runner session (arc-0008 §8.11)', () => {
     expect(claimPath(165)).toBe('/progress/tasks/165/claim');
     const { store, api, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165, status: 'in_progress' }) });
     const forward = vi.fn(async () => undefined);
-    await runRound({ ...deps, runnerId: 12 }, forward);
+    await runRound({ ...deps, runnerId: 12, leaseSession: true }, forward);
     expect(api.post.mock.calls[0][0]).toContain('sessionId=rct4l');
     expect(store.read()).toMatchObject({ status: 'busy', taskId: 165, sessionId: 'rct4l' });
     expect(forward).toHaveBeenCalledWith(expect.objectContaining({ id: 165, sessionId: 'rct4l' }));
+  });
+  it('M6 注册过的 Runner 但单独运行 agent next（没有 leaseSession）：不带 sessionId，槽里也不记', async () => {
+    const { store, api, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165 }) });
+    await runRound({ ...deps, runnerId: 12 });
+    expect(api.post.mock.calls[0][0]).toBe('/progress/tasks/165/claim?runnerId=12');
+    expect((store.read() as any).sessionId).toBeUndefined();
   });
   it('没注册 Runner（agent next 单用）不带 sessionId（DD7 接管）', async () => {
     expect(runnerSessionId(undefined, 165)).toBeUndefined();
@@ -196,7 +203,7 @@ describe('prd-0192 runner session (arc-0008 §8.11)', () => {
 describe('M4 转交给命令时把子进程 pid 记进工作槽', () => {
   it('forward 返回 pid → 槽里有 childPid；返回 undefined（webhook / 命令已退出）不写', async () => {
     const { store, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165 }) });
-    await runRound({ ...deps, runnerId: 12 }, async () => 4242);
+    await runRound({ ...deps, runnerId: 12, leaseSession: true }, async () => 4242);
     expect(store.read()).toMatchObject({ status: 'busy', taskId: 165, childPid: 4242 });
     const b = setup({ get: async () => [{ id: 166 }], post: async () => ({ id: 166 }) });
     await runRound({ ...b.deps, runnerId: 12 }, async () => undefined);

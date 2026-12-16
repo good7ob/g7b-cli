@@ -170,8 +170,15 @@ export function resolveModel(flag: string | undefined, cfg: AgentConfig, env: No
   return undefined;
 }
 
-function deps(cfg: AgentConfig, store: AgentStateStore, log: (m: string) => void, runnerId?: number, model?: string): RoundDeps {
-  return { api: apiClient, store, cfg, log, runnerId, model };
+function deps(
+  cfg: AgentConfig,
+  store: AgentStateStore,
+  log: (m: string) => void,
+  runnerId?: number,
+  model?: string,
+  leaseSession = false,
+): RoundDeps {
+  return { api: apiClient, store, cfg, log, runnerId, model, leaseSession };
 }
 
 function describeSlot(state: AgentState, nowMs = Date.now()): string {
@@ -388,7 +395,7 @@ export function registerAgentCommands(program: Command) {
 
       // 3. poll → claim (assigned first) → forward
       const model = resolveModel(opts.model, cfg);
-      const d = deps(cfg, store, log, reg.runnerId, model);
+      const d = deps(cfg, store, log, reg.runnerId, model, true);
       log(`开始监听 AI 任务队列（间隔 ${cfg.intervalSeconds}s，转交: ${url ? `webhook ${url}` : 'command'}${cfg.projectId ? `，项目 ${cfg.projectId}` : ''}，runnerId ${reg.runnerId}，模型 ${model ?? '未上报'}）`);
       let lastKind = '';
       while (!stopping) {

@@ -57,7 +57,7 @@ describe('good7ob agent next (registered runner)', () => {
     const r = await runCli(registerAgentCommands, ['agent', 'next'], (m) => (m === 'get' ? ok([assigned]) : ok({ id: 11, status: 'in_progress' })));
     expect(r.exitCode).toBeUndefined();
     expect(r.http.get).toHaveBeenCalledWith('/progress/agent-tasks', expect.objectContaining({ params: { runnerId: 12 } }));
-    expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/11/claim?runnerId=12&sessionId=rctb', undefined);
+    expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/11/claim?runnerId=12', undefined);   // M6: agent next never opens a runner session
     expect(r.stdout).toContain('分配 #9  运行 #3  步骤 #45  节点 DEV（岗位 DEV）');
     expect(r.stdout).toContain('节点提示: 实现并提交 PR');
     expect(r.stdout).toContain('分配: #9  运行: #3  步骤: #45  节点: DEV');
@@ -128,11 +128,11 @@ describe('good7ob agent listen --once', () => {
       process.env.GOOD7OB_RUNNER_MODEL = 'env-model';
       new AgentStateStore(path.join(tmpHome, '.good7ob')).write({ status: 'idle' } as any);
       const b = await runCli(registerAgentCommands, ['agent', 'next'], handler);
-      expect(claimUrl(b)).toBe('/progress/tasks/11/claim?runnerId=12&model=env-model&sessionId=rctb');
+      expect(claimUrl(b)).toBe('/progress/tasks/11/claim?runnerId=12&model=env-model'); // M6: agent next, no session
       delete process.env.GOOD7OB_RUNNER_MODEL;
       new AgentStateStore(path.join(tmpHome, '.good7ob')).write({ status: 'idle' } as any);
       const c = await runCli(registerAgentCommands, ['agent', 'next'], handler);
-      expect(claimUrl(c)).toBe('/progress/tasks/11/claim?runnerId=12&model=cfg-model&sessionId=rctb');
+      expect(claimUrl(c)).toBe('/progress/tasks/11/claim?runnerId=12&model=cfg-model');
     } finally {
       delete process.env.GOOD7OB_RUNNER_MODEL;
     }
