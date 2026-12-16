@@ -507,6 +507,21 @@ describe('--git-template', () => {
     expect(fs.existsSync(path.join(home, '.good7ob/git-template'))).toBe(false);
     expect(untpl().action).toBe('absent');
   });
+  it('新仓库照样有 git 默认的 info/exclude；卸载一并删掉，改过的留着', () => {
+    const exclude = path.join(home, '.good7ob/git-template/info/exclude');
+    const gitDefault = text(path.join(repo, '.git/info/exclude'));
+    tpl();
+    const fresh = path.join(root, 'fresh');
+    execFileSync('git', ['init', '-q', fresh]);
+    expect(text(path.join(fresh, '.git/info/exclude'))).toBe(gitDefault);
+    untpl();
+    expect(fs.existsSync(path.join(home, '.good7ob/git-template'))).toBe(false);
+    tpl();
+    fs.appendFileSync(exclude, '*.local\n');
+    expect(tpl().action).toBe('unchanged');
+    untpl();
+    expect(text(exclude)).toBe(`${gitDefault}*.local\n`);
+  });
   it.each([
     ['普通', '[user]\n\tname = t\n'],
     ['没有末尾换行', '[user]\n\tname = t'],

@@ -51,7 +51,7 @@ export function describePart(r: PartResult): string {
   return `${PART_TEXT[r.part] ?? r.part}  ${ACTION_TEXT[r.action]}  ${r.path}${note}${version}`;
 }
 
-const toJson = (rows: PartResult[]) => rows.map((r) => ({ part: r.part, path: r.path, action: r.action, version: r.version }));
+const toJson = (rows: PartResult[]) => rows.map(({ part, path, action, version, note, snippet }) => ({ part, path, action, version, note, snippet }));
 
 /** rulesVersion of the platform as shown by status, quietly (no ApiClient: it prints and exits on 401 / 426). */
 async function platformRulesText(): Promise<string> {
@@ -81,7 +81,7 @@ export function registerHooksCommands(agent: Command, deps: () => HooksDeps = re
       .option('--project <id>', 'Link this repository to a platform project (git config --local good7ob.projectId; default: the `pm project use` project)')
       .option('--cli <name>', 'Command name the hooks run (default good7ob; a dev install uses its own, e.g. good7ob-dev)', 'good7ob')
       .option('--dry-run', 'Only show what would change')
-      .option('--json', 'Output as JSON: [{part, path, action, version}]');
+      .option('--json', 'Output as JSON: [{part, path, action, version, note, snippet}]');
 
   const run = (kind: 'install' | 'uninstall') => (opts: any) => {
     let rows: PartResult[];
@@ -116,7 +116,7 @@ export function registerHooksCommands(agent: Command, deps: () => HooksDeps = re
     .description('Show each part (installed / absent / outdated), the CLI version and the platform rulesVersion')
     .option('--scope <scope>', 'user or project', 'user')
     .option('--cli <name>', 'Command name the hooks run', 'good7ob')
-    .option('--json', 'Output as JSON: [{part, path, action, version}]')
+    .option('--json', 'Output as JSON: [{part, path, action, version, note, snippet}]')
     .action(async (opts) => {
       let rows: PartResult[];
       try {

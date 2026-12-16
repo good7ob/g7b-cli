@@ -36,7 +36,7 @@ afterEach(() => {
 });
 
 describe('good7ob agent hooks', () => {
-  it('install 每个部件一行中文动作；--json 为 [{part,path,action,version}]', async () => {
+  it('install 每个部件一行中文动作；--json 为 [{part,path,action,version,note,snippet}]', async () => {
     const r = await runCli(registerAgentCommands, ['agent', 'hooks', 'install', '--json']);
     expect(r.exitCode).toBeUndefined();
     const rows = JSON.parse(r.stdout);
@@ -118,5 +118,9 @@ describe('good7ob agent hooks', () => {
     expect(h.exitCode).toBeUndefined();
     expect(h.stdout).toMatch(/git pre-push  跳过  /);
     expect(h.stdout.split('\n')).toEqual(expect.arrayContaining(manualSnippet('good7ob').trim().split('\n')));
+    for (const a of [[...args, '--json'], ['agent', 'hooks', 'status', '--json']]) {
+      const row = JSON.parse((await runCli(registerAgentCommands, a)).stdout).find((x: any) => x.part === 'git');
+      expect(row).toMatchObject({ action: 'skipped', note: expect.stringContaining('core.hooksPath'), snippet: manualSnippet('good7ob') });
+    }
   });
 });

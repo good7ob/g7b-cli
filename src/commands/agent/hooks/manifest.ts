@@ -39,6 +39,8 @@ export interface InstallManifest {
    * value written (uninstall restores only while the mapping still has it, N7)
    */
   projectMap?: Record<string, { prev: string | null; wrote?: string }>;
+  /** sha256 of the info/exclude put into the git template (git's default one) */
+  templateExclude?: string;
   /** the global git config before --git-template wrote init.templateDir (null = no file); no text, it may hold tokens */
   gitConfig?: { file: string; size: number | null; sha256: string | null };
 }
@@ -85,6 +87,7 @@ export class ManifestStore {
       if (obj(v.original)) m.original = obj(v.original);
       if (obj(v.keptEvents)) m.keptEvents = obj(v.keptEvents);
       if (obj(v.projectMap)) m.projectMap = obj(v.projectMap);
+      if (typeof v.templateExclude === 'string') m.templateExclude = v.templateExclude;
       if (typeof v.gitConfig?.file === 'string') m.gitConfig = v.gitConfig;
       return m;
     } catch {

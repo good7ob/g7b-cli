@@ -14,6 +14,7 @@
 
 import { createHash } from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { Advice, PRE_COMMIT_LINE, adviceFor, dependsOnItsName } from './foreignHook';
 import type { HooksDeps, HooksOptions, PartResult } from './install';
@@ -346,6 +347,39 @@ function restoreConfigBytes(m: InstallManifest): void {
   delete m.gitConfig;
 }
 
+const excludeOf = (home: string) => path.join(templateDir(home), 'info', 'exclude');
+
+/**
+ * The `info/exclude` git's own template gives a new repository; with init.templateDir git uses ours alone, and tools
+ * that append to the file expect it to be there. Read from a throwaway repository, as each git build has its own place.
+ */
+function defaultExclude(o: HooksOptions, d: HooksDeps): Buffer | null {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'g7b-git-template-'));
+  try {
+    d.git(['init', '-q', tmp], tmp, { HOME: o.home, GIT_CONFIG_GLOBAL: os.devNull, GIT_TEMPLATE_DIR: undefined, GIT_DIR: undefined, GIT_WORK_TREE: undefined });
+    return readBytes(path.join(tmp, '.git', 'info', 'exclude'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/** Nothing in a template without one matters enough to fail the install. */
+function placeExclude(o: HooksOptions, d: HooksDeps, m: InstallManifest): void {
+  const file = excludeOf(o.home);
+  const bytes = exists(file) ? null : defaultExclude(o, d);
+  if (!bytes) return;
+  ensureDir(path.dirname(file), m);
+  fs.writeFileSync(file, bytes);
+  m.templateExclude = sha256(bytes);
+}
+
+/** Only while it is as we wrote it, or (manifest lost) as git would. */
+function dropExclude(o: HooksOptions, d: HooksDeps, m: InstallManifest): void {
+  const bytes = readBytes(excludeOf(o.home));
+  if (bytes && (sha256(bytes) === m.templateExclude || defaultExclude(o, d)?.equals(bytes))) fs.rmSync(excludeOf(o.home));
+  delete m.templateExclude;
+}
+
 export function installGitTemplate(o: HooksOptions, d: HooksDeps, m: InstallManifest): PartResult {
   const dir = templateDir(o.home);
   const file = path.join(dir, 'hooks', HOOK);
@@ -361,6 +395,7 @@ export function installGitTemplate(o: HooksOptions, d: HooksDeps, m: InstallMani
     if (same && conf) return { part: 'git-template', path: file, action: 'unchanged', version: VERSION };
     if (!o.dryRun) {
       if (!same) placeScript(file, script, m);
+      placeExclude(o, d, m);
       if (!conf) setTemplateConfig(o, d, m);
     }
     return { part: 'git-template', path: file, action: cur.owner === 'ours' ? 'updated' : 'installed', version: VERSION };
@@ -385,11 +420,12 @@ export function uninstallGitTemplate(o: HooksOptions, d: HooksDeps, m: InstallMa
         restoreConfigBytes(m);
       } else delete m.gitConfig;
       dropScript(file);
-      for (const p of [path.dirname(file), dir]) {
+      dropExclude(o, d, m);
+      for (const p of [path.dirname(file), path.dirname(excludeOf(o.home)), dir]) {
         try {
           fs.rmdirSync(p); // only when empty
         } catch {
-          break;
+          /* something of the person's is in there, or it is gone */
         }
       }
     }
