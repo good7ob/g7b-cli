@@ -23,12 +23,33 @@ afterEach(() => vi.restoreAllMocks());
 
 describe('ui version create --task', () => {
   const args = ['version', 'create', '9', '--type', 'current', '--label', 'v2'];
+  /** Task 165 can be read, every other one cannot; the create answers `created`. */
+  const server = (created: Envelope): Responder => (method, url) =>
+    method === 'post' ? created
+      : url === '/progress/tasks/165' ? ok({ id: 165, name: 'x', projectId: 1 }) : bizError(500, '操作失败[任务不存在或无权查看]');
 
   it('sends taskIds in the JSON body and prints the results', async () => {
-    const r = await ui([...args, '--task', '165'], withSync({ id: 3 }, started(165, '41-5')));
+    const r = await ui([...args, '--task', '165'], server(withSync({ id: 3 }, started(165, '41-5'))));
+    expect(r.http.get.mock.calls.map((c) => c[0])).toEqual(['/progress/tasks/165']);
     expect(r.http.post).toHaveBeenCalledWith('/forge/ui-design/screens/9/versions', { versionType: 'current', label: 'v2', taskIds: [165] });
     expect(r.stdout).toBe('✓ 版本已创建: #3 v2');
     expect(r.stderr).toContain('✓ 已开始 #41-5《x》');
+  });
+
+  it('one id that cannot be read: no version is created, so the tasks linked to the screen stay', async () => {
+    const r = await ui([...args, '--task', '165', '--task', '999'], server(ok({ id: 3 })));
+    expect(r.exitCode).toBe(1);
+    expect(r.http.post).not.toHaveBeenCalled();
+    expect(r.stderr).toContain('✗ 创建版本失败: --task 999 查不到任务');
+    expect(r.stdout).toBe('');
+  });
+
+  it('no taskSync in the answer: created, the task is reported as unconfirmed', async () => {
+    const r = await ui([...args, '--task', '165'], server(ok({ id: 3 })));
+    expect(r.exitCode).toBeUndefined();
+    expect(r.stdout).toBe('✓ 版本已创建: #3 v2');
+    expect(r.stderr).toContain('不能确认这些任务已关联或已开始：内部 id 165');
+    expect(r.stderr).not.toContain('✓');
   });
 
   it('without --task sends no taskIds: an empty list would clear the tasks linked to the screen', async () => {
@@ -38,7 +59,9 @@ describe('ui version create --task', () => {
   });
 
   it('its help says the tasks replace those linked to the screen; `version update` takes no --task', async () => {
-    expect((await ui(['version', 'create', '--help'])).stdout.replace(/\s+/g, '')).toContain('替换该页面已关联的任务');
+    const help = (await ui(['version', 'create', '--help'])).stdout.replace(/\s+/g, '');
+    expect(help).toContain('会替换该画面已关联的任务');
+    expect(help).toContain('已关联超过10个时，请到网页上修改');
     const r = await ui(['version', 'update', '3', '--screen', '9', '--task', '165']);
     expect(r.exitCode).toBe(1);
     expect(noHttpCalls(r)).toBe(true);
@@ -56,6 +79,19 @@ describe('ui preview add --task', () => {
     expect(JSON.parse(r.stdout)).toEqual({ preview: { id: 4 } });
     expect(r.stderr).toContain('✓ 已开始 #41-5《x》');
     expect(r.stderr).toContain('✓ 已开始 #41-6《x》');
+  });
+
+  it('only `ui version create` reads the tasks first: this command adds, it replaces nothing', async () => {
+    const r = await ui([...args(), '--task', '165'], withSync({ preview: { id: 4 } }, started(165, '41-5')));
+    expect(r.http.get).not.toHaveBeenCalled();
+  });
+
+  it('no taskSync in the answer: uploaded, the task is reported as unconfirmed', async () => {
+    const r = await ui([...args(), '--task', '165'], ok({ preview: { id: 4 } }));
+    expect(r.exitCode).toBeUndefined();
+    expect(r.stdout).toContain('设计稿预览已创建: #4');
+    expect(r.stderr).toContain('不能确认这些任务已关联或已开始：内部 id 165');
+    expect(r.stderr).not.toContain('✓');
   });
 
   it('without --task there is no such field', async () => {

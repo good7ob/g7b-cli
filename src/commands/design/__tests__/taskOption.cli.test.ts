@@ -112,10 +112,18 @@ describe('design submit-review --task', () => {
     expect(bare.http.post).toHaveBeenLastCalledWith('/forge/products/2/designs/arc-0009/submit-review', { taskIds: [166] });
   });
 
+  it('no taskSync in the answer: submitted, the task is reported as unconfirmed', async () => {
+    const r = await review(['--task', '165'], server(ok(submitted)));
+    expect(r.exitCode).toBeUndefined();
+    expect(r.stdout).toContain('已提交评审 arc-0009');
+    expect(r.stderr).toContain('不能确认这些任务已关联或已开始：内部 id 165');
+    expect(r.stderr).not.toContain('✓');
+  });
+
   it('without --task: the body is unchanged; tasks linked before that were started are told on stderr only', async () => {
     const r = await review([], server(withSync(submitted, [SYNC[0]])));
     expect(r.http.post).toHaveBeenCalledWith('/forge/products/2/designs/arc-0009/submit-review', {});
     expect(r.stdout).toBe('✓ 已提交评审 arc-0009（状态 reviewing）\n  审批 ID: 55');
-    expect(r.stderr).toBe('关联任务：\n  ✓ 已开始 #41-5《信号统一处理》');
+    expect(r.stderr).toBe('关联任务：\n  ✓ 已开始 #41-5《信号统一处理》（内部 id 165）');
   });
 });

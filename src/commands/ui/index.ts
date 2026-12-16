@@ -145,12 +145,13 @@ function registerVersionCommands(ui: Command): void {
       } catch (e) { fail('获取版本失败', e); }
     });
   withVersionFlags(version.command('create <screenId>').description('Create a version; --type and --label required')
-    .option(TASK_OPTION[0], `${TASK_OPTION[1]}。会替换该页面已关联的任务`, collectTask, []))
+    .option(TASK_OPTION[0], `${TASK_OPTION[1]}。会替换该画面已关联的任务：要保留的也要写上；已关联超过 10 个时，请到网页上修改`, collectTask, []))
     .action(async (screenId, o) => {
       try {
         const body = buildVersionBody({ ...o, active: activeFlag(o) });
         const path = `${BASE}/screens/${parseId(screenId, 'screenId')}/versions`;
-        const tasks = await resolveTasks(o.task);
+        // the only command whose taskIds replace the linked tasks: a wrong id would clear them
+        const tasks = await resolveTasks(o.task, { verify: true });
         const { data: created, taskSync } = await apiClient.postEnvelope(path, { ...body, ...taskIdsBody(tasks) });
         emit(o.json, created, () => `✓ 版本已创建: ${fmtId(created)} ${o.label}${o.active ? '（已设为当前激活）' : ''}`);
         printTaskSync(taskSync, tasks);

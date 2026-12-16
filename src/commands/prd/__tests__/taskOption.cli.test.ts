@@ -39,6 +39,14 @@ describe('prd import-file --task', () => {
     expect(r.stderr).toContain('✓ 已开始 #41-5《x》');
   });
 
+  it('no taskSync in the answer: imported, the task is reported as unconfirmed', async () => {
+    const r = await prd(['import-file', md, '--product-id', '10', '--task', '165'], ok(imported));
+    expect(r.exitCode).toBeUndefined();
+    expect(r.stdout).toContain('✓ 导入成功');
+    expect(r.stderr).toContain('不能确认这些任务已关联或已开始：内部 id 165');
+    expect(r.stderr).not.toContain('✓');
+  });
+
   it('without --task the body is the one it always was', async () => {
     const r = await prd(['import-file', md, '--product-id', '10'], ok(imported));
     expect(r.http.post.mock.calls[0]).toEqual(['/forge/prd/import',
@@ -64,6 +72,14 @@ describe('prd request-approval --task', () => {
     expect(r.http.post).toHaveBeenCalledWith('/forge/prd/500/request-approval', { description: 'please', taskIds: [165] });
     expect(r.stdout).toBe('✓ 文档 #500 已提交审批，审批 #55（good7ob approval get 55）');
     expect(r.stderr).toContain('✓ 已开始 #41-5《x》');
+  });
+
+  it('no taskSync in the answer: submitted, the task is reported as unconfirmed', async () => {
+    const r = await prd(['request-approval', '500', '--task', '165'], ok({ id: 55 }));
+    expect(r.exitCode).toBeUndefined();
+    expect(r.stdout).toContain('文档 #500 已提交审批');
+    expect(r.stderr).toContain('不能确认这些任务已关联或已开始：内部 id 165');
+    expect(r.stderr).not.toContain('✓');
   });
 
   it('a 1001 about the tasks is not explained as a note that is too long', async () => {

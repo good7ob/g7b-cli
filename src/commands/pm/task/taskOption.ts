@@ -1,4 +1,5 @@
 import chalk from 'chalk';
+import apiClient from '../../../services/ApiClient';
 import { SignalOutcome, SignalResult, describeSignal, taskLabel } from '../../../services/taskSync';
 import { InputError, collect, describeError, stripControl } from '../../../utils/cliHelpers';
 import { describeResolved, isDisplayNoRef, resolveTaskRefForSync } from './ref';
@@ -20,23 +21,38 @@ export interface NamedTask {
   ref: string;
 }
 
+/** Names from the server on one line: no control characters, and no line break that could pass for a result of its own. */
+const oneLine = (text: string) => stripControl(text).replace(/\s*\n\s*/g, ' ');
+
 /**
  * Every ref is checked before the first request; display numbers then go through by-no (resolveTaskRefForSync). The same
  * task twice counts once. A failed lookup is thrown without its `code`: a command would explain it with its own texts
  * (1002 = 「设计文档不存在」).
+ *
+ * `verify` also reads each task by its id, for a command whose `taskIds` replace the linked ones: the server passes over
+ * an id the caller cannot see, so a mistyped one would leave the object with no task. Display numbers are read as well:
+ * by-no does not apply an AI employee's product scope, the read by id does.
  */
-export async function resolveTasks(refs: string[], cwd: string = process.cwd()): Promise<NamedTask[]> {
+export async function resolveTasks(refs: string[], opts: { cwd?: string; verify?: boolean } = {}): Promise<NamedTask[]> {
   const unique = Array.from(new Set(refs.map((r) => (isDisplayNoRef(r.trim()) ? r.trim().replace('#', '') : r.trim()))));
   const bad = unique.find((r) => !isDisplayNoRef(r) && !(/^[1-9]\d*$/.test(r) && Number.isSafeInteger(Number(r))));
+  if (bad !== undefined && /^#\d+$/.test(bad)) {
+    throw new InputError(`顶层任务的显示号（${bad}）不能用，请写内部 id（纯数字）：看 good7ob pm task list 的 ID 列，或任务详情页网址里的 taskId=`);
+  }
   if (bad !== undefined) throw new InputError(`任务号格式：内部 id（如 165）或显示号（如 41-5），收到: ${bad || '(空)'}`);
   if (unique.length > MAX_TASK_REFS) throw new InputError(`--task 最多 ${MAX_TASK_REFS} 个，当前 ${unique.length} 个`);
 
   const named = new Map<number, NamedTask>();
   for (const ref of unique) {
     try {
-      const resolved = await resolveTaskRefForSync(ref, cwd);
+      const resolved = await resolveTaskRefForSync(ref, opts.cwd);
+      if (opts.verify) {
+        const task = await apiClient.get(`/progress/tasks/${resolved.id}`);
+        if (!task) throw new Error('服务器没有返回任务');
+        resolved.task = task;
+      }
       const note = describeResolved(ref, resolved);
-      if (note) console.error(stripControl(note));
+      if (note) console.error(oneLine(note));
       const id = Number(resolved.id);
       if (!named.has(id)) named.set(id, { id, ref });
     } catch (e) {
@@ -64,19 +80,22 @@ const nameOf = (t: NamedTask) => (t.ref === String(t.id) ? `内部 id ${t.id}` :
 /** A task the caller cannot see comes back without id and number, only with the `ref` (= the id) that was sent. */
 const isAbout = (r: SignalResult, t: NamedTask) => String(r.taskId ?? r.ref) === String(t.id);
 
-function warningOf(r: SignalResult, named: NamedTask[]): string {
+/** One result as text. It ends with the internal id: that is what a bare number typed with `--task` is. */
+function lineOf(r: SignalResult, named: NamedTask[]): string {
+  let text = describeSignal(r);
+  const notes: string[] = [];
   if (r.outcome === 'DUPLICATE') {
-    const text = r.message ?? `${taskLabel(r)} 10 分钟内已处理过同一信号`;
-    return `${text}，这次没有更新它${r.fromStatus ? `（当前状态：${r.fromStatus}）` : ''}`;
+    text = `${r.message ?? `${taskLabel(r)} 10 分钟内已处理过同一信号`}，这次没有更新它`;
+    if (r.fromStatus) notes.push(`处理时的状态：${r.fromStatus}`);
+  } else if (r.reason === 'NO_PERMISSION' && r.message && REFUSED_BY[r.reasonDetail ?? '']) {
+    notes.push(REFUSED_BY[r.reasonDetail ?? '']);
   }
-  const text = describeSignal(r);
-  if (r.taskId == null) {
-    // the server's `#166` is the internal id here, not a display number
-    const task = named.find((t) => isAbout(r, t));
-    return task ? `${text}（${task.ref === String(task.id) ? '' : `${task.ref}，`}内部 id ${task.id}）` : text;
-  }
-  const by = r.reason === 'NO_PERMISSION' && r.message ? REFUSED_BY[r.reasonDetail ?? ''] : undefined;
-  return by ? `${text}（${by}）` : text;
+  // without a task id the `#166` of the server's text is the internal id as well, not a display number
+  const task = r.taskId == null ? named.find((t) => isAbout(r, t)) : undefined;
+  if (task && task.ref !== String(task.id)) notes.push(task.ref);
+  const id = r.taskId ?? task?.id;
+  if (id != null) notes.push(`内部 id ${id}`);
+  return notes.length ? `${text}（${notes.join('，')}）` : text;
 }
 
 /**
@@ -94,18 +113,17 @@ export function printTaskSync(
   const results = (rows ?? []).filter((r) => r?.outcome);
   const missing = named.filter((t) => !results.some((r) => isAbout(r, t)));
   if (!results.length && !missing.length) return;
-  const clean = (text: string) => stripControl(text).replace(/\s*\n\s*/g, ' ');
-  const warn = (text: string) => write(chalk.stderr.yellow.bold(`  ⚠ ${clean(text)}`));
+  const warn = (text: string) => write(chalk.stderr.yellow.bold(`  ⚠ ${oneLine(text)}`));
 
   write('关联任务：');
   for (const r of results) {
     if (IN_PROGRESS.includes(r.outcome)) {
-      write(`  ✓ ${clean(describeSignal(r))}`);
+      write(`  ✓ ${oneLine(lineOf(r, named))}`);
       continue;
     }
-    warn(warningOf(r, named));
+    warn(lineOf(r, named));
     // not guard.overrideCommand: it names `pm task update --prereq-reason`, which this CLI does not have
-    if (r.reason === 'GUARD_REFUSED' && r.guard?.overridePath) write(`    任务详情：${clean(r.guard.overridePath)}`);
+    if (r.reason === 'GUARD_REFUSED' && r.guard?.overridePath) write(`    任务详情：${oneLine(r.guard.overridePath)}`);
   }
   if (!missing.length) return;
   if (!results.length) {
