@@ -9,7 +9,7 @@ import { AddressInfo } from 'net';
 import { ok, runCli } from '../../../../utils/__tests__/cliHarness';
 import { createBudget } from '../budget';
 import { HookDeps } from '../events';
-import { GitPrePushDeps, NO_TASK_HINT, PushCommit, clipBranch, clipSubject, commitRange, describePushResult, onGitPrePush, parsePushLines, readCommits, repoNameOf } from '../gitPrePush';
+import { GitPrePushDeps, NO_TASK_HINT, PushCommit, clipBranch, clipSubject, commitRange, commitsToSend, describePushResult, onGitPrePush, parsePushLines, readCommits, repoNameOf } from '../gitPrePush';
 import { HookHttp, HookHttpError, createHookHttp } from '../hookHttp';
 import { hookIo, registerHookCommands } from '../index';
 import { refKey, refsFromBranch } from '../refs';
@@ -80,11 +80,11 @@ describe('解析 git 给的参数', () => {
     expect(repoNameOf('..', '..')).toBe('repo');
     expect(repoNameOf(`/x/${'n'.repeat(200)}`, 'origin')).toHaveLength(100);
   });
-  it('提交范围：只算任何远端都还没有的提交，已有分支再去掉它的旧 sha，最多 50 条', () => {
+  it('提交范围：只算任何远端都还没有的提交，已有分支再去掉它的旧 sha，最多读 500 条', () => {
     const l = (remoteSha: string) => ({ localRef: 'refs/heads/x', localSha: 'a', remoteRef: 'refs/heads/x', remoteSha });
     const fmt = '--format=%H%x09%cI%x09%s';
-    expect(commitRange(l('0000'))).toEqual(['log', fmt, 'a', '--not', '--remotes', '-n', '50']);
-    expect(commitRange(l('b'))).toEqual(['log', fmt, 'b..a', '--not', '--remotes', '-n', '50']);
+    expect(commitRange(l('0000'))).toEqual(['log', fmt, 'a', '--not', '--remotes', '-n', '500']);
+    expect(commitRange(l('b'))).toEqual(['log', fmt, 'b..a', '--not', '--remotes', '-n', '500']);
   });
 });
 
@@ -212,12 +212,31 @@ describe('readCommits（真实 git）', () => {
       expect([sent, d.stderr.mock.calls]).toEqual([[], []]);
     });
   });
-  it('最多 50 条，取最新的；git 出错时抛出', () => {
-    for (let i = 0; i < 52; i++) git('commit', '-q', '--allow-empty', '-m', `c${i}`);
-    const r = subjects(readCommits(repo, at(git('rev-parse', 'HEAD')), 5000));
-    expect([r.length, r[0], r[49]]).toEqual([50, 'c2', 'c51']);
+  it('超过 50 条也都读到（标题再长也行）；git 出错时抛出', () => {
+    const tree = git('rev-parse', 'HEAD^{tree}');
+    let tip = git('rev-parse', 'HEAD');
+    for (let i = 0; i < 60; i++) tip = execFileSync('git', ['-C', repo, 'commit-tree', tree, '-p', tip], { input: `c${i} ${'x'.repeat(30_000)}`, encoding: 'utf-8' }).trim();
+    const r = subjects(readCommits(repo, at(tip), 5000)).map((s: string) => s.split(' ')[0]);
+    expect([r.length, r[0], r[59]]).toEqual([60, 'c0', 'c59']);
     expect(() => readCommits(repo, at('c'.repeat(40)), 5000)).toThrow('git log');
     expect(() => readCommits(repo, at(git('rev-parse', 'HEAD')), 0)).toThrow('git log');
+  });
+});
+
+describe('commitsToSend：只发带号的提交', () => {
+  const at = (n: number, subject: string): PushCommit => ({ sha: n.toString(16).padStart(40, '0'), subject, committedAt: '2026-12-15T10:02:00+09:00' });
+  it('标题不带 g7b # 的不发；顺序不变', () => {
+    const all = [at(1, '秘密计划'), at(2, 'a g7b #165'), at(3, 'fix #12'), at(4, 'b g7b #41-5')];
+    expect(commitsToSend(all).map((c) => c.subject)).toEqual(['a g7b #165', 'b g7b #41-5']);
+  });
+  it('超过 50 条：每个号最早的那条都在，其余从旧到新补足', () => {
+    const all = [at(0, 'start g7b #1'), ...Array.from({ length: 70 }, (_, i) => at(i + 1, `more g7b #1 ${i}`)), at(99, 'late g7b #2')];
+    const r = commitsToSend(all).map((c) => c.subject);
+    expect(r).toHaveLength(50);
+    expect([r[0], r[1], r[48], r[49]]).toEqual(['start g7b #1', 'more g7b #1 0', 'more g7b #1 47', 'late g7b #2']);
+  });
+  it('号在 300 字之后、截掉了的：这条也不发', () => {
+    expect(commitsToSend([at(1, `${'x'.repeat(300)} g7b #165`)])).toEqual([]);
   });
 });
 

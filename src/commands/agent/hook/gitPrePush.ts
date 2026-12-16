@@ -9,7 +9,7 @@
 import { spawnSync } from 'child_process';
 import { SignalResult, clientInfo, describeSignal, taskLabel } from '../../../services/taskSync';
 import { HookDeps, HookOutcome, errText, outcomeText } from './events';
-import { mightHaveTaskRef } from './refs';
+import { mightHaveTaskRef, subjectRefs } from './refs';
 import { installedSkillVersion } from './versionCheck';
 
 export interface PushLine { localRef: string; localSha: string; remoteRef: string; remoteSha: string }
@@ -20,7 +20,9 @@ export type GitPrePushDeps = HookDeps & { readCommits: typeof readCommits; stder
 export const CODE_EVENTS_PATH = '/progress/code-events';
 export const NO_TASK_HINT = '本次推送未关联任务，可在分支名或提交信息中写 g7b #编号';
 export const ZERO_SHA = /^0+$/;
+/** K1's limit on what one event carries, and how many commits are looked at to find them. */
 const MAX_COMMITS = 50;
+const MAX_READ = 500;
 /** One `git log`; the push waits for it, so no more than a part of the budget. */
 export const GIT_LOG_CAP_MS = 800;
 /** With one of these the next branch would fail the same way. */
@@ -68,7 +70,7 @@ export function repoNameOf(url: string | undefined, remote: string): string {
  */
 export function commitRange(line: PushLine): string[] {
   const from = ZERO_SHA.test(line.remoteSha) ? line.localSha : `${line.remoteSha}..${line.localSha}`;
-  return ['log', '--format=%H%x09%cI%x09%s', from, '--not', '--remotes', '-n', String(MAX_COMMITS)];
+  return ['log', '--format=%H%x09%cI%x09%s', from, '--not', '--remotes', '-n', String(MAX_READ)];
 }
 
 /** The pushed commits, oldest first (the first one naming a task is when its work began, rp-pm-sync-0032). */
@@ -80,6 +82,7 @@ export function readCommits(cwd: string, line: PushLine, timeoutMs: number): Pus
       timeout: timeoutMs,
       killSignal: 'SIGKILL',
       encoding: 'utf-8',
+      maxBuffer: 16 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
       env: { ...process.env, GIT_NO_LAZY_FETCH: '1' }, // a partial clone must not go to the network here
     });
@@ -129,6 +132,22 @@ export function clipBranch(branch: string): string {
   return kept.replace(/[\ud800-\udbff]$/, '');
 }
 
+/**
+ * The commits worth sending: those whose subject names a task (DD20: other titles are nobody's business), at most 50.
+ * The first commit naming each task stays in any case, as the server takes the start time from it.
+ */
+export function commitsToSend(commits: PushCommit[]): PushCommit[] {
+  const named = commits
+    .filter((c) => /^[0-9a-f]{40}$/.test(c.sha))
+    .map((c) => ({ ...c, subject: clipSubject(c.subject) }))
+    .filter((c) => subjectRefs(c.subject).length > 0);
+  if (named.length <= MAX_COMMITS) return named;
+  const seen = new Set<string>();
+  const first = new Set(named.filter((c) => subjectRefs(c.subject).filter((r) => !seen.has(r) && seen.add(r)).length > 0));
+  const kept = new Set([...first, ...named.filter((c) => !first.has(c))].slice(0, MAX_COMMITS));
+  return named.filter((c) => kept.has(c));
+}
+
 /** The request body, within K1's limits (a longer branch or a SHA-256 id would have the whole event refused). */
 export function codeEventBody(o: { branch: string; repo: string; projectId: number; commits: PushCommit[]; pushedAt: string; client: ReturnType<typeof clientInfo> }): Record<string, unknown> {
   return {
@@ -137,7 +156,7 @@ export function codeEventBody(o: { branch: string; repo: string; projectId: numb
     repo: { name: o.repo },
     branch: clipBranch(o.branch),
     pushedAt: o.pushedAt,
-    commits: o.commits.filter((c) => /^[0-9a-f]{40}$/.test(c.sha)).map((c) => ({ ...c, subject: clipSubject(c.subject) })),
+    commits: commitsToSend(o.commits),
     client: o.client,
   };
 }

@@ -90,7 +90,16 @@ export function pickTaskRef(sources: TaskRef[][]): RefPick {
   return { status: 'none' };
 }
 
+/**
+ * The numbers a commit subject may name (`#165`, `#41-5`), none without a `g7b #`. Every number after it counts: the
+ * server reads lists (`g7b #165, #166`), and one too many here costs nothing.
+ */
+export function subjectRefs(subject: string): string[] {
+  const at = subject.search(MAYBE_SUBJECT);
+  return at < 0 ? [] : [...new Set(subject.slice(at).match(/#\d+(?:-\d+)?/g) ?? [])];
+}
+
 /** pre-push: could the branch or a commit subject name a task? Decides only whether the "no task" hint shows. */
 export function mightHaveTaskRef(branch: string, subjects: string[]): boolean {
-  return refsFromBranch(branch).length > 0 || subjects.some((s) => MAYBE_SUBJECT.test(s));
+  return refsFromBranch(branch).length > 0 || subjects.some((s) => subjectRefs(s).length > 0);
 }
