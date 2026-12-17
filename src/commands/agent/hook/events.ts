@@ -63,7 +63,7 @@ function sessionOf(input: { session_id?: string }, env: NodeJS.ProcessEnv): stri
   return sid ? session10Of(sid) : '';
 }
 
-function errText(e: any): string {
+export function errText(e: any): string {
   if (e?.kind === 'exhausted') return 'budget exhausted';
   const kind = e?.kind ?? 'error';
   const code = e?.code != null && e.code !== e?.status ? ` ${e.code}` : '';
@@ -97,7 +97,7 @@ function ignoredText(s: SignalResult, idSource: IdSource): string | undefined {
   return describeSignal(s);
 }
 
-const outcomeText = (s: SignalResult) => `${s.outcome}${s.reason ? `/${s.reason}` : ''}`;
+export const outcomeText = (s: SignalResult) => `${s.outcome}${s.reason ? `/${s.reason}` : ''}`;
 
 /**
  * FAILED = the server hit an internal error on a HOOK signal (HTTP 200 since backend 12-16, a 500 before): a passing

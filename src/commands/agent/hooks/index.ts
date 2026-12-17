@@ -1,6 +1,7 @@
 /**
  * `good7ob agent hooks install / uninstall / status` (arc-0008 §8.7, api-0004 §6.6): one command puts task status
- * sync in place — Claude Code hooks, the skill, the Codex AGENTS.md block and the repository's project mapping.
+ * sync in place — Claude Code hooks, the skill, the Codex AGENTS.md block, the repository's project mapping and its git
+ * pre-push hook.
  */
 
 import { Command } from 'commander';
@@ -34,8 +35,8 @@ export function hooksOptions(opts: any): HooksOptions {
     claude: opts.claude !== false,
     codex: opts.codex !== false,
     skill: opts.skill !== false,
-    git: false,
-    gitTemplate: false,
+    git: opts.git !== false,
+    gitTemplate: !!opts.gitTemplate,
     projectId: opts.project !== undefined ? parseId(opts.project, '--project') : undefined,
     cli,
     dryRun: !!opts.dryRun,
@@ -50,7 +51,7 @@ export function describePart(r: PartResult): string {
   return `${PART_TEXT[r.part] ?? r.part}  ${ACTION_TEXT[r.action]}  ${r.path}${note}${version}`;
 }
 
-const toJson = (rows: PartResult[]) => rows.map((r) => ({ part: r.part, path: r.path, action: r.action, version: r.version }));
+const toJson = (rows: PartResult[]) => rows.map(({ part, path, action, version, note, snippet }) => ({ part, path, action, version, note, snippet }));
 
 /** rulesVersion of the platform as shown by status, quietly (no ApiClient: it prints and exits on 401 / 426). */
 async function platformRulesText(): Promise<string> {
@@ -68,7 +69,7 @@ async function platformRulesText(): Promise<string> {
 }
 
 export function registerHooksCommands(agent: Command, deps: () => HooksDeps = realHooksDeps): void {
-  const hooks = agent.command('hooks').description('Task status sync: install / uninstall / check the Claude Code hooks, the skill and the Codex AGENTS.md block');
+  const hooks = agent.command('hooks').description('Task status sync: install / uninstall / check the Claude Code hooks, the skill, the Codex AGENTS.md block and the git pre-push hook');
 
   const common = (c: Command) =>
     c
@@ -76,10 +77,11 @@ export function registerHooksCommands(agent: Command, deps: () => HooksDeps = re
       .option('--no-claude', 'Leave the Claude Code settings.json alone')
       .option('--no-codex', 'Leave AGENTS.md alone')
       .option('--no-skill', 'Leave the skill alone')
+      .option('--no-git', 'Leave the git pre-push hook alone')
       .option('--project <id>', 'Link this repository to a platform project (git config --local good7ob.projectId; default: the `pm project use` project)')
       .option('--cli <name>', 'Command name the hooks run (default good7ob; a dev install uses its own, e.g. good7ob-dev)', 'good7ob')
       .option('--dry-run', 'Only show what would change')
-      .option('--json', 'Output as JSON: [{part, path, action, version}]');
+      .option('--json', 'Output as JSON: [{part, path, action, version, note, snippet}]');
 
   const run = (kind: 'install' | 'uninstall') => (opts: any) => {
     let rows: PartResult[];
@@ -94,14 +96,19 @@ export function registerHooksCommands(agent: Command, deps: () => HooksDeps = re
     if (opts.json) console.log(JSON.stringify(toJson(rows), null, 2));
     else {
       if (o.dryRun) console.log('[dry-run] 未写入任何文件');
-      rows.forEach((r) => console.log(describePart(r)));
+      rows.forEach((r) => {
+        console.log(describePart(r));
+        if (r.snippet) console.log(`\n${r.snippet}`);
+      });
       // a user-level hook only signals in linked repositories (12-16 decision): say so where it matters
       if (kind === 'install' && o.scope === 'user' && rows.find((r) => r.part === 'project-map')?.action === 'skipped') console.log(UNLINKED_HINT);
     }
     if (rows.some((r) => r.action === 'failed')) process.exit(1);
   };
 
-  common(hooks.command('install').description('Install task status sync (idempotent: an unchanged part is reported as such)')).action(run('install'));
+  common(hooks.command('install').description('Install task status sync (idempotent: an unchanged part is reported as such)'))
+    .option('--git-template', 'Also put the pre-push hook into repositories created or cloned later (global init.templateDir); it stays silent until they are linked')
+    .action(run('install'));
   common(hooks.command('uninstall').description('Remove only what install added; files and directories it created are deleted again')).action(run('uninstall'));
 
   hooks
@@ -109,7 +116,7 @@ export function registerHooksCommands(agent: Command, deps: () => HooksDeps = re
     .description('Show each part (installed / absent / outdated), the CLI version and the platform rulesVersion')
     .option('--scope <scope>', 'user or project', 'user')
     .option('--cli <name>', 'Command name the hooks run', 'good7ob')
-    .option('--json', 'Output as JSON: [{part, path, action, version}]')
+    .option('--json', 'Output as JSON: [{part, path, action, version, note, snippet}]')
     .action(async (opts) => {
       let rows: PartResult[];
       try {

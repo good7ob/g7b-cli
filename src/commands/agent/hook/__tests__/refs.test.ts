@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mightHaveTaskRef, pickTaskRef, refKey, refsFromBranch, refsFromEnv, refsFromPrompt, stripCode } from '../refs';
+import { mightHaveTaskRef, pickTaskRef, refKey, refsFromBranch, refsFromEnv, refsFromPrompt, stripCode, subjectRefs } from '../refs';
 
 describe('refsFromPrompt', () => {
   it('#41 与 #41-1 是显示号', () => {
@@ -96,6 +96,16 @@ describe('pickTaskRef', () => {
     expect(pickTaskRef([refsFromPrompt('#41-5 再说 #41-5')]).status).toBe('one');
     expect(pickTaskRef([[], [], []])).toEqual({ status: 'none' });
   });
+});
+
+describe('subjectRefs', () => {
+  it.each([
+    ['feat: x g7b #165', ['#165']],
+    ['G7B#41-5、#42 与 #41-5', ['#41-5', '#42']],
+    ['PR #12 后的修改 g7b #7', ['#7']],
+    ['fix #12', []],
+    ['chore: tidy', []],
+  ])('%s', (s, refs) => expect(subjectRefs(s)).toEqual(refs));
 });
 
 describe('mightHaveTaskRef', () => {

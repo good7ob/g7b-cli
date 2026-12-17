@@ -445,7 +445,8 @@ export function configureHooks(d: SetupDeps, e: Enrollment): 'installed' | 'fail
   try {
     const rows = d.installHooks({
       scope: 'project', cwd: work, home: d.home, cli: 'good7ob',
-      claude: true, skill: true, codex: true, git: true, gitTemplate: false, dryRun: false,
+      // no git hook where the runner works (12-16 decision)
+      claude: true, skill: true, codex: true, git: false, gitTemplate: false, dryRun: false,
       // N6: the runner's sessions carry GOOD7OB_TASK_ID, so this work dir needs no repository link
       runnerWorkDir: true,
     });
