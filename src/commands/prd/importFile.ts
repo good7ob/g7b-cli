@@ -2,6 +2,8 @@ import { Command } from 'commander';
 import fs from 'fs';
 import path from 'path';
 import apiClient from '../../services/ApiClient';
+import { InputError } from '../../utils/cliHelpers';
+import { TASK_OPTION, collectTask, printTaskSync, resolveTasks, taskIdsBody } from '../pm/task/taskOption';
 import { extractDocVersion } from './docInfo';
 
 export { extractDocVersion };
@@ -31,6 +33,7 @@ export function registerImportFileCommand(prdCommand: Command) {
     .option('--product-id <id>', '关联到的产品 ID（在 /forge/prd 用产品筛选器可查到）')
     .option('--prd-no <no>', 'PRD 编号（如 prd-0004，必须同时给 --product-id；默认从文档「文档编号」行自动提取）')
     .option('--version <x.y.z>', '平台文档版本（按编号导入时生效；默认取文档「文档信息」里的「版本」行）')
+    .option(...TASK_OPTION, collectTask, [])
     .option('--json', '输出 JSON')
     .action(async (file: string, o) => {
       if (o.version !== undefined && !SEMVER.test(o.version)) {
@@ -71,17 +74,20 @@ export function registerImportFileCommand(prdCommand: Command) {
       }
 
       try {
-        const result = await apiClient.post('/forge/prd/import', {
+        const tasks = await resolveTasks(o.task);
+        const { data: result, taskSync } = await apiClient.postEnvelope('/forge/prd/import', {
           title,
           content,
           language: o.lang,
           productId: o.productId ? Number(o.productId) : undefined,
           prdNo,
           ...(version ? { version } : {}),
+          ...taskIdsBody(tasks),
         });
 
         if (o.json) {
           console.log(JSON.stringify(result, null, 2));
+          printTaskSync(taskSync, tasks);
           return;
         }
 
@@ -97,8 +103,10 @@ export function registerImportFileCommand(prdCommand: Command) {
         console.log(`  文档 ID:  ${result.documentId}`);
         console.log(`  标题:     ${result.title}`);
         console.log(`  查看:     ${result.viewUrl || `（在 good7ob 平台 /forge/prd 搜索"${title}"）`}`);
+        printTaskSync(taskSync, tasks);
       } catch (e: any) {
-        console.error('✗ 导入失败:', e instanceof Error ? e.message : String(e));
+        if (e instanceof InputError) console.error(`✗ 参数错误: ${e.message}`);
+        else console.error('✗ 导入失败:', e instanceof Error ? e.message : String(e));
         process.exit(1);
       }
     });

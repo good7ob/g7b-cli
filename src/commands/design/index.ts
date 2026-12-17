@@ -6,6 +6,7 @@ import {
   resolveProductId, stripControl, withTimeoutHint,
 } from '../../utils/cliHelpers';
 import { extractRecords, extractTotal } from '../../utils/extractRecords';
+import { TASK_OPTION, collectTask, printTaskSync, resolveTasks, taskIdsBody } from '../pm/task/taskOption';
 import { DOC_STATUSES, DOC_TYPES, currentVersion, parseDocNo, readMarkdown, verifyReadback } from './source';
 
 /**
@@ -118,21 +119,27 @@ export function registerDesignCommands(program: Command): void {
 
   design.command('create').description('Create a draft from a Markdown file; prints the number the platform assigns, then reads the body back')
     .option(...P).requiredOption('--type <type>', `Type: ${DOC_TYPES.join('|')}`).requiredOption('--title <title>', `Title (max ${MAX_TITLE})`)
-    .requiredOption('--file <md>', 'Markdown file (UTF-8, sent as is)').option(...J)
+    .requiredOption('--file <md>', 'Markdown file (UTF-8, sent as is)').option(...TASK_OPTION, collectTask, []).option(...J)
     .action((o) => guarded('创建设计文档失败', CREATE_CODES, async () => {
       const productId = resolveProductId(o.product);
       const docType = requireOneOf(o.type, DOC_TYPES, '--type');
       const title = requireText(o.title, MAX_TITLE, '--title');
       const content = readMarkdown(o.file);
-      const created = await apiClient.post(url(productId), { docType, title, contentMd: content })
+      const tasks = await resolveTasks(o.task);
+      const { data: created, taskSync } = await apiClient.postEnvelope(url(productId), { docType, title, contentMd: content, ...taskIdsBody(tasks) })
         .catch((err: unknown) => { throw withCreateHint(err, productId); });
-      await verifyReadback(url(productId, created.docNo), created.docNo, content);
-      emit(o.json, { ...created, verified: true }, () => [
-        `✓ 已创建设计文档草稿 ${created.docNo}  ${created.title ?? title}`,
-        `  读回校验通过：平台上的正文与本地文件逐字一致（${content.length} 个字符）`,
-        ...(created.warnings ?? []).map((w: any) => `  ⚠ ${w?.message ?? JSON.stringify(w)}`),
-        `  下一步: good7ob design submit-review ${created.docNo} --product ${productId}`,
-      ].join('\n'));
+      try {
+        await verifyReadback(url(productId, created.docNo), created.docNo, content);
+        emit(o.json, { ...created, verified: true }, () => [
+          `✓ 已创建设计文档草稿 ${created.docNo}  ${created.title ?? title}`,
+          `  读回校验通过：平台上的正文与本地文件逐字一致（${content.length} 个字符）`,
+          ...(created.warnings ?? []).map((w: any) => `  ⚠ ${w?.message ?? JSON.stringify(w)}`),
+          `  下一步: good7ob design submit-review ${created.docNo} --product ${productId}`,
+        ].join('\n'));
+      } finally {
+        // also when the read-back fails: the document exists and its tasks may have been started
+        printTaskSync(taskSync, tasks);
+      }
     }));
 
   design.command('update <docNo>').description('Replace the body (and optionally the title) of a DRAFT; published documents use `design propose`')
@@ -149,13 +156,15 @@ export function registerDesignCommands(program: Command): void {
     }));
 
   design.command('submit-review <docNo>').description('Submit a draft for review (opens a DESIGN_DOC approval); prints the approval id')
-    .option(...P).option('--note <text>', `Note for the approver (max ${MAX_NOTE})`).option(...J)
+    .option(...P).option('--note <text>', `Note for the approver (max ${MAX_NOTE})`).option(...TASK_OPTION, collectTask, []).option(...J)
     .action((docNo, o) => guarded('提交评审失败', REVIEW_CODES, async () => {
       const no = parseDocNo(docNo);
       const productId = resolveProductId(o.product);
       const note = o.note === undefined ? undefined : checkMaxLength(o.note, MAX_NOTE, '--note');
-      const r = await apiClient.post(url(productId, no, '/submit-review'), note === undefined ? {} : { note });
+      const tasks = await resolveTasks(o.task);
+      const { data: r, taskSync } = await apiClient.postEnvelope(url(productId, no, '/submit-review'), { ...(note === undefined ? {} : { note }), ...taskIdsBody(tasks) });
       emit(o.json, r, () => `✓ 已提交评审 ${r.docNo ?? no}（状态 ${r.status}）\n  审批 ID: ${r.approvalId}`);
+      printTaskSync(taskSync, tasks);
     }));
 
   design.command('propose <docNo>').description('Propose a change to a PUBLISHED document (opens a DESIGN_PROPOSAL approval; approval merges it)')

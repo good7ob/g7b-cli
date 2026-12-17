@@ -424,6 +424,18 @@ The git `pre-push` hook runs `good7ob agent hook git-pre-push <remote> <url>` wi
 
 A registered runner (`agent listen`) claims with `sessionId=r<runnerId base36>_<taskId base36>` (at most 10 characters) (the server opens the lease for that session), the forwarded command gets `GOOD7OB_TASK_ID` and `G7B_SESSION_ID`, and `agent listen` renews the lease every 20 minutes while the slot is busy.
 
+**`--task` on the platform commands.** `prd import-file`, `prd request-approval`, `design create`, `design submit-review`, `ui version create` and `ui preview add` take a repeatable `--task <ref>`: the tasks this work belongs to. When the command succeeds the platform links them to the object and starts them.
+
+```bash
+good7ob design create --product 10 --type arc --title "总体架构" --file arc.md --task 41-5 --task 166
+```
+
+- A `<ref>` is an internal id (a bare number) or a display number (`41-5`, looked up in the same scope as `agent start`). At most 10, all in one project of the object's product. The display number of a top-level task (`#41`) is refused: use its internal id (the ID column of `good7ob pm task list`, or `taskId=` in the address of the task page). A malformed ref, more than 10, or a display number that cannot be found stops the command before anything is written. An internal id is sent unchecked (except by `ui version create`): if you cannot see that task, the operation still goes through and the task's line says so. Tasks the server does not accept (1001: another project, organization or product) make it refuse the whole command.
+- `ui version create --task` **replaces** the tasks linked to the screen (those you can see), so name the ones to keep as well; the other five add to the linked ones. It therefore reads every task first (`GET /progress/tasks/{id}`) and creates nothing when one cannot be read. A screen with more than 10 linked tasks would lose some: change those on the web page.
+- The result of each task goes to stderr (`✓` started or already in progress, `⚠` anything else, with the reason; each line ends with the internal id), so `--json` on stdout stays as it was. A `⚠` does not change the exit code: the operation itself succeeded. An AI employee needs the task-write capability, and the task has to be in its product scope.
+- A task without a result is never shown as started. With no results at all the CLI says it cannot confirm anything: either the server is too old for `--task` (it ignores it), or all the tasks were linked before and are completed / cancelled. When other tasks have results, the server does support it and the second reason is the usual one.
+- Without `--task` the request is unchanged. An operation also starts the tasks linked to the object before; if the server reports any, they are listed on stderr too.
+
 #### Profiles and enrollment (`--profile`, `agent enroll`)
 
 A **profile** is a separate identity on one machine: its own key, API address, work slot, heartbeat entries, `runner.log`, `runs/`, cache, sync and worktree state, all under `~/.good7ob-profiles/<name>/`. Select it with the global `--profile <name>` (before the command) or env `GOOD7OB_PROFILE`; child processes (the heartbeat loop, the forward command and every `good7ob` it runs) inherit it. Without a profile nothing changes: `~/.good7ob` (`~/.good7ob-<flavor>` for a dev clone, e.g. `~/.good7ob-net`). Each profile has its own work slot, so `agent listen` of two profiles can run side by side, one per AI employee. A profile's own key wins over `GOOD7OB_API_KEY`; its API address is the one stored by `agent enroll` (else the install's default).
@@ -557,9 +569,9 @@ Design documents of a product (`/forge/products/{productId}/designs`): upload Ma
 ```bash
 good7ob design list --product 10 [--type arc|api|db|other] [--status draft|reviewing|published|archived] [-k <text>] [--page n] [--limit n]
 good7ob design get arc-0003 --product 10 [--out arc-0003.md] [--json]   # body included; --out saves it byte for byte
-good7ob design create --product 10 --type arc --title "总体架构" --file arc.md   # draft; prints the number
+good7ob design create --product 10 --type arc --title "总体架构" --file arc.md [--task 41-5]   # draft; prints the number; --task: see Task status sync
 good7ob design update arc-0003 --product 10 --file arc.md [--title "新标题"]       # drafts only
-good7ob design submit-review arc-0003 --product 10 [--note "请评审"]             # prints the approval ID
+good7ob design submit-review arc-0003 --product 10 [--note "请评审"] [--task 41-5]   # prints the approval ID
 good7ob design propose api-0001 --product 10 --file api.md [--note "补充错误码"]   # published documents only
 good7ob design versions api-0001 --product 10
 ```
