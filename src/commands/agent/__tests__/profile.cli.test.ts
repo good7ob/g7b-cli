@@ -356,16 +356,19 @@ describe('agent enroll: default Claude Code forward command', () => {
     expect(command).toContain(`cd '${path.join(profileRoot('org115-emp41'), 'work')}'`);
     expect(command).toContain(`> '${path.join(profileRoot('org115-emp41'), 'runs', 'task-{taskId}.log')}' 2>&1`);
     expect(command).toContain('--allowedTools "Bash(good7ob *)" "Bash(git *)" "Bash(gh *)" "Bash(npm *)" "Bash(npx *)" Read Edit Write Glob Grep');
-    for (const part of ['good7ob pm task get {taskId} --json', 'g7b #{taskId}', '只运行一次 good7ob agent done {taskId}']) {
+    for (const part of ['good7ob pm task get {taskId} --json', 'g7b #{taskId}', '只运行一次 good7ob agent end {taskId} --done --summary']) {
       expect(DEFAULT_PROMPT).toContain(part);
     }
+    expect(DEFAULT_PROMPT).toContain('good7ob agent end {taskId} --blocked');
+    expect(DEFAULT_PROMPT).not.toContain('agent done');
+    expect(DEFAULT_PROMPT).not.toMatch(/["$`\\]/);
     expect(describeEnroll(r)).toContain('已配置默认的 Claude Code 转发命令（可用 good7ob --profile org115-emp41 config set agent.forward.command 修改）');
     expect(describeEnroll(r)).not.toContain('未配置转发命令');
   });
 
   it('the default prompt asks the task owner a Question and stops instead of deciding itself (rp-pm-wf-0058 / 0059, TC-3374)', () => {
     expect(DEFAULT_PROMPT).toContain('good7ob question create --type choice --source ai --task {taskId}');
-    expect(DEFAULT_PROMPT).toContain('good7ob agent done {taskId} --status blocked');
+    expect(DEFAULT_PROMPT).toContain('good7ob agent end {taskId} --blocked');
     expect(DEFAULT_PROMPT).not.toContain('--assignee-employee self');
     expect(DEFAULT_PROMPT).not.toContain('question answer');
     expect(DEFAULT_PROMPT).not.toContain('不要停下来等人');
@@ -386,7 +389,7 @@ describe('agent enroll: default Claude Code forward command', () => {
     expect(home).toBe(process.env.HOME);
     expect(profile).toBe('org115-emp41');
     expect(prompt).toContain('good7ob pm task get 9 --json');
-    expect(prompt).toContain('good7ob agent done 9');
+    expect(prompt).toContain('good7ob agent end 9 --done --summary');
   });
 
   it('warns when claude is not on PATH, but still writes the command', async () => {

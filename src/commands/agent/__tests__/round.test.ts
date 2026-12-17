@@ -3,7 +3,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { resolveAgentConfig } from '../config';
-import { Api, runRound } from '../round';
+import { Api, claimPath, runRound } from '../round';
+import { runnerSessionId } from '../leaseRenew';
 import { AgentStateStore, IDLE, busyState } from '../state';
 
 const T0 = Date.parse('2026-10-06T00:00:00.000Z');
@@ -76,6 +77,7 @@ describe('runRound', () => {
     expect(await run({ runnerId: 7, model: 'claude-sonnet-4-5' })).toBe('/progress/tasks/11/claim?runnerId=7&model=claude-sonnet-4-5');
     expect(await run({ model: 'gpt 5/x' })).toBe('/progress/tasks/11/claim?model=gpt+5%2Fx');
     expect(await run({ runnerId: 7 })).toBe('/progress/tasks/11/claim?runnerId=7');
+    expect(await run({ runnerId: 7, leaseSession: true })).toBe('/progress/tasks/11/claim?runnerId=7&sessionId=r7_b');
     expect(await run({ runnerId: 7, model: '  ' })).toBe('/progress/tasks/11/claim?runnerId=7');
   });
 
@@ -171,3 +173,57 @@ describe('runRound', () => {
     expect(store.read()).toEqual(slot);
   });
 });
+
+describe('prd-0192 runner session (arc-0008 §8.11)', () => {
+  it('TS-79 注册过的 Runner 领取时带 sessionId=r<runner36>_<task36>，槽位记下会话号', async () => {
+    expect(claimPath(165, 12, 'claude-sonnet-4-6', 'rc_4l')).toBe('/progress/tasks/165/claim?runnerId=12&model=claude-sonnet-4-6&sessionId=rc_4l');
+    expect(claimPath(165)).toBe('/progress/tasks/165/claim');
+    const { store, api, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165, status: 'in_progress' }) });
+    const forward = vi.fn(async () => undefined);
+    await runRound({ ...deps, runnerId: 12, leaseSession: true }, forward);
+    expect(api.post.mock.calls[0][0]).toContain('sessionId=rc_4l');
+    expect(store.read()).toMatchObject({ status: 'busy', taskId: 165, sessionId: 'rc_4l' });
+    expect(forward).toHaveBeenCalledWith(expect.objectContaining({ id: 165, sessionId: 'rc_4l' }));
+  });
+  it('M6 注册过的 Runner 但单独运行 agent next（没有 leaseSession）：不带 sessionId，槽里也不记', async () => {
+    const { store, api, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165 }) });
+    await runRound({ ...deps, runnerId: 12 });
+    expect(api.post.mock.calls[0][0]).toBe('/progress/tasks/165/claim?runnerId=12');
+    expect((store.read() as any).sessionId).toBeUndefined();
+  });
+  it('没注册 Runner（agent next 单用）不带 sessionId（DD7 接管）', async () => {
+    expect(runnerSessionId(undefined, 165)).toBeUndefined();
+    const { store, api, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165 }) });
+    await runRound(deps);
+    expect(api.post.mock.calls[0][0]).toBe('/progress/tasks/165/claim');
+    expect((store.read() as any).sessionId).toBeUndefined();
+  });
+});
+
+describe('M4 转交给命令时把子进程 pid 记进工作槽', () => {
+  it('forward 返回 pid → 槽里有 childPid；返回 undefined（webhook / 命令已退出）不写', async () => {
+    const { store, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165 }) });
+    await runRound({ ...deps, runnerId: 12, leaseSession: true }, async () => 4242);
+    expect(store.read()).toMatchObject({ status: 'busy', taskId: 165, childPid: 4242 });
+    const b = setup({ get: async () => [{ id: 166 }], post: async () => ({ id: 166 }) });
+    await runRound({ ...b.deps, runnerId: 12 }, async () => undefined);
+    expect((b.store.read() as any).childPid).toBeUndefined();
+  });
+  it('N4 转交已成功、记 childPid 失败：只记日志，不退回任务，槽保持 busy', async () => {
+    const { store, api, deps } = setup({ get: async () => [{ id: 165 }], post: async () => ({ id: 165 }) });
+    const log = vi.fn();
+    const real = store.withLock.bind(store);
+    let calls = 0;
+    vi.spyOn(store, 'withLock').mockImplementation(async (fn: any) => {
+      calls += 1;
+      if (calls === 2) throw new Error('lock timeout');
+      return real(fn);
+    });
+    const r = await runRound({ ...deps, runnerId: 12, leaseSession: true, log }, async () => 4242);
+    expect(r.kind).toBe('claimed');
+    expect(api.post).not.toHaveBeenCalledWith(expect.stringContaining('/release'), expect.anything());
+    expect(store.read()).toMatchObject({ status: 'busy', taskId: 165 });
+    expect(log.mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/记录子进程 pid 4242 失败.*lock timeout/);
+  });
+});
+

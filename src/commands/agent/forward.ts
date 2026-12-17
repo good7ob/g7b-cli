@@ -6,6 +6,7 @@
 import axios from 'axios';
 import { spawn } from 'child_process';
 import { createHmac } from 'crypto';
+import { SESSION_ENV } from '../../services/session';
 
 export interface ForwardTask {
   id: number;
@@ -18,6 +19,8 @@ export interface ForwardTask {
   runId?: number | null;
   stepId?: number | null;
   nodeCode?: string | null;
+  /** prd-0192: agent-exec session the claim opened; the child runs `agent start / end` and the hooks as it. */
+  sessionId?: string | null;
 }
 
 const ALLOWED_PLACEHOLDERS = new Set(['taskId', 'taskNo']);
@@ -83,28 +86,54 @@ export async function forwardWebhook(url: string, secret: string, task: ForwardT
 /** Marks the forwarded session with the step it was handed; `run/sessionUsage.ts` charges session tokens only then. */
 export const SLOT_STEP_ENV = 'GOOD7OB_SLOT_STEP_ID';
 
+/** The task the forwarded session works on (prd-0192 DD3: the hook's first id source). */
+export const TASK_ENV = 'GOOD7OB_TASK_ID';
+const SESSION_ID_ENV = SESSION_ENV;
+
 /**
- * Child environment: this process's, the profile's extra variables (model keys), and {@link SLOT_STEP_ENV} for an
- * assigned step (a marker inherited from a parent is dropped so it never names another step).
+ * Child environment: this process's, the profile's extra variables (model keys), {@link SLOT_STEP_ENV} for an
+ * assigned step, {@link TASK_ENV} and the claim's session as `G7B_SESSION_ID` (prd-0192, arc-0008 §8.11). A marker
+ * or session inherited from a parent is dropped so it never names another step / session.
  */
-export function childEnv(task: Pick<ForwardTask, 'stepId'>, extra?: Record<string, string>, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function childEnv(task: Pick<ForwardTask, 'id' | 'stepId' | 'sessionId'>, extra?: Record<string, string>, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   // fix: BUG-634 review M2 — only the forwarded session may charge its tokens to the step
-  const rest: NodeJS.ProcessEnv = Object.fromEntries(Object.entries({ ...base, ...(extra ?? {}) }).filter(([k]) => k !== SLOT_STEP_ENV));
-  return task.stepId != null ? { ...rest, [SLOT_STEP_ENV]: String(task.stepId) } : rest;
+  const rest: NodeJS.ProcessEnv = Object.fromEntries(
+    Object.entries({ ...base, ...(extra ?? {}) }).filter(([k]) => k !== SLOT_STEP_ENV && k !== SESSION_ID_ENV)
+  );
+  return {
+    ...rest,
+    ...(task.stepId != null ? { [SLOT_STEP_ENV]: String(task.stepId) } : {}),
+    [TASK_ENV]: String(task.id),
+    ...(task.sessionId ? { [SESSION_ID_ENV]: task.sessionId } : {}),
+  };
 }
 
 /**
  * Starts the command detached; failure = spawn error or non-zero exit within `watchMs`.
  * `env` = extra variables for the child on top of this process's (a profile's env file: model keys).
+ * Resolves with the child's pid when it is still running after `watchMs` (listen renews the lease only while it
+ * lives, 12-16 review M4); a command that already exited 0 (it backgrounded the agent itself) gives undefined.
  */
-export function forwardCommand(template: string, task: ForwardTask, watchMs = 2000, env?: Record<string, string>): Promise<void> {
+/**
+ * N8: `onExit` keeps listening after the hand-over, so listen knows at once when the child it started ends (a pid
+ * check alone can be fooled by a reused pid). The child is unref'd: it never keeps listen's process alive.
+ */
+export function forwardCommand(
+  template: string,
+  task: ForwardTask,
+  watchMs = 2000,
+  env?: Record<string, string>,
+  onExit?: (pid: number) => void
+): Promise<number | undefined> {
   const command = renderCommand(template, task);
   return new Promise((resolve, reject) => {
     const child = spawn(command, { shell: true, detached: true, stdio: 'ignore', env: childEnv(task, env) });
     const timer = setTimeout(() => {
       child.removeAllListeners();
+      const pid = child.pid;
+      if (onExit && pid != null) child.once('exit', () => onExit(pid));
       child.unref();
-      resolve();
+      resolve(pid);
     }, watchMs);
     child.once('error', (e) => {
       clearTimeout(timer);
@@ -112,7 +141,7 @@ export function forwardCommand(template: string, task: ForwardTask, watchMs = 20
     });
     child.once('exit', (code, signal) => {
       clearTimeout(timer);
-      if (code === 0) resolve();
+      if (code === 0) resolve(undefined);
       else reject(new Error(`命令 ${watchMs}ms 内退出 (code=${code}${signal ? `, signal=${signal}` : ''}): ${command}`));
     });
   });

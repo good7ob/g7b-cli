@@ -53,6 +53,7 @@ jobs:
           mv good7ob-cli-*.tgz good7ob-cli.tgz
           sha256sum good7ob-cli.tgz | awk '{print $1}' > good7ob-cli.tgz.sha256
           tar -tzf good7ob-cli.tgz | grep -q '^package/dist/index.js$'
+          tar -tzf good7ob-cli.tgz | grep -q '^package/assets/skills/good7ob-task-sync/SKILL.md$'
           # a dev flavor file must never ship (it would point every install at a dev backend)
           ! tar -tzf good7ob-cli.tgz | grep -q 'dev-env.json'
 

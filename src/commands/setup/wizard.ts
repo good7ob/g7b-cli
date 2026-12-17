@@ -8,6 +8,8 @@
  *   3. login        a test prompt must answer a fixed text; else login guidance, Enter retries (--yes: fail)
  *   4. forward      Claude: the command enroll wrote; Gemini / Codex: the same structure with their own call
  *   5. MCP          `npx add-mcp` into the profile's work dir, the key referenced as ${GOOD7OB_MCP_KEY}
+ *   5b. hooks       task status sync (prd-0192): `agent hooks install --scope project` into the same work dir;
+ *                   a failure only warns (`--no-hooks` skips it)
  *   6. service      test prompt again in the service's environment (design 7.7-4: setup-token / API key fallback),
  *                   install, wait ≤ 60 s for the first heartbeat, print 已上线 and the stop / uninstall commands
  *
@@ -35,6 +37,7 @@ import { readListenStatus } from '../agent/listenStatus';
 import { KEY_INVALID_MESSAGE } from '../agent/runner';
 import { InstallResult, SpecOptions, Sys, controlHints, readConfigFile, serviceRunEnv, tail } from '../service/service';
 import { ServiceSpec, serviceLogFile } from '../service/spec';
+import { HooksOptions, PartResult } from '../agent/hooks/install';
 
 export const READY_TEXT = 'GOOD7OB_SETUP_OK';
 export const TEST_PROMPT = `Reply with exactly this text and nothing else: ${READY_TEXT}`;
@@ -90,6 +93,8 @@ export interface SetupDeps {
   home: string;
   /** Directory of the running node (npx sits next to it). */
   nodeDir: string;
+  /** prd-0192: `agent hooks install` (installTaskSync). */
+  installHooks(o: HooksOptions): PartResult[];
 }
 
 export interface SetupOptions {
@@ -102,6 +107,8 @@ export interface SetupOptions {
   mcp?: boolean;
   /** false = do not install the service (`--no-service`), e.g. a container running listen in the foreground. */
   service?: boolean;
+  /** false = skip the task status sync hooks (`--no-hooks`). */
+  hooks?: boolean;
   heartbeatTimeoutMs?: number;
 }
 
@@ -111,6 +118,7 @@ export interface SetupResult {
   profileDir: string;
   reused: boolean;
   mcp: 'configured' | 'skipped' | 'failed';
+  hooks: 'installed' | 'skipped' | 'failed';
   online: boolean;
 }
 
@@ -428,6 +436,32 @@ export async function waitForHeartbeat(d: SetupDeps, dir: string, sinceMs: numbe
   }
 }
 
+/**
+ * Task status sync (prd-0192, TS-30): the Claude Code hooks, skill and AGENTS.md block go into the profile's work dir
+ * (`--scope project`), where the runner's sessions start. Never fails setup: the runner works without it.
+ */
+export function configureHooks(d: SetupDeps, e: Enrollment): 'installed' | 'failed' {
+  const work = path.join(e.profileDir, 'work');
+  try {
+    const rows = d.installHooks({
+      scope: 'project', cwd: work, home: d.home, cli: 'good7ob',
+      claude: true, skill: true, codex: true, git: true, gitTemplate: false, dryRun: false,
+      // N6: the runner's sessions carry GOOD7OB_TASK_ID, so this work dir needs no repository link
+      runnerWorkDir: true,
+    });
+    const failed = rows.filter((r) => r.action === 'failed');
+    if (failed.length) {
+      d.io.warn(`! 任务同步 hooks 安装失败（不影响执行任务）: ${failed.map((r) => `${r.path}${r.note ? `（${r.note}）` : ''}`).join('；')}`);
+      return 'failed';
+    }
+    d.io.log(`✓ 已安装任务同步 hooks（${work}，--scope project）`);
+    return 'installed';
+  } catch (err) {
+    d.io.warn(`! 任务同步 hooks 安装失败（不影响执行任务）: ${err instanceof Error ? err.message : String(err)}`);
+    return 'failed';
+  }
+}
+
 // ---------------------------------------------------------------- all steps
 
 export async function runSetup(o: SetupOptions, d: SetupDeps): Promise<SetupResult> {
@@ -437,7 +471,8 @@ export async function runSetup(o: SetupOptions, d: SetupDeps): Promise<SetupResu
   await ensureLogin(d, o, tool, bin, e);
   configureForward(d, e, tool);
   const mcp = o.mcp === false ? 'skipped' : await configureMcp(d, e, tool);
-  const base = { tool, profile: e.profile, profileDir: e.profileDir, reused: e.reused, mcp } as const;
+  const hooks = o.hooks === false ? 'skipped' : configureHooks(d, e);
+  const base = { tool, profile: e.profile, profileDir: e.profileDir, reused: e.reused, mcp, hooks } as const;
   if (o.service === false) {
     d.io.log(`✓ 配置完成（未安装后台服务）。前台运行: good7ob --profile ${e.profile} agent listen`);
     return { ...base, online: false };

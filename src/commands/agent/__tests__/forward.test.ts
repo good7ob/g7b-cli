@@ -55,9 +55,19 @@ describe('forwardCommand', () => {
     await expect(forwardCommand('exit 3', task, 1000)).rejects.toThrow(/code=3/);
   });
 
-  it('succeeds when the command exits 0 or keeps running', async () => {
+  it('succeeds when the command exits 0 or keeps running; a running command yields its pid (M4)', async () => {
     await expect(forwardCommand('true {taskId}', task, 1000)).resolves.toBeUndefined();
-    await expect(forwardCommand('sleep 1', task, 100)).resolves.toBeUndefined();
+    const pid = await forwardCommand('sleep 1', task, 100);
+    expect(typeof pid).toBe('number');
+    expect(() => process.kill(pid as number, 0)).not.toThrow();
+  });
+  it('N8 转交后子进程退出：exit 监听还在，回调给出 pid', async () => {
+    const onExit = vi.fn();
+    const pid = await forwardCommand('sleep 0.4', task, 100, undefined, onExit);
+    expect(typeof pid).toBe('number');
+    expect(onExit).not.toHaveBeenCalled();
+    for (let i = 0; i < 50 && !onExit.mock.calls.length; i++) await new Promise((r) => setTimeout(r, 50));
+    expect(onExit).toHaveBeenCalledWith(pid);
   });
 });
 
@@ -90,10 +100,18 @@ describe('agent config', () => {
 // fix: BUG-634 review M2 — only the forwarded session may charge its tokens to the step it was handed
 describe('childEnv', () => {
   it('marks the forwarded session with the step it works on, on top of the base and profile env', () => {
-    expect(childEnv({ ...task, stepId: 45 }, { K: 'v' }, { PATH: '/bin' })).toEqual({ PATH: '/bin', K: 'v', GOOD7OB_SLOT_STEP_ID: '45' });
+    expect(childEnv({ ...task, stepId: 45 }, { K: 'v' }, { PATH: '/bin' })).toEqual({ PATH: '/bin', K: 'v', GOOD7OB_SLOT_STEP_ID: '45', GOOD7OB_TASK_ID: '42' });
   });
 
   it('a free-pool task (no step) gets no marker, and a stale marker from the parent is dropped', () => {
-    expect(childEnv({ ...task, stepId: null }, undefined, { PATH: '/bin', GOOD7OB_SLOT_STEP_ID: '9' })).toEqual({ PATH: '/bin' });
+    expect(childEnv({ ...task, stepId: null }, undefined, { PATH: '/bin', GOOD7OB_SLOT_STEP_ID: '9' })).toEqual({ PATH: '/bin', GOOD7OB_TASK_ID: '42' });
+  });
+
+  it('子进程环境有 GOOD7OB_TASK_ID 与 G7B_SESSION_ID；没有会话号时清掉继承来的', () => {
+    expect(childEnv({ id: 165, stepId: null, sessionId: 'rc_4l' }, undefined, { PATH: '/bin' }))
+      .toMatchObject({ GOOD7OB_TASK_ID: '165', G7B_SESSION_ID: 'rc_4l', PATH: '/bin' });
+    const env = childEnv({ id: 165, stepId: null, sessionId: null }, undefined, { G7B_SESSION_ID: 'stale', GOOD7OB_TASK_ID: '9' });
+    expect(env.G7B_SESSION_ID).toBeUndefined();
+    expect(env.GOOD7OB_TASK_ID).toBe('165');
   });
 });

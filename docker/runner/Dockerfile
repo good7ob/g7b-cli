@@ -18,6 +18,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY tsconfig.json README.md ./
 COPY src ./src
+COPY assets ./assets
 # dev-env.json would pin the install to a dev backend (src/services/flavor.ts); the image is a release install
 RUN test ! -e dev-env.json \
  && mkdir /out \

@@ -46,19 +46,32 @@ export function withInfraOrg<T extends AxiosRequestConfig>(config: T, orgId: num
   return { ...config, headers: { ...config.headers, 'X-Org-Id': String(orgId) } } as T;
 }
 
+/**
+ * The key every request carries: a profile's own key, else GOOD7OB_API_KEY, else the stored key ('' = none).
+ * Shared with the task-sync hooks, which use their own HTTP port (commands/agent/hook/hookHttp.ts).
+ */
+export function resolveApiKey(
+  cfg: { profileName(): string | undefined; get(k: string): any } = configService,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const profileKey = cfg.profileName() ? cfg.get('apiKey') : '';
+  return profileKey || env.GOOD7OB_API_KEY || cfg.get('apiKey') || '';
+}
+
 export class ApiClient {
   private instance: AxiosInstance;
   private baseURL: string;
   private apiKey: string;
   private infraOrgId: number | undefined;
+  /** See explainsSeatErrors. */
+  private seatErrorsExplained = false;
 
   constructor() {
     // The URL is the install's own (prod for a release, dev-env.json for a dev clone, see flavor.ts), never configurable.
     // GOOD7OB_API_KEY still overrides the key (CI, one-off admin tokens) — except over a profile's own key: a profile
     // is an explicit identity, and its agent's children inherit the shell's GOOD7OB_API_KEY too (g7b #3632).
     this.baseURL = configService.get('apiUrl');
-    const profileKey = configService.profileName() ? configService.get('apiKey') : '';
-    this.apiKey = profileKey || process.env.GOOD7OB_API_KEY || configService.get('apiKey') || '';
+    this.apiKey = resolveApiKey();
 
     this.instance = axios.create({
       baseURL: this.baseURL,
@@ -101,7 +114,9 @@ export class ApiClient {
         if (error.response?.status === 401) {
           console.error('Authentication failed. Please check your API key.');
         } else if (error.response?.status === 403) {
-          console.error('Permission denied.');
+          // a seat refusal a command explains itself (agent start / end) is said once, not twice
+          const explained = this.seatErrorsExplained && error.response?.data?.code === 'SEAT_PERMISSION_DENIED';
+          if (!explained) console.error('Permission denied.');
         } else if (error.response?.status === 404) {
           console.error('Resource not found.');
         } else if (error.message === 'Network Error') {
@@ -110,6 +125,14 @@ export class ApiClient {
         return Promise.reject(error);
       }
     );
+  }
+
+  /**
+   * Declared by a command that prints its own text for SEAT_PERMISSION_DENIED (agent start / end), for the rest of
+   * this process: the interceptor then leaves that 403 to it. Every other command keeps the generic line.
+   */
+  explainsSeatErrors(): void {
+    this.seatErrorsExplained = true;
   }
 
   /** Send a header with every later request of this process (the file commands mark themselves as the CLI). */

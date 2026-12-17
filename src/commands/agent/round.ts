@@ -8,6 +8,7 @@ import { AgentConfig } from './config';
 import { ForwardTask } from './forward';
 import { isAssignedToOther, isJobMismatch, isKeyRejected } from './runner';
 import { AgentState, AgentStateStore, BusyState, IDLE, RemoteStatus, advance, busyState } from './state';
+import { runnerSessionId } from './leaseRenew';
 
 export interface Api {
   get(url: string, params?: Record<string, any>): Promise<any>;
@@ -22,6 +23,11 @@ export interface RoundDeps {
   runnerId?: number;
   /** Model id the runner will use, sent as `&model=` on claim (backend model policy); omitted when unset. */
   model?: string;
+  /**
+   * prd-0192: only listen / the Runner opens an agent-exec session with its claim (`&sessionId=`).
+   * A lone `agent next` claims without one, the hook's DD7 takeover owns that session.
+   */
+  leaseSession?: boolean;
   now?: () => number;
   log?: (msg: string) => void;
 }
@@ -43,11 +49,13 @@ export function releaseTask(api: Api, taskId: number, reason: string): Promise<a
   return api.post(`/progress/tasks/${taskId}/release`, { reason });
 }
 
-export function claimPath(taskId: number, runnerId?: number, model?: string): string {
+export function claimPath(taskId: number, runnerId?: number, model?: string, sessionId?: string): string {
   const q = new URLSearchParams();
   if (runnerId != null) q.set('runnerId', String(runnerId));
   const m = model?.trim();
   if (m) q.set('model', m);
+  // prd-0192 (api-0004 §6.3 C3): the claim opens the agent-exec lease for this session
+  if (sessionId) q.set('sessionId', sessionId);
   const qs = q.toString();
   return `/progress/tasks/${taskId}/claim${qs ? `?${qs}` : ''}`;
 }
@@ -63,6 +71,7 @@ export function toForwardTask(state: BusyState): ForwardTask {
     runId: state.runId ?? null,
     stepId: state.stepId ?? null,
     nodeCode: state.nodeCode ?? null,
+    sessionId: state.sessionId ?? null,
   };
 }
 
@@ -116,7 +125,7 @@ export async function reconcile(deps: RoundDeps): Promise<AgentState> {
  * against the assignment, a 409 `ASSIGNED_TO_OTHER` means it is another runner's and is skipped, never fought over.
  */
 async function claimNext(deps: RoundDeps): Promise<{ task: any | null; refused: number[] }> {
-  const { api, cfg, runnerId, model } = deps;
+  const { api, cfg, runnerId, model, leaseSession } = deps;
   const log = deps.log ?? (() => undefined);
   const params: Record<string, any> = {};
   if (cfg.projectId) params.projectId = cfg.projectId;
@@ -125,9 +134,10 @@ async function claimNext(deps: RoundDeps): Promise<{ task: any | null; refused: 
   const refused: number[] = [];
   for (const item of queue) {
     try {
-      const claimed = await api.post(claimPath(item.id, runnerId, model));
+      const sessionId = leaseSession ? runnerSessionId(runnerId, item.id) : undefined;
+      const claimed = await api.post(claimPath(item.id, runnerId, model, sessionId));
       // The claim answer is the bare task; keep the queue item's assignment / node brief next to it.
-      return { task: { ...item, ...(claimed || {}) }, refused };
+      return { task: { ...item, ...(claimed || {}), ...(sessionId ? { sessionId } : {}) }, refused };
     } catch (e) {
       if (isKeyRejected(e)) throw e;
       if (isConflict(e) && isAssignedToOther(e)) {
@@ -148,7 +158,7 @@ async function claimNext(deps: RoundDeps): Promise<{ task: any | null; refused: 
 /** `forward` given (listen): hand the claimed task over; on failure release it and free the slot. */
 export async function runRound(
   deps: RoundDeps,
-  forward?: (task: ForwardTask) => Promise<void>
+  forward?: (task: ForwardTask) => Promise<number | undefined | void>
 ): Promise<RoundResult> {
   const { api, store, cfg } = deps;
   const now = deps.now ?? Date.now;
@@ -168,10 +178,9 @@ export async function runRound(
 
   if (result.kind !== 'claimed' || !forward) return result;
   const slot = result.state;
+  let pid: number | undefined | void;
   try {
-    await forward(toForwardTask(slot));
-    log(`任务 #${slot.taskId} 已转交本机 agent`);
-    return result;
+    pid = await forward(toForwardTask(slot));
   } catch (e) {
     const error = msgOf(e);
     log(`任务 #${slot.taskId} 转交失败: ${error}`);
@@ -190,4 +199,17 @@ export async function runRound(
     });
     return { kind: 'forward_failed', state: IDLE, task: result.task, error };
   }
+  log(`任务 #${slot.taskId} 已转交本机 agent`);
+  if (typeof pid === 'number' && pid > 0) {
+    // N4: the hand-over worked; failing to note the pid only costs the renewer its liveness check, never the task
+    try {
+      await store.withLock(async () => {
+        const cur = store.read();
+        if (cur.status !== 'idle' && cur.taskId === slot.taskId) store.write({ ...cur, childPid: pid as number });
+      });
+    } catch (e) {
+      log(`任务 #${slot.taskId} 已转交，但记录子进程 pid ${pid} 失败（续期不做存活检查）: ${msgOf(e)}`);
+    }
+  }
+  return result;
 }

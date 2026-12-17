@@ -8,25 +8,29 @@
 
 import { Command } from 'commander';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import apiClient from '../../services/ApiClient';
 import configService from '../../services/ConfigService';
 import { dataDir, runnerLogFile } from '../../services/flavor';
 import { activeProfile, readEnvFile } from '../../services/profile';
 import { InputError, collect, parseId } from '../../utils/cliHelpers';
-import { describeRunError, doneBody, failBody, stepLost } from '../run/input';
-import { describeFinish, finishStep, resolveOrg } from '../run/steps';
+import { describeRunError, stepLost } from '../run/input';
 import { INTERVAL_MS as HEARTBEAT_INTERVAL_MS, finish as finishHeartbeat, sendBeat } from '../heartbeat';
 import { runLoop } from '../heartbeat/loop';
 import { writeEntry as writeHeartbeatEntry } from '../heartbeat/state';
 import { AgentConfig, requireForward, resolveAgentConfig } from './config';
 import {
   EXIT_HELD,
+  SEAT_DENIED_TEXT,
+  SignalExtra,
   describeConflict,
   describeEnd,
+  describeSignalLine,
   describeStart,
   endBody,
   execPath,
+  isSeatDenied,
   parseEstimate,
   parseOutcome,
   holderOf,
@@ -53,9 +57,16 @@ import {
 import { updateListenStatus } from './listenStatus';
 import { AgentState, AgentStateStore, IDLE, RunnerRegistration } from './state';
 import { registerUsageCommands } from './usageCommand';
-
-/** Step failure message of `agent done --status blocked` without --summary. */
-const BLOCKED_DEFAULT_MESSAGE = '等待人决定后继续（AI 已停止，未替人决定）';
+import { registerHookCommands } from './hook';
+import { registerHooksCommands } from './hooks';
+import { reportSlotStep, slotHoldsStep } from './slotStep';
+import { createChildTracker, createLeaseRenewer } from './leaseRenew';
+import { SessionStateStore } from './hook/sessionState';
+import { installedSkillVersion } from './hook/versionCheck';
+import { describeResolved, resolveTaskRefForSync } from '../pm/task/ref';
+import { session10Of } from '../../services/session';
+import { clientInfo, describeSignal } from '../../services/taskSync';
+import { CLI_VERSION } from '../../services/version';
 
 const EXIT_BUSY = 3;
 const EXIT_EMPTY = 4;
@@ -74,12 +85,81 @@ function fail(prefix: string, e: unknown): never {
 
 /** agent start / end failure: a 409 holder is a state (exit 3, like "busy"), anything else is a plain failure. */
 function failExec(prefix: string, e: unknown, json: boolean | undefined, hintForce: boolean): never {
+  if (isSeatDenied(e)) {
+    if (json) console.log(JSON.stringify({ status: 'seat_denied', message: msgOf(e) }, null, 2));
+    console.error(`✗ ${prefix}: ${SEAT_DENIED_TEXT}`);
+    process.exit(1);
+  }
   const holder = holderOf(e);
   if (!holder) return fail(prefix, e);
   if (json) console.log(JSON.stringify({ status: 'conflict', message: msgOf(e), holder }, null, 2));
   else console.error(describeConflict(e, holder, hintForce));
   process.exit(EXIT_HELD);
 }
+
+/** A run-step report failed (`agent done` / `agent end --done|--blocked`): say why, exit 1. */
+function failStep(e: unknown): never {
+  console.error(e instanceof InputError ? `✗ 参数错误: ${e.message}` : `✗ 回报步骤完成失败: ${describeRunError(e)}`);
+  if (stepLost(e)) console.error('  该步骤已不属于本机：确认后用 good7ob agent reset --keep-runner 清空本地槽，或加 --no-step 直接改任务状态');
+  process.exit(1);
+}
+
+/** prd-0192 (api-0004 §6.8 第 4 条): `<task>` is an internal id, or a display number resolved through by-no. */
+async function resolveExecTask(ref: string): Promise<{ id: number; ref: string; displayNo: string | null }> {
+  const raw = String(ref ?? '').trim();
+  const resolved = await resolveTaskRefForSync(raw, process.cwd());
+  const line = describeResolved(raw, resolved);
+  if (line) console.error(line);
+  const displayNo = resolved.task ? String(resolved.task.taskNo ?? raw).replace(/^#/, '') : null;
+  return { id: parseId(resolved.id, 'task'), ref: raw, displayNo };
+}
+
+// the rules version a SKILL call follows is the installed skill's (project first, then user), as in the hook
+const skillClient = () => clientInfo(CLI_VERSION, installedSkillVersion(process.cwd(), os.homedir()));
+const skillExtra = (ref: string): SignalExtra => ({
+  trigger: { type: 'MANUAL_CMD', idSource: 'EXPLICIT', ref },
+  client: skillClient(),
+});
+
+/** signal.outcome IGNORED (e.g. NO_PERMISSION / SEAT): the call went through but nothing changed → exit 1. */
+function exitIfIgnored(r: any, json: boolean | undefined): void {
+  if (r?.signal?.outcome !== 'IGNORED') return;
+  if (json) console.log(JSON.stringify(r, null, 2));
+  console.error(`✗ ${describeSignal(r.signal)}`);
+  process.exit(1);
+}
+
+/** The hook and the skill share one session state file (rp-pm-sync-0011); failing to write it never fails the command. */
+function rememberSessionTask(sessionId: string, taskId: number, displayNo: string | null, r: any): void {
+  try {
+    const store = new SessionStateStore();
+    const key = session10Of(sessionId);
+    const cur = store.read(key);
+    const at = new Date().toISOString();
+    const same = cur?.taskId === taskId;
+    store.write(key, {
+      taskId,
+      displayNo: r?.signal?.taskNo ?? displayNo ?? (same ? cur!.displayNo : null),
+      startedAt: same ? cur!.startedAt : at,
+      renewedAt: at,
+    });
+  } catch {
+    /* the lease on the server is what counts */
+  }
+}
+
+function forgetSessionTask(sessionId: string | undefined, taskId: number): void {
+  if (!sessionId) return;
+  try {
+    const store = new SessionStateStore();
+    const key = session10Of(sessionId);
+    if (store.read(key)?.taskId === taskId) store.remove(key);
+  } catch {
+    /* see rememberSessionTask */
+  }
+}
+
+const withSignal = (text: string, r: any) => [text, describeSignalLine(r)].filter(Boolean).join('\n');
 
 function loadConfig(): AgentConfig {
   return resolveAgentConfig(configService.get('agent'));
@@ -94,8 +174,15 @@ export function resolveModel(flag: string | undefined, cfg: AgentConfig, env: No
   return undefined;
 }
 
-function deps(cfg: AgentConfig, store: AgentStateStore, log: (m: string) => void, runnerId?: number, model?: string): RoundDeps {
-  return { api: apiClient, store, cfg, log, runnerId, model };
+function deps(
+  cfg: AgentConfig,
+  store: AgentStateStore,
+  log: (m: string) => void,
+  runnerId?: number,
+  model?: string,
+  leaseSession = false,
+): RoundDeps {
+  return { api: apiClient, store, cfg, log, runnerId, model, leaseSession };
 }
 
 function describeSlot(state: AgentState, nowMs = Date.now()): string {
@@ -221,9 +308,24 @@ export function registerAgentCommands(program: Command) {
         }
       };
       const { url, secret, command } = cfg.forward;
+      // N8: the exit of a child this process started is known by its event, not by a pid check
+      const children = createChildTracker();
+      const onChildExit = (pid: number, taskId: number) => {
+        children.exited(pid);
+        store
+          .withLock(async () => {
+            const cur = store.read();
+            if (cur.status !== 'idle' && cur.taskId === taskId) store.write({ ...cur, childExitedAt: new Date().toISOString() });
+          })
+          .catch(() => undefined); // the in-process mark is enough for the renewer
+      };
       const forward = url
         ? (t: ForwardTask) => forwardWebhook(url, secret as string, t)
-        : (t: ForwardTask) => forwardCommand(command as string, t, undefined, childEnv);
+        : async (t: ForwardTask) => {
+            const pid = await forwardCommand(command as string, t, undefined, childEnv, (p) => onChildExit(p, t.id));
+            if (pid != null) children.started(pid);
+            return pid;
+          };
       const log = (m: string) => {
         const line = stamp(m);
         console.log(line);
@@ -285,7 +387,17 @@ export function registerAgentCommands(program: Command) {
       });
       let lastBeatFailure = '';
       let beatKeyRejected = false;
+      // prd-0192 (arc-0008 §8.11): a busy slot's agent-exec lease is renewed every 20 minutes on this heartbeat
+      const renewLease = createLeaseRenewer({
+        api: apiClient, store, log, alive: children.alive,
+        // read on each renewal: the skill may be upgraded while listen runs
+        get client() {
+          return skillClient();
+        },
+      });
       const beat = async () => {
+        // not awaited: a slow renewal (≤ 3 s, never two at once) must not hold up the heartbeat
+        void renewLease().catch(() => undefined);
         const r = await sendBeat(hbRunner);
         beatKeyRejected = !!r.keyRejected;
         if (r.result === 'ok') updateListenStatus(statusDir, { lastBeatAt: new Date().toISOString() });
@@ -308,7 +420,7 @@ export function registerAgentCommands(program: Command) {
 
       // 3. poll → claim (assigned first) → forward
       const model = resolveModel(opts.model, cfg);
-      const d = deps(cfg, store, log, reg.runnerId, model);
+      const d = deps(cfg, store, log, reg.runnerId, model, true);
       log(`开始监听 AI 任务队列（间隔 ${cfg.intervalSeconds}s，转交: ${url ? `webhook ${url}` : 'command'}${cfg.projectId ? `，项目 ${cfg.projectId}` : ''}，runnerId ${reg.runnerId}，模型 ${model ?? '未上报'}）`);
       let lastKind = '';
       while (!stopping) {
@@ -424,7 +536,7 @@ export function registerAgentCommands(program: Command) {
         return fail('更新任务状态失败', e);
       }
       // prd-0137 / design n3 §7: a slot claimed from a scheduler assignment carries its step → report the step.
-      if (opts.step !== false && slot.status !== 'idle' && slot.taskId === id && slot.stepId != null && slot.runId != null) {
+      if (opts.step !== false && slotHoldsStep(slot, id)) {
         try {
           // --status blocked = waiting on a person (e.g. an open Question, rp-pm-wf-0058): the step fails as BLOCKED so
           // the run stops and a person can retry it after answering; reporting it done would let the run move on.
@@ -432,18 +544,9 @@ export function registerAgentCommands(program: Command) {
           if (cmd.getOptionValueSource('status') === 'cli' && !blocked) {
             console.error(`! 本地工作槽持有运行 #${slot.runId} 的步骤 #${slot.stepId}：任务状态由运行引擎推进，--status ${opts.status} 未使用（需要直接改任务状态请加 --no-step）`);
           }
-          const target = { runId: slot.runId, stepId: slot.stepId, fromSlot: true };
-          const orgId = await resolveOrg(apiClient, undefined, slot.orgId ?? undefined);
-          const kind = blocked ? 'fail' : 'done';
-          const body = blocked
-            ? failBody({ reason: 'BLOCKED', message: opts.summary?.trim() || BLOCKED_DEFAULT_MESSAGE })
-            : doneBody({ summary: opts.summary, pr: opts.pr });
-          const r = await finishStep(apiClient, store, orgId, target, kind, body);
-          console.log(describeFinish(kind, target, r));
+          console.log(await reportSlotStep(store, slot, { blocked, summary: opts.summary, pr: opts.pr }));
         } catch (e) {
-          console.error(e instanceof InputError ? `✗ 参数错误: ${e.message}` : `✗ 回报步骤完成失败: ${describeRunError(e)}`);
-          if (stepLost(e)) console.error('  该步骤已不属于本机：确认后用 good7ob agent reset --keep-runner 清空本地槽，或加 --no-step 直接改任务状态');
-          process.exit(1);
+          failStep(e);
         }
         return;
       }
@@ -464,40 +567,94 @@ export function registerAgentCommands(program: Command) {
     });
 
   agent
-    .command('start <taskId>')
-    .description(`Mark the task as executed by this agent session (agent-exec lease; exit ${EXIT_HELD}: another session holds it). A not_started task moves to in_progress first; same session again = renew`)
+    .command('start <task>')
+    .description(`Mark the task as executed by this agent session (agent-exec lease; exit ${EXIT_HELD}: another session holds it). <task>: internal id, or a display number like 41-5. A not_started task moves to in_progress first; same session again = renew`)
     .option('--session <uuid>', 'Session id of this agent window (default: env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID)')
     .option('--estimate <hours>', 'Your own estimate of the work in hours; fills the task\'s estimate and planned end date when they are empty')
     .option('--json', 'Output as JSON')
-    .action(async (taskId, opts) => {
+    .action(async (task, opts) => {
       let r;
+      let sessionId: string;
+      let t: { id: number; ref: string; displayNo: string | null };
       try {
-        const id = parseId(taskId, 'taskId');
-        r = await apiClient.post(execPath(id, 'start'), startBody(requireSessionId(opts.session), parseEstimate(opts.estimate)));
+        apiClient.explainsSeatErrors();
+        sessionId = requireSessionId(opts.session);
+        const estimate = parseEstimate(opts.estimate);
+        t = await resolveExecTask(task);
+        r = await apiClient.post(execPath(t.id, 'start'), startBody(sessionId, estimate, skillExtra(t.ref)));
       } catch (e) {
         return failExec('开始执行失败', e, opts.json, false);
       }
-      console.log(opts.json ? JSON.stringify(r, null, 2) : describeStart(r));
+      exitIfIgnored(r, opts.json);
+      rememberSessionTask(sessionId, t.id, t.displayNo, r);
+      console.log(opts.json ? JSON.stringify(r, null, 2) : withSignal(describeStart(r), r));
     });
 
   agent
-    .command('end <taskId>')
-    .description(`End this session's execution of the task (nothing held = no-op; exit ${EXIT_HELD}: another session holds it)`)
+    .command('end <task>')
+    .description(`End this session's execution of the task (nothing held = no-op; exit ${EXIT_HELD}: another session holds it). <task>: internal id, or a display number like 41-5`)
     .option('--session <uuid>', 'Session id of this agent window (default: env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID; none = match on user + AI employee)')
     .option('--force', 'End somebody else\'s execution (task owner or project admin only)')
     .option('--done', 'The work is finished: the task goes to awaiting acceptance (an AI never completes a task itself)')
     .option('--blocked <reason>', 'The work is stuck: the task goes to blocked with this reason')
     .option('--summary <text>', 'With --done: what was delivered')
     .option('--json', 'Output as JSON')
-    .action(async (taskId, opts) => {
-      let r;
+    .action(async (task, opts) => {
+      let sessionId: string | undefined;
+      let outcome: ReturnType<typeof parseOutcome>;
+      let t: { id: number; ref: string; displayNo: string | null };
       try {
-        const id = parseId(taskId, 'taskId');
-        r = await apiClient.post(execPath(id, 'end'), endBody(resolveSessionId(opts.session), !!opts.force, parseOutcome(opts)));
+        apiClient.explainsSeatErrors();
+        sessionId = resolveSessionId(opts.session);
+        outcome = parseOutcome(opts);
+        t = await resolveExecTask(task);
       } catch (e) {
         return failExec('结束执行失败', e, opts.json, !opts.force);
       }
-      console.log(opts.json ? JSON.stringify(r, null, 2) : describeEnd(r));
+      // DD13: the local slot holds a run step of this task → report the step first (the run engine moves the task),
+      // then release the lease without an outcome. A failed report stops here; the lease waits for expiry / next end.
+      const store = new AgentStateStore();
+      let stepLine: string | undefined;
+      if (outcome) {
+        const slot = store.read();
+        if (slotHoldsStep(slot, t.id)) {
+          try {
+            stepLine = await reportSlotStep(store, slot, { blocked: outcome.outcome === 'blocked', summary: outcome.summary });
+          } catch (e) {
+            failStep(e);
+          }
+        }
+      }
+      let r;
+      try {
+        r = await apiClient.post(execPath(t.id, 'end'), endBody(sessionId, !!opts.force, stepLine ? undefined : outcome, skillExtra(t.ref)));
+      } catch (e) {
+        if (!stepLine) return failExec('结束执行失败', e, opts.json, !opts.force);
+        // the step is reported, which is what counts; the lease expires on its own
+        if (opts.json) {
+          console.log(JSON.stringify({ taskId: t.id, stepReport: stepLine, released: false, error: msgOf(e) }, null, 2));
+          return;
+        }
+        console.log(stepLine);
+        console.error(`! 步骤已回报，但释放执行占用失败: ${msgOf(e)}（占用到期后自动释放）`);
+        return;
+      }
+      if (stepLine && !opts.json) console.log(stepLine);
+      exitIfIgnored(r, opts.json);
+      forgetSessionTask(sessionId, t.id);
+      // an end with a result also frees a work slot holding this task (as `agent done` does); a plain end leaves it
+      if (outcome && !stepLine) {
+        try {
+          await store.withLock(async () => {
+            const cur = store.read();
+            if (cur.status !== 'idle' && cur.taskId === t.id) store.write(IDLE);
+          });
+        } catch {
+          /* the server side is done; a stale slot is cleared by agent reset */
+        }
+      }
+      if (opts.json) console.log(JSON.stringify(stepLine ? { ...r, stepReport: stepLine } : r, null, 2));
+      else console.log(withSignal(describeEnd(r), r));
     });
 
   agent
@@ -567,6 +724,8 @@ export function registerAgentCommands(program: Command) {
     });
 
   registerUsageCommands(agent);
+  registerHookCommands(agent);
+  registerHooksCommands(agent);
 
   return agent;
 }

@@ -13,10 +13,14 @@ import * as path from 'path';
 import apiClient from '../../services/ApiClient';
 import { describeError, InputError, parseId } from '../../utils/cliHelpers';
 import { buildEffortBody } from '../pm/task/time';
+import { readSettings, serializeLike, withManagedHooks } from './hooks/settingsHooks';
 import { AgentStateStore } from './state';
 import {
-  findLatestTranscript, parseTranscript, toEffortOptions, traceTasks, UsageMemo, UsageTarget, usageSessionKey, withStopHook,
+  findLatestTranscript, parseTranscript, toEffortOptions, traceTasks, UsageMemo, UsageTarget, usageSessionKey,
 } from './usage';
+
+/** arc-0008 §8.7: install-hook stays for old scripts and only does the Stop hook. */
+const MERGED_HINT = '提示：已并入 good7ob agent hooks install（一次装好 skill 与会话 hook）';
 
 const readStdin = (): string => {
   try {
@@ -117,19 +121,15 @@ export function registerUsageCommands(agent: Command) {
       const command = `${opts.cli} agent report-usage --hook`;
       const file = opts.project ? path.join(process.cwd(), '.claude', 'settings.json') : path.join(os.homedir(), '.claude', 'settings.json');
       try {
-        let current: any = {};
-        if (fs.existsSync(file)) {
-          try {
-            current = JSON.parse(fs.readFileSync(file, 'utf-8'));
-          } catch (e) {
-            throw new Error(`${file} 不是合法 JSON，未修改: ${(e as Error).message}`);
-          }
+        const cur = readSettings(file);
+        const { settings, changed } = withManagedHooks(cur.value, opts.cli, ['Stop']);
+        if (!changed && cur.exists) console.log(`✓ 已安装，无需改动（${file}）`);
+        else {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, serializeLike(cur.raw, settings), 'utf-8');
+          console.log(`✓ 已添加 Stop hook（${file}）: ${command}`);
         }
-        const { settings, changed } = withStopHook(current, command);
-        if (!changed) return void console.log(`✓ 已安装，无需改动（${file}）`);
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n', 'utf-8');
-        console.log(`✓ 已添加 Stop hook（${file}）: ${command}`);
+        console.log(MERGED_HINT);
       } catch (e) {
         console.error(`✗ 安装 hook 失败: ${(e as Error).message}`);
         process.exit(1);

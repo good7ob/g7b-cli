@@ -27,6 +27,12 @@ export interface SlotTask {
   stopRequestedAt?: string;
   /** BUG-634: ISO time the step's session-usage work record was written; a re-run report does not write it again. */
   usageRecordedAt?: string;
+  /** prd-0192 (arc-0008 §8.11): agent-exec session the claim opened (`runnerSessionId`, ≤ 10 characters); listen renews it. */
+  sessionId?: string | null;
+  /** pid of the forwarded command while it runs (12-16 review M4): the lease is renewed only while it lives. */
+  childPid?: number | null;
+  /** N8: the forwarded command ended (noted by listen's exit listener): no more lease renewals. */
+  childExitedAt?: string | null;
 }
 
 export type BusyState = { status: 'busy' | 'timeout' } & SlotTask;
@@ -90,6 +96,7 @@ export function busyState(
   if (t.stepId != null) slot.stepId = t.stepId;
   if (t.nodeCode) slot.nodeCode = t.nodeCode;
   if (t.orgId != null) slot.orgId = t.orgId;
+  if (typeof t.sessionId === 'string' && t.sessionId) slot.sessionId = t.sessionId;
   return slot;
 }
 
