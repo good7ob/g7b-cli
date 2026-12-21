@@ -6,7 +6,7 @@ import { currentProjectId } from '../../utils/resolveProjectId';
 import { registerImportStructureCommand, registerSyncStructureCommand } from './importStructure';
 import { registerImportFileCommand } from './importFile';
 import { registerLibraryCommands } from './library';
-import { registerReviewCommands } from './reviewCommands';
+import { ANALYZE_FIRST_QUOTA_CODES, registerReviewCommands, requestApprovalAnalyzedFirst } from './reviewCommands';
 
 /**
  * PRD approval (g7b #1061-D, good7ob/backend#282). `<document-id>` is a forge_prd_documents.id,
@@ -16,8 +16,8 @@ import { registerReviewCommands } from './reviewCommands';
 const PRD_APPROVAL_ERROR_CODES: Record<number, string> = {
   1001: '申请说明超过 2000 字',
   1002: '文档不存在，或不属于你（只有会话所有者可以提交审批）',
-  1006: '该版本已有待处理的审批申请',
-  1007: '当前无法提交审批：会话未归档、该版本须是最新且未锁定、没有未解决的补充问题，且会话已关联产品（项目或需求）',
+  1006: '该版本已有待处理的审批申请，或该 PRD 正在做 AI 分析',
+  1007: '当前无法提交审批（PRD 须是草稿、待澄清或待评审；该版本做过 AI 分析的，最新结论不能有阻塞；版本须是最新且未锁定）',
   2000: '你不是该产品所属组织的有效成员',
 };
 const PRD_APPROVAL_VIEW_ERROR_CODES: Record<number, string> = {
@@ -481,22 +481,29 @@ export function registerPrdCommands(program: Command) {
 
   prdCommand
     .command('request-approval <document-id>')
-    .description('Submit a PRD document for approval (session owner only)')
+    .description('Submit a PRD document for review (session owner only). 默认不做 AI 分析、不扣 Credits：草稿、待澄清、待评审都能直接提交，评审页标「未做 AI 分析」；只有该版本做过分析且最新结论有阻塞时被拦。--analyze-first 先分析（扣 Credits），无阻塞才提交')
     .option('--description <text>', 'Note for the approver (max 2000 chars)')
+    .option('--analyze-first', '提交前先做 AI 分析（放行判定）：【扣 Credits】调用一次模型（最长约 300 秒）；无阻塞才提交，有阻塞不提交（PRD 退回待澄清）；额度不足既不分析也不提交')
     .option('--json', 'Output as JSON')
     .action(async (documentId, o) => {
+      let ok = true;
       try {
         const id = parseId(documentId, 'document-id');
         const description = o.description !== undefined
           ? checkMaxLength(o.description, 2000, '--description')
           : undefined;
         const body = description === undefined ? {} : { description };
-        const approval = await apiClient.post(`/forge/prd/${id}/request-approval`, body);
-        emit(o.json, approval, () => `✓ 文档 #${id} 已提交审批` +
-          (approval?.id ? `，审批 #${approval.id}（good7ob approval get ${approval.id}）` : ''));
+        if (o.analyzeFirst) {
+          ok = await requestApprovalAnalyzedFirst(id, { ...body, analyzeFirst: true }, o.json);
+        } else {
+          const approval = await apiClient.post(`/forge/prd/${id}/request-approval`, body);
+          emit(o.json, approval, () => `✓ 文档 #${id} 已提交审批（这次提交没做 AI 分析，没扣 Credits）` +
+            (approval?.id ? `，审批 #${approval.id}（good7ob approval get ${approval.id}）` : ''));
+        }
       } catch (error) {
-        fail('提交 PRD 审批失败', error, PRD_APPROVAL_ERROR_CODES);
+        fail('提交 PRD 审批失败', error, o.analyzeFirst ? { ...PRD_APPROVAL_ERROR_CODES, ...ANALYZE_FIRST_QUOTA_CODES } : PRD_APPROVAL_ERROR_CODES);
       }
+      if (!ok) process.exit(1);
     });
 
   prdCommand

@@ -128,11 +128,21 @@ export function outcomeUnknown(error: unknown): boolean {
   return /timeout|status code 50[234]|ECONNRESET|ECONNABORTED|socket hang up/i.test(String(e?.message ?? error));
 }
 
+/** Advice when a write's outcome stays unknown, for writes whose rerun is idempotent (it skips what is done). */
+export const RERUN_HINT = '稍后重跑同一条命令即可：已完成的会跳过';
+
 /**
  * Runs a write whose outcome can stay unknown (client timeout, proxy 504): then polls `probe` every
- * timing.pollMs until it reports the result or `deadlineMs` after the start has passed.
+ * timing.pollMs until it reports the result or `deadlineMs` after the start has passed. An unknown outcome ends with
+ * `unknownHint`; pass another one when rerunning the write is not safe (e.g. it would charge again).
  */
-export async function settle(write: () => Promise<Done>, probe: () => Promise<Done | null>, deadlineMs: number, label: string): Promise<Done> {
+export async function settle(
+  write: () => Promise<Done>,
+  probe: () => Promise<Done | null>,
+  deadlineMs: number,
+  label: string,
+  unknownHint: string = RERUN_HINT
+): Promise<Done> {
   const start = timing.now();
   try {
     return await write();
@@ -146,7 +156,7 @@ export async function settle(write: () => Promise<Done>, probe: () => Promise<Do
     }
     return {
       ok: false,
-      message: `结果未知：请求没有响应（${describeError(error)}），${Math.round(deadlineMs / 1000)} 秒内也没看到结果。稍后重跑同一条命令即可：已完成的会跳过`,
+      message: `结果未知：请求没有响应（${describeError(error)}），${Math.round(deadlineMs / 1000)} 秒内也没看到结果。${unknownHint}`,
     };
   }
 }
