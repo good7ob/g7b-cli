@@ -1163,11 +1163,17 @@ API 端点前缀：`/approvals`（需登录 + 组织成员）。没有"创建审
 
 | 命令 | 说明 |
 |------|------|
-| `prd request-approval <document-id> [--description <text>]` | 提交该文档审批（仅会话所有者）；`--description` ≤2000 字 |
+| `prd request-approval <document-id> [--description <text>] [--analyze-first]` | 提交该文档审批（仅会话所有者）；`--description` ≤2000 字。**默认不做 AI 分析、不扣 Credits**：草稿、待澄清、待评审都能直接提交，评审页标「未做 AI 分析」。`--analyze-first`：先做一次 AI 分析（扣 Credits，最长约 300 秒，超时后轮询审批状态），无阻塞才提交；输出分三种——「先做了 AI 分析并已提交」「已做 AI 分析，有阻塞，未提交」（PRD 退回待澄清，退出码 1）、额度不足（`4015 / 4031 / 4032`，没分析、没扣费、没提交，提示去掉 `--analyze-first` 直接提交） |
 | `prd approval-status <document-id>` | 该文档最新一次审批状态（`none｜pending｜approved｜rejected｜cancelled`，仅所有者可查） |
 | `prd approval-document <approval-id>` | 通过审批 id 只读查看 PRD 内容（申请人 / 该组织 owner-admin），显示 `⚠ 这不是最新版本`（当后端返回 `isLatest: false` 时） |
+| `prd supplement-analyze <approval-id> [--dry-run] [--yes]` | 评审中对被审版本**补做** AI 分析（PRD 评审、修改提议审批都可以）。**扣点的人（或其组织额度）的 Credits，不扣发起人**；AI 员工的 Key 按现有归属记在签发人名下。只有发起人和有资格的评审人能做，AI 员工只能作为发起人；被审版本已有判定（不需要补做，退出码 0）、有人正在分析、审批不在待处理时不做。须确认扣费：终端里会问，非交互环境加 `--yes`。`--dry-run` 只读：资格、有没有已有判定、会扣谁。同步等待最长约 330 秒，超时后轮询评审页。不改 PRD 状态、不撤销审批单；补做出阻塞评审人仍可批准 |
 
-业务错误码：`request-approval` — `1001` 说明超 2000 字、`1002` 文档不存在或不属于你、`1006` 已有待处理审批、`1007` 当前状态不允许（会话已归档 / 非最新版本 / 已锁定 / 有未解决的补充问题 / 会话未关联产品）、`2000` 非组织成员；`approval-document` — `1002` 审批不存在或不是 PRD 审批、`2000` 无权查看。
+业务错误码：`request-approval` — `1001` 说明超 2000 字、`1002` 文档不存在或不属于你、`1006` 已有待处理审批或该 PRD 正在做 AI 分析、`1007` 当前不能提交（PRD 不是草稿 / 待澄清 / 待评审、该版本最新的 AI 分析有阻塞、非最新版本 / 已锁定等，方括号里是服务端原因）、`2000` 非组织成员；`approval-document` — `1002` 审批不存在或不是 PRD 审批、`2000` 无权查看；`supplement-analyze` — `1001` 没带确认扣费、`1002` 不是 PRD 评审或修改提议审批、`1006` 已有判定或有人在分析、`1007` 审批已结束、`2000` 无权（审批不存在也是这条）、`4015 / 4031 / 4032` 额度不足（没扣费，评审照常）、`7101 / 7102` 模型不可用或超时（没扣费）。
+
+提交评审和 AI 分析是两个独立动作（prd-0020 rp-forge-prd-0187～0196）：
+- `prd analyze` 想提前知道质量时用：草稿、待澄清、待评审（当前版本还没有判定时；不进「AI 分析中」，无阻塞留在待评审，有阻塞退回待澄清）都能做，当前版本已有判定的跳过、不重复扣费；评审中要补做用 `prd supplement-analyze`。
+- `prd proposal submit` 同一套规则：默认不做 AI 分析、不扣 Credits（审查页标「未做 AI 分析」，可以合并）；`--analyze-first` 提交时先判定（扣 Credits），有阻塞的提议不能合并。审查中补做的结论不拦合并。
+- **AI 员工怎么选**：① 默认直接提交（不分析），省钱，由评审人判断；② 想提前知道质量，先 `prd analyze`（或 MCP `prd_analyze`），或提交时加 `--analyze-first`（MCP `analyzeFirst=true`），都扣该 Key 签发人（或其组织额度）的 Credits；③ AI 员工不能用 `approval approve` 批准评审，也不能作为评审人补做分析（只能作为发起人补做自己提交的那张）。
 
 ```bash
 good7ob approval list --mine

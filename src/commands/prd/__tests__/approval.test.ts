@@ -3,11 +3,12 @@
  * `prd request-approval`, `prd approval-status`, `prd approval-document`.
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerPrdCommands } from '../index';
-import { bizError, noHttpCalls, ok, runCli } from '../../../utils/__tests__/cliHarness';
+import { timing } from '../reviewBatch';
+import { bizError, noHttpCalls, ok, Responder, runCli } from '../../../utils/__tests__/cliHarness';
 
-const prd = (args: string[], response = ok(null)) => runCli(registerPrdCommands, ['prd', ...args], response);
+const prd = (args: string[], response: Responder = ok(null)) => runCli(registerPrdCommands, ['prd', ...args], response);
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -25,16 +26,115 @@ describe('prd request-approval', () => {
     title: 'PRD 审批：Demo - PRD (v3)', status: 'pending',
   });
 
-  it('POSTs the description and points at the new approval', async () => {
+  it('POSTs the description and points at the new approval; says no analysis ran', async () => {
     const r = await prd(['request-approval', '500', '--description', 'please review'], approval);
     expect(r.http.post).toHaveBeenCalledWith('/forge/prd/500/request-approval', { description: 'please review' });
     expect(r.stdout).toContain('文档 #500 已提交审批');
+    expect(r.stdout).toContain('这次提交没做 AI 分析，没扣 Credits');
     expect(r.stdout).toContain('审批 #55（good7ob approval get 55）');
   });
 
-  it('sends an empty body without --description', async () => {
+  it('sends an empty body without --description (no analyzeFirst: the backend default is no analysis)', async () => {
     const r = await prd(['request-approval', '500'], approval);
     expect(r.http.post).toHaveBeenCalledWith('/forge/prd/500/request-approval', {});
+  });
+
+  it('help: default is no analysis, --analyze-first charges Credits', async () => {
+    const r = await prd(['request-approval', '--help']);
+    expect(r.stdout).toContain('--analyze-first');
+    expect(r.stdout).toMatch(/默认不做 AI 分析/);
+    expect(r.stdout).toMatch(/扣 Credits/);
+  });
+});
+
+describe('prd request-approval --analyze-first', () => {
+  const submitted = ok({
+    submitted: true,
+    approval: { id: 55, targetType: 'PRD', targetId: 500, status: 'pending' },
+    gate: { reportId: 900, verdict: 'PASS', blockerCount: 0 },
+    status: 'reviewing',
+    message: null,
+  });
+  const blocked = ok({
+    submitted: false,
+    approval: null,
+    gate: { reportId: 901, verdict: 'BLOCKED', blockerCount: 2 },
+    status: 'needs_clarification',
+    message: 'AI 分析有 2 个阻塞问题，未提交评审',
+  });
+
+  beforeEach(() => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  });
+
+  it('sends analyzeFirst with a long timeout and reports "analysed and submitted"', async () => {
+    const r = await prd(['request-approval', '500', '--analyze-first', '--description', 'pls'], submitted);
+    expect(r.http.post).toHaveBeenCalledWith('/forge/prd/500/request-approval', { description: 'pls', analyzeFirst: true }, { timeout: 330_000 });
+    expect(r.stdout).toMatch(/✓ 文档 #500 先做了 AI 分析（判定 #900，PASS，阻塞 0 个，已扣 Credits）并已提交审批，审批 #55（good7ob approval get 55）/);
+    expect(r.exitCode).toBeUndefined();
+  });
+
+  it('analysed with blockers: not submitted, says it was charged and where the PRD is now, exit 1', async () => {
+    const r = await prd(['request-approval', '500', '--analyze-first'], blocked);
+    expect(r.stdout).toMatch(/✗ 文档 #500 已做 AI 分析（判定 #901，阻塞 2 个，已扣 Credits），有阻塞，未提交审批/);
+    expect(r.stdout).toContain('PRD 现在是待澄清（needs_clarification）');
+    expect(r.stdout).toContain('AI 分析有 2 个阻塞问题，未提交评审');
+    expect(r.exitCode).toBe(1);
+  });
+
+  it('analysed without blockers but not submitted (e.g. a concurrent submit): the reason, exit 1', async () => {
+    const r = await prd(['request-approval', '500', '--analyze-first'], ok({
+      submitted: false, approval: null, gate: { reportId: 902, verdict: 'PASS', blockerCount: 0 }, status: 'ready_for_review', message: '该 PRD 已有待处理的审批申请',
+    }));
+    expect(r.stdout).toMatch(/✗ 文档 #500 已做 AI 分析（判定 #902，PASS，已扣 Credits），但没有提交审批：该 PRD 已有待处理的审批申请/);
+    expect(r.exitCode).toBe(1);
+  });
+
+  it.each([4015, 4031, 4032])('quota code %i: not analysed, not charged, hint to drop --analyze-first', async (code) => {
+    const r = await prd(['request-approval', '500', '--analyze-first'], bizError(code, 'ORG_QUOTA_EXHAUSTED: 额度不足（未能做 AI 分析；可以不做分析直接提交评审）'));
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain('额度不足，未能做 AI 分析（没有扣费，PRD 状态没变）');
+    expect(r.stderr).toContain('去掉 --analyze-first 可以不做分析直接提交评审');
+  });
+
+  it('--json prints the backend answer as is', async () => {
+    const r = await prd(['request-approval', '500', '--analyze-first', '--json'], blocked);
+    expect(JSON.parse(r.stdout)).toMatchObject({ submitted: false, gate: { reportId: 901 } });
+    expect(r.exitCode).toBe(1);
+  });
+
+  it('a backend without the option (plain approval back): says no analysis ran', async () => {
+    const r = await prd(['request-approval', '500', '--analyze-first'], ok({ id: 55, targetType: 'PRD', status: 'pending' }));
+    expect(r.stdout).toContain('服务端没有先做 AI 分析');
+    expect(r.stdout).toContain('审批 #55');
+  });
+
+  it('client timeout: polls the approval state, no second POST', async () => {
+    let clock = 0;
+    vi.spyOn(timing, 'now').mockImplementation(() => clock);
+    vi.spyOn(timing, 'sleep').mockImplementation(async (ms) => void (clock += ms));
+    let polls = 0;
+    const r = await prd(['request-approval', '500', '--analyze-first'], (m, url) => {
+      if (m === 'post') throw Object.assign(new Error('timeout of 330000ms exceeded'), { code: 'ECONNABORTED' });
+      if (url === '/forge/prd/500/approval') return ++polls < 2 ? ok({ status: 'none' }) : ok({ documentId: 500, status: 'pending', approvalId: 55 });
+      throw new Error(`unexpected ${m} ${url}`);
+    });
+    expect(r.http.post).toHaveBeenCalledTimes(1);
+    expect(r.stdout).toMatch(/✓ 文档 #500 已提交审批（轮询确认），审批 #55/);
+    expect(r.exitCode).toBeUndefined();
+  });
+
+  it('client timeout and no approval before the deadline: unknown, points at approval-status, exit 1', async () => {
+    let clock = 0;
+    vi.spyOn(timing, 'now').mockImplementation(() => clock);
+    vi.spyOn(timing, 'sleep').mockImplementation(async (ms) => void (clock += ms));
+    const r = await prd(['request-approval', '500', '--analyze-first'], (m) => {
+      if (m === 'post') throw new Error('Request failed with status code 504');
+      return ok({ status: 'none' });
+    });
+    expect(r.stdout).toMatch(/结果未知/);
+    expect(r.stdout).toContain('good7ob prd approval-status 500');
+    expect(r.exitCode).toBe(1);
   });
 
   it('rejects a note over 2000 chars before calling the API', () =>
