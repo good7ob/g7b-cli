@@ -79,7 +79,7 @@ describe('common batch rules', () => {
 // ── analyze ─────────────────────────────────────────────────────
 
 /** Stateful backend: readiness of PRD 11 / 14 changes once its session was analyzed. */
-function analyzeBackend(opts: { analyzeFails?: Record<string, Envelope>; afterAnalyze?: string } = {}) {
+function analyzeBackend(opts: { analyzeFails?: Record<string, Envelope>; afterAnalyze?: string; stale17?: Record<string, unknown> } = {}) {
   const analyzed = new Set<string>();
   const responder: Responder = (m, url) => {
     if (m === 'get' && url === '/forge/prd/prds') return list;
@@ -93,7 +93,7 @@ function analyzeBackend(opts: { analyzeFails?: Record<string, Envelope>; afterAn
         // ready_for_review, the newest judgement is of an older version (e.g. 1.0.1 imported after 1.0.0 was judged)
         return analyzed.has('107')
           ? ok({ status: opts.afterAnalyze ?? 'ready_for_review', evaluate: evaluate({ judged: true, gateFresh: true, judgedDocumentId: '317', currentDocumentId: '317' }) })
-          : ok({ status: 'ready_for_review', evaluate: evaluate({ judged: true, gateFresh: false, staleReason: 'DOCUMENT_CHANGED', judgedDocumentId: '316', currentDocumentId: '317' }) });
+          : ok({ status: 'ready_for_review', evaluate: evaluate({ judged: true, gateFresh: false, staleReason: 'DOCUMENT_CHANGED', judgedDocumentId: '316', currentDocumentId: '317', ...opts.stale17 }) });
       }
       const sid = id === '11' ? '101' : '104';
       return analyzed.has(sid)
@@ -123,7 +123,7 @@ describe('prd analyze', () => {
     expect(writes(r)).toBe(0);
     expect(r.stdout).toMatch(/→ prd-0001 {2}将 AI 分析（草稿，会话 101/);
     expect(r.stdout).toMatch(/- prd-0002 {2}当前版本已分析过（阻塞项 3 个/);
-    expect(r.stdout).toMatch(/- prd-0003 {2}待评审，当前版本已有 AI 分析结论（阻塞项 0 个.*不重复扣费/);
+    expect(r.stdout).toMatch(/- prd-0003 {2}待评审，当前版本已有有效的 AI 分析结论（阻塞项 0 个.*不重复扣费/);
     expect(r.stdout).toMatch(/✗ prd-0004 {2}你不是这份 PRD 任何会话的所有者/);
     expect(r.stdout).toMatch(/- prd-0006 {2}产品 2 下没有这个编号/);
     expect(r.stdout).toContain('合计 5 份：将执行 1，跳过 3，失败 1（--dry-run，未调用任何写接口）');
@@ -224,7 +224,7 @@ describe('prd analyze', () => {
   it('ready_for_review without a judgement of the current version: analysed (judgement of an older version does not count)', async () => {
     const dry = await prd(['analyze', 'prd-0007', '--product-id', '2', '--dry-run'], analyzeBackend().responder);
     expect(writes(dry)).toBe(0);
-    expect(dry.stdout).toMatch(/→ prd-0007 {2}将 AI 分析（待评审，当前版本还没有判定，会话 107，版本 1\.0\.3）：调用一次模型，扣 Credits；不进 AI 分析中，无阻塞留在待评审，有阻塞退回待澄清/);
+    expect(dry.stdout).toMatch(/→ prd-0007 {2}将 AI 分析（待评审，当前版本没有有效判定：文档在判定之后又改过，会话 107，版本 1\.0\.3）：调用一次模型，扣 Credits；不进 AI 分析中，无阻塞留在待评审，有阻塞退回待澄清/);
 
     const r = await prd(['analyze', 'prd-0007', '--product-id', '2'], analyzeBackend().responder);
     expect(r.http.post).toHaveBeenCalledWith('/forge/prd/sessions/107/analyze', undefined, { timeout: 330_000 });
@@ -237,7 +237,21 @@ describe('prd analyze', () => {
   it('ready_for_review whose current version is judged: skipped, no second charge', async () => {
     const r = await prd(['analyze', 'prd-0003', '--product-id', '2'], analyzeBackend().responder);
     expect(writes(r)).toBe(0);
-    expect(r.stdout).toMatch(/- prd-0003 {2}待评审，当前版本已有 AI 分析结论.*不重复扣费；下一步 prd request-approval/);
+    expect(r.stdout).toMatch(/- prd-0003 {2}待评审，当前版本已有有效的 AI 分析结论.*不重复扣费；下一步 prd request-approval/);
+  });
+
+  it('ready_for_review whose judgement of this version went stale by a send-back: analysed again (prd-0020 1.0.28 rp-0190)', async () => {
+    const stale17 = { staleReason: 'SENT_BACK', judgedDocumentId: '317', blockerCount: 1 };
+    const dry = await prd(['analyze', 'prd-0007', '--product-id', '2', '--dry-run'], analyzeBackend({ stale17 }).responder);
+    expect(dry.stdout).toMatch(/→ prd-0007 {2}将 AI 分析（待评审，当前版本没有有效判定：评审打回后还没重新分析，会话 107/);
+    const r = await prd(['analyze', 'prd-0007', '--product-id', '2'], analyzeBackend({ stale17 }).responder);
+    expect(r.http.post).toHaveBeenCalledWith('/forge/prd/sessions/107/analyze', undefined, { timeout: 330_000 });
+  });
+
+  it('a stale reason the CLI does not know yet (e.g. a delivery level change) is shown as is, not as "no judgement"', async () => {
+    const stale17 = { staleReason: 'LEVEL_CHANGED', judgedDocumentId: '317' };
+    const dry = await prd(['analyze', 'prd-0007', '--product-id', '2', '--dry-run'], analyzeBackend({ stale17 }).responder);
+    expect(dry.stdout).toMatch(/当前版本没有有效判定：判定已过期（LEVEL_CHANGED）/);
   });
 
   it('reviewing: skipped, points at supplement-analyze', async () => {
@@ -380,6 +394,15 @@ describe('prd proposal submit', () => {
     expect(r.stdout).toMatch(/提交时做了 AI 放行判定 PASS（判定 #960，已扣 Credits）/);
   });
 
+  it('resubmitted without analysis on a version judged at an earlier submission: that judgement is shown, does not block (B2 6d5e515ce, rp-0121)', async () => {
+    const resubmitted = ok(proposalVo(301, { approvalId: 77 }, { analysis: 'PREVIOUS_SUBMISSION', previousGate: { reportId: 930, verdict: 'BLOCKED', blockerCount: 1 } }));
+    const r = await prd(['proposal', 'submit', 'prd-0005', '--product-id', '2'], proposalBackend([proposalVo(301)], resubmitted));
+    expect(r.stdout).toMatch(/✓ prd-0005 {2}已提交：审批 #77，本次没做 AI 分析，没扣 Credits；审查页显示上次提交时做的判定（判定 #930，BLOCKED，阻塞 1 个），只作提醒，不拦合并；下一步审批人 approval approve 77/);
+    expect(r.stdout).not.toContain('未做 AI 分析」');
+    expect(r.stdout).not.toContain('supplement-analyze');
+    expect(r.exitCode).toBeUndefined();
+  });
+
   it('--analyze-first with gate blockers: failed (charged, but the proposal can not be merged)', async () => {
     const blocked = ok(proposalVo(301, { approvalId: 77 }, { gate: { reportId: 961, verdict: 'BLOCKED', blockerCount: 2 }, analysis: 'SUBMIT', mergeable: false }));
     const r = await prd(['proposal', 'submit', 'prd-0005', '--product-id', '2', '--analyze-first'], proposalBackend([proposalVo(301)], blocked));
@@ -431,9 +454,9 @@ const supplemented = (o: Record<string, unknown> = {}, versionChanged = false) =
   versionChanged,
 });
 
-function supplementBackend(opts: { type?: string; view?: Record<string, unknown>; result?: Envelope; actor?: Record<string, unknown> } = {}): Responder {
+function supplementBackend(opts: { type?: string; view?: Record<string, unknown>; result?: Envelope; actor?: Record<string, unknown>; approval?: Record<string, unknown> } = {}): Responder {
   return (m, url) => {
-    if (m === 'get' && url === '/approvals/55') return ok({ id: 55, targetType: opts.type ?? 'PRD', status: 'pending', title: 'PRD 审批：Demo' });
+    if (m === 'get' && url === '/approvals/55') return ok({ id: 55, targetType: opts.type ?? 'PRD', status: 'pending', title: 'PRD 审批：Demo', requestedBy: 9, ...opts.approval });
     if (m === 'get' && (url === '/forge/prd/approvals/55/document' || url === '/forge/prd/approvals/55/proposal')) {
       const want = (opts.type ?? 'PRD') === 'PRD_PROPOSAL' ? '/proposal' : '/document';
       if (!url.endsWith(want)) return unexpected(m, url);
@@ -465,6 +488,37 @@ describe('prd supplement-analyze', () => {
   it('--dry-run --json: the facts as JSON', async () => {
     const r = await prd(['supplement-analyze', '55', '--dry-run', '--json'], supplementBackend());
     expect(JSON.parse(r.stdout)).toMatchObject({ approvalId: 55, targetType: 'PRD', canSupplement: true, analysis: 'NONE', payer: { userId: 7 } });
+  });
+
+  it('the requester supplementing their own approval: they pay, so no "not the requester" (review S1)', async () => {
+    const own = await prd(['supplement-analyze', '55', '--dry-run'], supplementBackend({ approval: { requestedBy: 7 } }));
+    expect(own.stdout).toContain('会扣：你（用户 #7）或你所在组织的 Credits 额度（你就是这张审批的发起人）');
+    expect(own.stdout).not.toContain('不扣发起人');
+
+    const employee = { actorType: 'EMPLOYEE', userId: 7, employee: { id: 3, nickname: '小七' } };
+    const emp = await prd(['supplement-analyze', '55', '--dry-run'], supplementBackend({ actor: employee, approval: { requestedBy: 7, submitterKind: 'EMPLOYEE', submitterEmployeeId: 3 } }));
+    expect(emp.stdout).toContain('（你就是这张审批的发起人）');
+    expect(emp.stdout).not.toContain('不扣发起人');
+
+    // the issuer's own key on an approval its AI employee opened: requestedBy is the issuer, the money is the same
+    const issuer = await prd(['supplement-analyze', '55', '--dry-run'], supplementBackend({ approval: { requestedBy: 7, submitterKind: 'EMPLOYEE', submitterEmployeeId: 3 } }));
+    expect(issuer.stdout).toContain('（这张审批由你签发的 AI 员工发起，费用同样记在你名下）');
+    expect(issuer.stdout).not.toContain('不扣发起人');
+  });
+
+  it('--json when already judged: the facts only, not the whole review page with the PRD text (review N1)', async () => {
+    const view = reviewView({ analysis: 'SUBMIT', gate: { reportId: 940, verdict: 'PASS', blockerCount: 0 }, canSupplement: false, contentMd: '# whole PRD' });
+    const r = await prd(['supplement-analyze', '55', '--json'], supplementBackend({ view }));
+    const out = JSON.parse(r.stdout);
+    expect(out).toMatchObject({ approvalId: 55, targetType: 'PRD', analysis: 'SUBMIT', gate: { reportId: 940 } });
+    expect(out.contentMd).toBeUndefined();
+  });
+
+  it('names from the server are printed without terminal control sequences (review N2)', async () => {
+    const view = reviewView({ running: { kind: 'SUPPLEMENT', startedBy: '佐藤\u001b[2J', startedAt: '2026-12-22T01:00:00' }, canSupplement: false });
+    const r = await prd(['supplement-analyze', '55', '--yes'], supplementBackend({ view }));
+    expect(r.stderr).toContain('佐藤 正在做 AI 分析');
+    expect(r.stderr).not.toContain('\u001b');
   });
 
   it('the version already has a judgement: nothing to do, no write, exit 0', async () => {
@@ -507,14 +561,15 @@ describe('prd supplement-analyze', () => {
   it('--yes: POSTs confirmCharge with a long timeout and reports the judgement', async () => {
     const r = await prd(['supplement-analyze', '55', '--yes'], supplementBackend());
     expect(r.http.post).toHaveBeenCalledWith('/forge/prd/approvals/55/supplement-analysis', { confirmCharge: true }, { timeout: 330_000 });
-    expect(r.stdout).toMatch(/✓ 审批 #55 补做 AI 分析完成：判定 #950，PASS，阻塞 0 个；费用记在你（或你所在组织）头上/);
+    expect(r.stdout).toMatch(/✓ 审批 #55 补做 AI 分析完成：判定 #950，PASS，阻塞 0 个；费用记在你（用户 #7）或你所在组织的 Credits 额度上/);
     expect(r.exitCode).toBeUndefined();
   });
 
   it('blockers found: still a success; the reviewer may still approve or send back', async () => {
     const r = await prd(['supplement-analyze', '55', '--yes'], supplementBackend({ result: supplemented({ verdict: 'BLOCKED', blockerCount: 2 }) }));
     expect(r.stdout).toMatch(/判定 #950，BLOCKED，阻塞 2 个/);
-    expect(r.stdout).toContain('评审人仍可批准（需确认已知晓这些阻塞项）或打回；补做的结论不会把 PRD 退回待澄清');
+    expect(r.stdout).toContain('评审人仍可批准（需确认已知晓这些阻塞项）或打回；评审进行中补做的结论不会把 PRD 退回待澄清');
+    expect(r.stdout).toContain('但评审被撤回或打回后，不改内容再提交时这条阻塞照样拦（撤回后 PRD 会退回待澄清）；重新分析通过、或改出新版本才能再提交');
     expect(r.exitCode).toBeUndefined();
   });
 

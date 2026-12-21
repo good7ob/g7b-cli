@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerPrdCommands } from '../index';
 import { timing } from '../reviewBatch';
-import { bizError, noHttpCalls, ok, Responder, runCli } from '../../../utils/__tests__/cliHarness';
+import { bizError, Envelope, noHttpCalls, ok, Responder, runCli } from '../../../utils/__tests__/cliHarness';
 
 const prd = (args: string[], response: Responder = ok(null)) => runCli(registerPrdCommands, ['prd', ...args], response);
 
@@ -120,21 +120,63 @@ describe('prd request-approval --analyze-first', () => {
       throw new Error(`unexpected ${m} ${url}`);
     });
     expect(r.http.post).toHaveBeenCalledTimes(1);
-    expect(r.stdout).toMatch(/✓ 文档 #500 已提交审批（轮询确认），审批 #55/);
+    // an approval only opens after an analysis without blockers: say it ran and was charged (review S4)
+    expect(r.stdout).toMatch(/✓ 文档 #500 先做了 AI 分析（无阻塞，已扣 Credits）并已提交审批（轮询确认），审批 #55/);
     expect(r.exitCode).toBeUndefined();
   });
 
-  it('client timeout and no approval before the deadline: unknown, points at approval-status, exit 1', async () => {
-    let clock = 0;
-    vi.spyOn(timing, 'now').mockImplementation(() => clock);
-    vi.spyOn(timing, 'sleep').mockImplementation(async (ms) => void (clock += ms));
-    const r = await prd(['request-approval', '500', '--analyze-first'], (m) => {
-      if (m === 'post') throw new Error('Request failed with status code 504');
-      return ok({ status: 'none' });
+  /**
+   * Unknown outcome (no answer, no approval before the deadline): rerunning --analyze-first analyses and charges again
+   * (the backend lets a new analysis replace the version's own judgement), so never say "rerun the same command"
+   * (review M1); read the version's valid judgement and say what to do instead.
+   */
+  describe('client timeout and no approval before the deadline', () => {
+    const unknownRun = (readiness: Envelope | null) => {
+      let clock = 0;
+      vi.spyOn(timing, 'now').mockImplementation(() => clock);
+      vi.spyOn(timing, 'sleep').mockImplementation(async (ms) => void (clock += ms));
+      return prd(['request-approval', '500', '--analyze-first'], (m, url) => {
+        if (m === 'post') throw new Error('Request failed with status code 504');
+        if (url === '/forge/prd/500/approval') return ok({ documentId: 500, status: 'none', approvalId: null });
+        if (url === '/forge/prd/500') return readiness ? ok({ id: 500, prdId: 15 }) : bizError(2000, 'no');
+        if (url === '/forge/prd/prds/15/readiness' && readiness) return readiness;
+        throw new Error(`unexpected ${m} ${url}`);
+      });
+    };
+    const evaluate = (o: Record<string, unknown>) => ({
+      judged: true, gateFresh: true, staleReason: null, judgedDocumentId: '500', currentDocumentId: '500', blockerCount: 0, openQuestionCount: 0, ...o,
     });
-    expect(r.stdout).toMatch(/结果未知/);
-    expect(r.stdout).toContain('good7ob prd approval-status 500');
-    expect(r.exitCode).toBe(1);
+
+    it('a valid blocked judgement on the version: analysed and charged, not submitted; do not rerun --analyze-first', async () => {
+      const r = await unknownRun(ok({ status: 'needs_clarification', evaluate: evaluate({ blockerCount: 2 }) }));
+      expect(r.http.post).toHaveBeenCalledTimes(1);
+      expect(r.stdout).toMatch(/✗ 结果未知/);
+      expect(r.stdout).toContain('当前版本已有有效的 AI 分析结论（阻塞项 2 个');
+      expect(r.stdout).toContain('不要再加 --analyze-first 重跑（会再分析、再扣一次）');
+      expect(r.stdout).toContain('有 2 个阻塞，不能提交');
+      expect(r.stdout).not.toContain('重跑同一条命令');
+      expect(r.exitCode).toBe(1);
+    });
+
+    it('a valid judgement without blockers: submit without --analyze-first, no second charge', async () => {
+      const r = await unknownRun(ok({ status: 'ready_for_review', evaluate: evaluate({}) }));
+      expect(r.stdout).toContain('没有阻塞：去掉 --analyze-first 直接提交即可（good7ob prd request-approval 500），不会再扣费');
+      expect(r.stdout).not.toContain('重跑同一条命令');
+    });
+
+    it('no valid judgement on the version (only a sent-back one): the analysis did not land, nothing charged', async () => {
+      const r = await unknownRun(ok({ status: 'ready_for_review', evaluate: evaluate({ gateFresh: false, staleReason: 'SENT_BACK', blockerCount: 1 }) }));
+      expect(r.stdout).toContain('当前版本没有有效的 AI 分析结论：这次分析应当没有做成，没有扣费');
+      expect(r.stdout).not.toContain('重跑同一条命令');
+    });
+
+    it('the judgement can not be read: check first, and do not rerun --analyze-first before that', async () => {
+      const r = await unknownRun(null);
+      expect(r.stdout).toContain('good7ob prd approval-status 500');
+      expect(r.stdout).toContain('确认之前不要再加 --analyze-first 重跑（服务端会再分析一次、再扣一次）');
+      expect(r.stdout).not.toContain('重跑同一条命令');
+      expect(r.exitCode).toBe(1);
+    });
   });
 
   it('rejects a note over 2000 chars before calling the API', () =>

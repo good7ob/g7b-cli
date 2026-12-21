@@ -19,7 +19,7 @@
  */
 import { Command } from 'commander';
 import apiClient from '../../services/ApiClient';
-import { describeError, emit, ErrorCodeMap, guarded, InputError, parseId, requireText, checkMaxLength } from '../../utils/cliHelpers';
+import { describeError, emit, ErrorCodeMap, guarded, InputError, parseId, requireText, checkMaxLength, stripControl } from '../../utils/cliHelpers';
 import { confirmOrThrow } from '../habit/input';
 import { Actor } from '../whoami';
 import { batchFlags, Checked, Ctx, Done, PrdRow, runBatch, settle, Target } from './reviewBatch';
@@ -49,7 +49,6 @@ interface Evaluate {
   openQuestionCount?: number;
   waivedQuestionCount?: number;
   currentVersion?: string;
-  judgedDocumentId?: string | null;
   currentDocumentId?: string | null;
 }
 interface Readiness {
@@ -65,9 +64,13 @@ async function rowOf(t: Target, ctx: Ctx): Promise<PrdRow> {
 }
 
 const STALE: Record<string, string> = { DOCUMENT_CHANGED: '文档在判定之后又改过', SENT_BACK: '评审打回后还没重新分析' };
+/**
+ * A valid judgement (prd-0020 1.0.28 rp-forge-prd-0190 「有效判定」): of the current version and not stale. The backend
+ * says so in `gateFresh` / `staleReason` (new version, sent back; a delivery level change comes with B3).
+ */
 const freshlyJudged = (e?: Evaluate) => !!(e?.judged && e.gateFresh);
-/** The newest judgement is of the current version (a judgement of an older version does not count). */
-const currentJudged = (e?: Evaluate) => !!(e?.judged && e.judgedDocumentId && e.judgedDocumentId === e.currentDocumentId);
+/** Why there is no valid judgement; a reason this CLI does not know yet is shown as is. */
+const staleText = (e?: Evaluate) => (e?.staleReason ? STALE[e.staleReason] ?? `判定已过期（${e.staleReason}）` : '还没有判定');
 const counts = (e?: Evaluate) => `阻塞项 ${e?.blockerCount ?? 0} 个，待确认问题 ${e?.openQuestionCount ?? 0} 个`;
 
 /** Statuses past the step: nothing to do, say so. */
@@ -83,7 +86,7 @@ function pastStep(status: string | undefined, what: string): string | undefined 
 /** Why `prd analyze` has nothing to do (never charge twice for one version), or undefined. */
 function analyzeSkip(r: Readiness): string | undefined {
   if (r.status === 'ready_for_review') {
-    return currentJudged(r.evaluate) ? `待评审，当前版本已有 AI 分析结论（${counts(r.evaluate)}），不重复扣费；下一步 prd request-approval` : undefined;
+    return freshlyJudged(r.evaluate) ? `待评审，当前版本已有有效的 AI 分析结论（${counts(r.evaluate)}），不重复扣费；下一步 prd request-approval` : undefined;
   }
   if (r.status === 'reviewing') return `已是${label(r.status)}，不能再单独分析；要对被审版本补做 AI 分析用 prd supplement-analyze <审批 id>`;
   if (r.status === 'needs_clarification' && freshlyJudged(r.evaluate)) {
@@ -92,7 +95,11 @@ function analyzeSkip(r: Readiness): string | undefined {
   return pastStep(r.status, '做 AI 分析');
 }
 
-const WHY: Record<string, string> = { draft: '草稿', ready_for_review: '待评审，当前版本还没有判定' };
+const WHY: Record<string, (e?: Evaluate) => string> = {
+  draft: () => '草稿',
+  needs_clarification: (e) => `判定已过期：${staleText(e)}`,
+  ready_for_review: (e) => `待评审，当前版本没有有效判定：${staleText(e)}`,
+};
 
 /** The caller's own session of the PRD (analyze requires the session owner), active ones first. */
 async function ownSession(prdId: string): Promise<string | undefined> {
@@ -120,7 +127,7 @@ function checkAnalyze(timeoutMs: number) {
     if (!['draft', 'needs_clarification', 'ready_for_review'].includes(r.status ?? '')) return { kind: 'fail', row, message: `状态 ${label(r.status)} 不能做 AI 分析` };
     sessionId = sessionId ?? (await ownSession(row.prdId));
     if (!sessionId) return { kind: 'fail', row, message: '你不是这份 PRD 任何会话的所有者：AI 分析只能由会话所有者发起（用导入它的人的 Key）' };
-    const why = WHY[r.status ?? ''] ?? `判定已过期：${STALE[r.evaluate?.staleReason ?? ''] ?? '还没有判定'}`;
+    const why = WHY[r.status ?? ''](r.evaluate);
     const stays = r.status === 'ready_for_review' ? '；不进 AI 分析中，无阻塞留在待评审，有阻塞退回待澄清' : '';
     return {
       kind: 'go',
@@ -196,7 +203,7 @@ function checkGateIgnore(reason: string, withQuestions: boolean) {
     if (past) return { kind: 'skip', row, message: past };
     if (r.status !== 'needs_clarification') return { kind: 'fail', row, message: `状态 ${label(r.status)} 不能忽略阻塞项` };
     if (!freshlyJudged(e)) {
-      return { kind: 'skip', row, message: `最新判定不是当前版本（${STALE[e?.staleReason ?? ''] ?? '没有判定'}），忽略后也进不了待评审；先 prd analyze` };
+      return { kind: 'skip', row, message: `最新判定不是当前版本（${e?.staleReason ? staleText(e) : '没有判定'}），忽略后也进不了待评审；先 prd analyze` };
     }
     const blockers = await openBlockers(row.prdId);
     const questions = (e?.openQuestionCount ?? 0) > 0 ? await visibleQuestions(row.prdId) : [];
@@ -236,7 +243,11 @@ interface ProposalVo {
   conflictMessage?: string;
   /** The judgement made at this submission; null when it was submitted without analysis. */
   gate?: Gate | null;
+  /** NONE / SUBMIT / SUPPLEMENT / PREVIOUS_SUBMISSION (B2 #1782). */
   analysis?: string;
+  /** The version's judgement from an earlier submission of the proposal, or from a supplement: shown, never blocks. */
+  previousGate?: Gate | null;
+  supplementGate?: Gate | null;
   mergeable?: boolean;
 }
 
@@ -252,9 +263,15 @@ const BLOCKED_HINT = '这条提议不能批准合并（提交时做了 AI 分析
 function submittedDone(vo: ProposalVo, polled: boolean): Done {
   const p = vo.proposal ?? {};
   const g = vo.gate;
-  const detail = { proposalId: p.id, approvalId: p.approvalId, gate: g, analysis: vo.analysis, mergeable: vo.mergeable };
+  const detail = { proposalId: p.id, approvalId: p.approvalId, gate: g, analysis: vo.analysis, previousGate: vo.previousGate, mergeable: vo.mergeable };
   const head = `已提交${polled ? '（轮询确认）' : ''}`;
   const next = `下一步审批人 approval approve ${p.approvalId}`;
+  const earlier = vo.previousGate ?? vo.supplementGate;
+  if (!g && earlier) {
+    // resubmitted without analysis on a version that already has a judgement (B2 #1782, rp-forge-prd-0121)
+    const which = vo.analysis === 'PREVIOUS_SUBMISSION' ? '上次提交时做的判定' : '之前评审中补做的判定';
+    return { ok: true, detail, message: `${head}：审批 #${p.approvalId}，本次没做 AI 分析，没扣 Credits；审查页显示${which}（${gateText(earlier)}），只作提醒，不拦合并；${next}` };
+  }
   if (!g) {
     return { ok: true, detail, message: `${head}：审批 #${p.approvalId}，未做 AI 分析，没扣 Credits（审查页标「未做 AI 分析」，可以合并）；需要时审查人或你可以补做 prd supplement-analyze ${p.approvalId}；${next}` };
   }
@@ -364,16 +381,45 @@ export async function requestApprovalAnalyzedFirst(docId: number, body: Record<s
     async () => reviewSubmitDone(docId, (await apiClient.post(`/forge/prd/${docId}/request-approval`, body, { timeout: ms })) ?? {}),
     async () => {
       const s = await apiClient.get(`/forge/prd/${docId}/approval`);
+      // an approval opens only after an analysis without blockers, so it ran and was charged
       return s?.approvalId && (s.status === 'pending' || s.status === 'approved')
-        ? { ok: true, detail: s, message: `文档 #${docId} 已提交审批（轮询确认），${approvalRef(s.approvalId)}` }
+        ? { ok: true, detail: s, message: `文档 #${docId} 先做了 AI 分析（无阻塞，已扣 Credits）并已提交审批（轮询确认），${approvalRef(s.approvalId)}` }
         : null;
     },
     ms + POLL_EXTRA_MS,
-    `文档 #${docId}`
+    `文档 #${docId}`,
+    'AI 分析可能已经做完并扣费（有阻塞时服务端不会提交）'
   );
-  const out = done.detail ? done : { ...done, message: `${done.message}；用 good7ob prd approval-status ${docId} 查看是否已提交` };
+  const out = done.detail ? done : { ...done, message: `${done.message}；${await afterUnknownSubmit(docId)}` };
   emit(json, out.detail ?? out, () => `${out.ok ? '✓' : '✗'} ${out.message}`);
   return out.ok;
+}
+
+/**
+ * After an unknown `--analyze-first` outcome: rerunning it analyses and charges again (the backend lets a new analysis
+ * replace the version's own judgement), so read the version's valid judgement and say what to do without paying twice.
+ * By the time this runs the server's model deadline has passed, so no valid judgement means none was stored or charged.
+ */
+async function afterUnknownSubmit(docId: number): Promise<string> {
+  const check = `先用 good7ob prd approval-status ${docId} 看是否已提交，再看当前版本有没有有效的 AI 分析结论`
+    + `（good7ob prd analyze <会话 id> --dry-run，会话 id 见 good7ob prd get ${docId}）；`
+    + '确认之前不要再加 --analyze-first 重跑（服务端会再分析一次、再扣一次）';
+  try {
+    const doc = await apiClient.get(`/forge/prd/${docId}`);
+    if (!doc?.prdId) return check;
+    const r = await readiness(String(doc.prdId));
+    const e = r.evaluate;
+    if (e?.currentDocumentId !== String(docId)) return check;
+    if (!freshlyJudged(e)) {
+      return '当前版本没有有效的 AI 分析结论：这次分析应当没有做成，没有扣费。可以再加 --analyze-first 提交（会分析一次、扣一次），或去掉 --analyze-first 直接提交';
+    }
+    const next = (e?.blockerCount ?? 0) > 0
+      ? `有 ${e?.blockerCount} 个阻塞，不能提交：改正文后再分析，或 prd gate-ignore 忽略阻塞项后，去掉 --analyze-first 再提交`
+      : `没有阻塞：去掉 --analyze-first 直接提交即可（good7ob prd request-approval ${docId}），不会再扣费`;
+    return `当前版本已有有效的 AI 分析结论（${counts(e)}，已扣 Credits），PRD 现在是${label(r.status)}；不要再加 --analyze-first 重跑（会再分析、再扣一次）。${next}`;
+  } catch {
+    return check;
+  }
 }
 
 // ── prd supplement-analyze ──────────────────────────────────────
@@ -403,7 +449,9 @@ const SUPPLEMENT_TYPES: Record<string, { path: string; what: (v: ReviewView) => 
   PRD: {
     path: 'document',
     what: (v) => `PRD 评审，版本 ${v.version ?? '—'}`,
-    blocked: '评审人仍可批准（需确认已知晓这些阻塞项）或打回；补做的结论不会把 PRD 退回待澄清',
+    // rp-forge-prd-0196 / 0098 (prd-0020 1.0.28): the supplement's blockers stop a resubmission of the same version
+    blocked: '评审人仍可批准（需确认已知晓这些阻塞项）或打回；评审进行中补做的结论不会把 PRD 退回待澄清；'
+      + '但评审被撤回或打回后，不改内容再提交时这条阻塞照样拦（撤回后 PRD 会退回待澄清）；重新分析通过、或改出新版本才能再提交',
   },
   PRD_PROPOSAL: {
     path: 'proposal',
@@ -428,16 +476,33 @@ const SUPPLEMENT_CODES: ErrorCodeMap = {
 
 const gateText = (g: Gate) => `判定 #${g.reportId ?? '—'}，${g.verdict ?? '—'}，阻塞 ${g.blockerCount ?? 0} 个`;
 
-/** Who a supplement is charged to: the caller; an AI employee key charges the user who issued it (B1 #1766). */
-function payerText(a: Actor): string {
-  return a.employee
-    ? `签发这把 Key 的用户 #${a.userId}（AI 员工「${a.employee.nickname ?? a.employee.id}」按现有计费归属记在签发人名下）或其所在组织的 Credits 额度，不扣发起人`
-    : `你（用户 #${a.userId}）或你所在组织的 Credits 额度，不扣发起人`;
+/** `GET /approvals/{id}`: what the supplement needs of the approval. */
+interface ApprovalHead {
+  targetType?: string;
+  /** The requester's user id (an AI employee's submission carries its issuer's). */
+  requestedBy?: unknown;
+  submitterEmployeeId?: unknown;
 }
 
-function supplementDone(id: number, blocked: string, res: { gate?: Gate | null; versionChanged?: boolean }, polled: boolean): Done {
+const sameId = (a: unknown, b: unknown) => a != null && b != null && String(a) === String(b);
+
+/** Who a supplement is charged to: the caller; an AI employee key charges the user who issued it (B1 #1766). */
+function payerWho(a: Actor): string {
+  return a.employee
+    ? `签发这把 Key 的用户 #${a.userId}（AI 员工「${a.employee.nickname ?? a.employee.id}」按现有计费归属记在签发人名下）或其所在组织的 Credits 额度`
+    : `你（用户 #${a.userId}）或你所在组织的 Credits 额度`;
+}
+
+/** The payer, and whether that is the requester: the requester supplementing their own approval pays it themselves. */
+function payerText(a: Actor, apv: ApprovalHead): string {
+  if (a.employee) return payerWho(a) + (sameId(apv.submitterEmployeeId, a.employee.id) ? '（你就是这张审批的发起人）' : '，不扣发起人');
+  if (!sameId(apv.requestedBy, a.userId)) return `${payerWho(a)}，不扣发起人`;
+  return payerWho(a) + (apv.submitterEmployeeId != null ? '（这张审批由你签发的 AI 员工发起，费用同样记在你名下）' : '（你就是这张审批的发起人）');
+}
+
+function supplementDone(id: number, blocked: string, who: string, res: { gate?: Gate | null; versionChanged?: boolean }, polled: boolean): Done {
   const g = res.gate ?? {};
-  const lines = [`审批 #${id} 补做 AI 分析完成${polled ? '（轮询确认）' : ''}：${gateText(g)}；费用记在你（或你所在组织）头上`];
+  const lines = [`审批 #${id} 补做 AI 分析完成${polled ? '（轮询确认）' : ''}：${gateText(g)}；费用记在${who}上`];
   if ((g.blockerCount ?? 0) > 0) lines.push(blocked);
   if (res.versionChanged) lines.push('⚠ 分析期间审批已结束或被审版本变了：结果已保存并扣费，挂在被判定的旧版本上，不显示在新版本上');
   return { ok: true, detail: res, message: lines.join('\n  ') };
@@ -446,40 +511,45 @@ function supplementDone(id: number, blocked: string, res: { gate?: Gate | null; 
 /** Returns false when the supplement did not happen for a reason the caller must act on (exit 1). */
 async function supplementAnalyze(rawId: string, o: { dryRun?: boolean; yes?: boolean; json?: boolean }): Promise<boolean> {
   const id = parseId(rawId, 'approval-id');
-  const approval = await apiClient.get(`/approvals/${id}`);
-  const type = SUPPLEMENT_TYPES[approval?.targetType];
-  if (!type) throw new Error(`审批 #${id} 不是 PRD 评审或修改提议的审批（类型 ${approval?.targetType ?? '未知'}），不能补做 AI 分析`);
+  const approval: ApprovalHead = (await apiClient.get(`/approvals/${id}`)) ?? {};
+  const type = SUPPLEMENT_TYPES[approval.targetType ?? ''];
+  if (!type) throw new Error(stripControl(`审批 #${id} 不是 PRD 评审或修改提议的审批（类型 ${approval.targetType ?? '未知'}），不能补做 AI 分析`));
   const viewUrl = `/forge/prd/approvals/${id}/${type.path}`;
   const view: ReviewView = (await apiClient.get(viewUrl)) ?? {};
   const head = `审批 #${id}（${type.what(view)}）`;
   const existing = view.gate ?? view.supplementGate ?? view.previousGate;
   if (view.analysis ? view.analysis !== 'NONE' : !!existing) {
-    emit(o.json, view, () => `- ${head} 被审版本已有 AI 分析结论（${existing ? gateText(existing) : view.analysis}），不需要补做`);
+    // the facts only: the review page also carries the whole PRD text
+    const facts = { approvalId: id, targetType: approval.targetType, analysis: view.analysis ?? null, gate: existing ?? null, running: view.running ?? null, canSupplement: view.canSupplement ?? null };
+    emit(o.json, facts, () => `- ${head} 被审版本已有 AI 分析结论（${existing ? gateText(existing) : view.analysis}），不需要补做`);
     return true;
   }
-  if (view.running) throw new Error(`${view.running.startedBy ?? '有人'} 正在做 AI 分析，请等分析结束后再看`);
+  // names and versions come from the server: no terminal escapes in errors and prompts (fail / readline do not strip)
+  if (view.running) throw new Error(stripControl(`${view.running.startedBy ?? '有人'} 正在做 AI 分析，请等分析结束后再看`));
   if (view.canSupplement === false) {
     throw new Error('你现在不能补做这张审批的 AI 分析：只有发起人和有资格的评审人能补做（AI 员工只能作为发起人），且审批须在待处理');
   }
   const actor: Actor = (await apiClient.get('/api/v1/me/actor')) ?? {};
+  const payer = payerText(actor, approval);
+  const who = payerWho(actor);
   if (o.dryRun) {
     const eligibility = view.canSupplement === undefined ? '服务端没有返回补做资格（补做接口可能还没上线），由服务端在提交时判断' : '你可以补做';
     const facts = { approvalId: id, targetType: approval.targetType, canSupplement: view.canSupplement ?? null, analysis: view.analysis ?? null, running: view.running ?? null, payer: actor };
-    emit(o.json, facts, () => [`→ ${head}`, `    被审版本还没有 AI 分析结论；${eligibility}`, `    会扣：${payerText(actor)}`, '（--dry-run，未调用任何写接口）'].join('\n'));
+    emit(o.json, facts, () => [`→ ${head}`, `    被审版本还没有 AI 分析结论；${eligibility}`, `    会扣：${payer}`, '（--dry-run，未调用任何写接口）'].join('\n'));
     return true;
   }
-  if (!(await confirmOrThrow(o.yes, `将对${head}补做 AI 分析，调用一次模型；会扣${payerText(actor)}`))) {
+  if (!(await confirmOrThrow(o.yes, stripControl(`将对${head}补做 AI 分析，调用一次模型；会扣${payer}`)))) {
     console.log('已取消');
     return true;
   }
   const ms = DEFAULT_TIMEOUT_SEC * 1000;
   process.stderr.write(`  … ${head} 补做 AI 分析中（同步等待，最长约 ${DEFAULT_TIMEOUT_SEC} 秒）\n`);
   const done = await settle(
-    async () => supplementDone(id, type.blocked, await apiClient.post(`/forge/prd/approvals/${id}/supplement-analysis`, { confirmCharge: true }, { timeout: ms }), false),
+    async () => supplementDone(id, type.blocked, who, await apiClient.post(`/forge/prd/approvals/${id}/supplement-analysis`, { confirmCharge: true }, { timeout: ms }), false),
     async () => {
       const now: ReviewView = await apiClient.get(viewUrl);
       const g = now.analysis === 'SUPPLEMENT' ? now.supplementGate ?? now.gate : null;
-      return g ? supplementDone(id, type.blocked, { gate: g }, true) : null;
+      return g ? supplementDone(id, type.blocked, who, { gate: g }, true) : null;
     },
     ms + POLL_EXTRA_MS,
     head
@@ -512,7 +582,7 @@ export function registerReviewCommands(prd: Command) {
   batchFlags(
     prd
       .command('analyze')
-      .description('AI 分析（放行判定）。提交评审不需要先做（prd request-approval 默认不分析），想提前知道质量时用。草稿 / 待澄清 → 待评审或待澄清；待评审且当前版本还没有判定 → 不进 AI 分析中，无阻塞留在待评审，有阻塞退回待澄清。【扣 Credits】每份调用一次模型（同步，最长约 300 秒），费用记在发起人（或其组织额度）上；失败不扣费。只有会话所有者能发起。当前版本已有判定、或已在评审中及之后的跳过，不重复扣费（评审中补做用 prd supplement-analyze）。逐份串行')
+      .description('AI 分析（放行判定）。提交评审不需要先做（prd request-approval 默认不分析），想提前知道质量时用。草稿 / 待澄清 → 待评审或待澄清；待评审且当前版本没有有效判定（还没判定、正文出了新版本、评审打回后） → 不进 AI 分析中，无阻塞留在待评审，有阻塞退回待澄清。【扣 Credits】每份调用一次模型（同步，最长约 300 秒），费用记在发起人（或其组织额度）上；失败不扣费。只有会话所有者能发起。当前版本已有有效判定、或已在评审中及之后的跳过，不重复扣费（评审中补做用 prd supplement-analyze）。逐份串行')
       .argument('[targets...]', `${TARGETS_HELP}（数字 = 会话 id）`)
       .option('--timeout <sec>', `单份等待上限（秒），超时后轮询结果`, String(DEFAULT_TIMEOUT_SEC))
   ).action(async (targets: string[], o) => {
