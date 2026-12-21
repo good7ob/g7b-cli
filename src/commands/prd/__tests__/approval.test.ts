@@ -160,14 +160,35 @@ describe('prd request-approval --analyze-first', () => {
 
     it('a valid judgement without blockers: submit without --analyze-first, no second charge', async () => {
       const r = await unknownRun(ok({ status: 'ready_for_review', evaluate: evaluate({}) }));
-      expect(r.stdout).toContain('没有阻塞：去掉 --analyze-first 直接提交即可（good7ob prd request-approval 500），不会再扣费');
+      // the last poll may have missed an approval opened just before the deadline (review N7)
+      expect(r.stdout).toContain('没有阻塞：先用 good7ob prd approval-status 500 确认是否已经提交（最后一次轮询可能没赶上）；没提交就去掉 --analyze-first 直接提交（good7ob prd request-approval 500），不会再扣费');
       expect(r.stdout).not.toContain('重跑同一条命令');
     });
 
-    it('no valid judgement on the version (only a sent-back one): the analysis did not land, nothing charged', async () => {
-      const r = await unknownRun(ok({ status: 'ready_for_review', evaluate: evaluate({ gateFresh: false, staleReason: 'SENT_BACK', blockerCount: 1 }) }));
-      expect(r.stdout).toContain('当前版本没有有效的 AI 分析结论：这次分析应当没有做成，没有扣费');
+    it('no judgement on the version: the analysis did not land, nothing charged; analyse again or submit directly', async () => {
+      const r = await unknownRun(ok({ status: 'ready_for_review', evaluate: evaluate({ judged: false, gateFresh: false, judgedDocumentId: null }) }));
+      expect(r.stdout).toContain('当前版本没有有效的 AI 分析结论：这次分析应当没有做成，没有扣费。可以再加 --analyze-first 提交（会分析一次、扣一次），或去掉 --analyze-first 直接提交');
       expect(r.stdout).not.toContain('重跑同一条命令');
+    });
+
+    it('only a blocked judgement from before a send-back: it still stops a direct submit, so analyse again (review S5, rp-0098 1.0.28)', async () => {
+      const r = await unknownRun(ok({ status: 'needs_clarification', evaluate: evaluate({ gateFresh: false, staleReason: 'SENT_BACK', blockerCount: 1 }) }));
+      expect(r.stdout).toContain('当前版本没有新的有效 AI 分析结论：这次分析应当没有做成，没有扣费');
+      expect(r.stdout).toContain('打回前那条阻塞判定（阻塞 1 个）仍会拦直接提交：只能重新分析（再加 --analyze-first 提交，或 prd analyze）通过后提交，或改出新版本');
+      expect(r.stdout).not.toContain('直接提交即可');
+      expect(r.stdout).not.toContain('或去掉 --analyze-first 直接提交');
+    });
+
+    it('a sent-back judgement without blockers does not stop a direct submit', async () => {
+      const r = await unknownRun(ok({ status: 'ready_for_review', evaluate: evaluate({ gateFresh: false, staleReason: 'SENT_BACK', blockerCount: 0 }) }));
+      expect(r.stdout).toContain('或去掉 --analyze-first 直接提交');
+    });
+
+    it('the PRD is still being analysed: not "nothing charged", look again later (review N6)', async () => {
+      const r = await unknownRun(ok({ status: 'ai_analyzing', evaluate: evaluate({ gateFresh: false, staleReason: 'DOCUMENT_CHANGED', judgedDocumentId: '499' }) }));
+      expect(r.stdout).toContain('PRD 还在 AI 分析中（这次分析还没结束）');
+      expect(r.stdout).toContain('稍后用 good7ob prd approval-status 500 再看是否已提交，现在不要再加 --analyze-first 重跑');
+      expect(r.stdout).not.toContain('没有扣费');
     });
 
     it('the judgement can not be read: check first, and do not rerun --analyze-first before that', async () => {

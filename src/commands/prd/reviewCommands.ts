@@ -410,12 +410,18 @@ async function afterUnknownSubmit(docId: number): Promise<string> {
     const r = await readiness(String(doc.prdId));
     const e = r.evaluate;
     if (e?.currentDocumentId !== String(docId)) return check;
+    if (r.status === 'ai_analyzing') {
+      return `PRD 还在 AI 分析中（这次分析还没结束），稍后用 good7ob prd approval-status ${docId} 再看是否已提交，现在不要再加 --analyze-first 重跑`;
+    }
     if (!freshlyJudged(e)) {
-      return '当前版本没有有效的 AI 分析结论：这次分析应当没有做成，没有扣费。可以再加 --analyze-first 提交（会分析一次、扣一次），或去掉 --analyze-first 直接提交';
+      // a blocked judgement from before a send-back still stops a direct submit (prd-0020 1.0.28 rp-forge-prd-0098)
+      return e?.staleReason === 'SENT_BACK' && (e.blockerCount ?? 0) > 0
+        ? `当前版本没有新的有效 AI 分析结论：这次分析应当没有做成，没有扣费。打回前那条阻塞判定（阻塞 ${e.blockerCount} 个）仍会拦直接提交：只能重新分析（再加 --analyze-first 提交，或 prd analyze）通过后提交，或改出新版本`
+        : '当前版本没有有效的 AI 分析结论：这次分析应当没有做成，没有扣费。可以再加 --analyze-first 提交（会分析一次、扣一次），或去掉 --analyze-first 直接提交';
     }
     const next = (e?.blockerCount ?? 0) > 0
       ? `有 ${e?.blockerCount} 个阻塞，不能提交：改正文后再分析，或 prd gate-ignore 忽略阻塞项后，去掉 --analyze-first 再提交`
-      : `没有阻塞：去掉 --analyze-first 直接提交即可（good7ob prd request-approval ${docId}），不会再扣费`;
+      : `没有阻塞：先用 good7ob prd approval-status ${docId} 确认是否已经提交（最后一次轮询可能没赶上）；没提交就去掉 --analyze-first 直接提交（good7ob prd request-approval ${docId}），不会再扣费`;
     return `当前版本已有有效的 AI 分析结论（${counts(e)}，已扣 Credits），PRD 现在是${label(r.status)}；不要再加 --analyze-first 重跑（会再分析、再扣一次）。${next}`;
   } catch {
     return check;
@@ -543,7 +549,7 @@ async function supplementAnalyze(rawId: string, o: { dryRun?: boolean; yes?: boo
     return true;
   }
   const ms = DEFAULT_TIMEOUT_SEC * 1000;
-  process.stderr.write(`  … ${head} 补做 AI 分析中（同步等待，最长约 ${DEFAULT_TIMEOUT_SEC} 秒）\n`);
+  process.stderr.write(stripControl(`  … ${head} 补做 AI 分析中（同步等待，最长约 ${DEFAULT_TIMEOUT_SEC} 秒）`) + '\n');
   const done = await settle(
     async () => supplementDone(id, type.blocked, who, await apiClient.post(`/forge/prd/approvals/${id}/supplement-analysis`, { confirmCharge: true }, { timeout: ms }), false),
     async () => {
