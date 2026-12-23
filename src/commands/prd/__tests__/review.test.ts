@@ -271,6 +271,12 @@ describe('prd analyze', () => {
     expect(dry.stdout).toMatch(/当前版本没有有效判定：判定已过期（LEVEL_CHANGED）/);
   });
 
+  it('a judgement stale by a delivery level change (backend B3, rp-forge-prd-0092): named, analysed again', async () => {
+    const stale17 = { staleReason: 'DELIVERY_LEVEL_CHANGED', judgedDocumentId: '317', blockerCount: 1 };
+    const dry = await prd(['analyze', 'prd-0007', '--product-id', '2', '--dry-run'], analyzeBackend({ stale17 }).responder);
+    expect(dry.stdout).toMatch(/→ prd-0007 {2}将 AI 分析（待评审，当前版本没有有效判定：交付等级在判定之后改过，会话 107/);
+  });
+
   it('reviewing: skipped, points at supplement-analyze', async () => {
     const r = await prd(['analyze', 'prd-0008', '--product-id', '2'], analyzeBackend().responder);
     expect(writes(r)).toBe(0);
@@ -446,6 +452,39 @@ describe('prd proposal submit', () => {
     expect(r.exitCode).toBe(1);
   });
 
+  /** #158 review §4: GET /forge/prd/proposals/{id} never carries alreadyJudged, so the poll can not tell a reuse. */
+  describe('client timeout, the submission confirmed by polling', () => {
+    const polled = (vo: Record<string, unknown>) => {
+      let clock = 0;
+      vi.spyOn(timing, 'now').mockImplementation(() => clock);
+      vi.spyOn(timing, 'sleep').mockImplementation(async (ms) => void (clock += ms));
+      const base = proposalBackend([proposalVo(301)]);
+      return (args: string[]) => prd(['proposal', 'submit', 'prd-0005', '--product-id', '2', '--analyze-first', ...args], (m, url) => {
+        if (m === 'post') throw Object.assign(new Error('timeout of 330000ms exceeded'), { code: 'ECONNABORTED' });
+        if (m === 'get' && url === '/forge/prd/proposals/301') return ok(vo);
+        return base(m, url);
+      });
+    };
+
+    it('without blockers: the judgement, no claim about the charge, no alreadyJudged in the detail', async () => {
+      const run = polled(proposalVo(301, { approvalId: 77 }, { gate: { reportId: 960, verdict: 'PASS', blockerCount: 0 }, analysis: 'SUBMIT', alreadyJudged: false }));
+      const r = await run([]);
+      expect(r.http.post).toHaveBeenCalledTimes(1);
+      expect(r.stdout).toMatch(/✓ prd-0005 {2}已提交（轮询确认）：审批 #77，放行判定 PASS（判定 #960）；下一步审批人 approval approve 77/);
+      expect(r.stdout).not.toContain('扣');
+      const json = await run(['--json']);
+      expect(JSON.parse(json.stdout).results[0].detail).not.toHaveProperty('alreadyJudged');
+    });
+
+    it('with blockers: not mergeable, still no claim about the charge', async () => {
+      const run = polled(proposalVo(301, { approvalId: 77 }, { gate: { reportId: 961, verdict: 'BLOCKED', blockerCount: 2 }, analysis: 'SUBMIT', mergeable: false, alreadyJudged: false }));
+      const r = await run([]);
+      expect(r.stdout).toMatch(/✗ prd-0005 {2}已提交（审批 #77，轮询确认），放行判定有 2 个阻塞项（判定 #961）：这条提议不能批准合并（本版本的 AI 分析结论为阻塞/);
+      expect(r.stdout).not.toContain('扣 Credits');
+      expect(r.exitCode).toBe(1);
+    });
+  });
+
   it('help: default is no analysis, --analyze-first charges', async () => {
     const r = await prd(['proposal', 'submit', '--help'], unexpected);
     expect(r.stdout).toContain('--analyze-first');
@@ -563,6 +602,19 @@ describe('prd supplement-analyze', () => {
     expect(writes(r)).toBe(0);
     expect(r.stdout).toContain('被审版本已有 AI 分析结论（判定 #940，BLOCKED，阻塞 1 个），不需要补做');
     expect(r.exitCode).toBeUndefined();
+  });
+
+  /** backend B3 (prd-0020 1.0.29 rp-forge-prd-0189 / 0193): stale by a delivery level change = no valid judgement. */
+  it('the judgement went stale by a delivery level change: named, and it can be supplemented', async () => {
+    const view = reviewView({ analysis: 'SUBMIT', gate: { reportId: 940, verdict: 'BLOCKED', blockerCount: 1, stale: true, staleReason: 'DELIVERY_LEVEL_CHANGED' } });
+    const dry = await prd(['supplement-analyze', '55', '--dry-run'], supplementBackend({ view }));
+    expect(writes(dry)).toBe(0);
+    expect(dry.stdout).toContain('被审版本的判定 #940 已过期（交付等级在判定之后改过），等于没有有效判定；你可以补做');
+    expect(dry.stdout).not.toContain('不需要补做');
+
+    const r = await prd(['supplement-analyze', '55', '--yes'], supplementBackend({ view }));
+    expect(r.http.post).toHaveBeenCalledWith('/forge/prd/approvals/55/supplement-analysis', { confirmCharge: true }, { timeout: 330_000 });
+    expect(r.stdout).toMatch(/✓ 审批 #55 补做 AI 分析完成：判定 #950，PASS/);
   });
 
   it('someone is running it: no write, exit 1', async () => {

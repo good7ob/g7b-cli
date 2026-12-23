@@ -168,8 +168,9 @@ describe('prd request-approval --analyze-first', () => {
       throw new Error(`unexpected ${m} ${url}`);
     });
     expect(r.http.post).toHaveBeenCalledTimes(1);
-    // an approval only opens after an analysis without blockers: say it ran and was charged (review S4)
-    expect(r.stdout).toMatch(/✓ 文档 #500 先做了 AI 分析（无阻塞，已扣 Credits）并已提交审批（轮询确认），审批 #55/);
+    // the approval state does not say whether the judgement was reused (#158 review §4): no claim about the charge
+    expect(r.stdout).toMatch(/✓ 文档 #500 已提交审批（轮询确认，AI 分析没有阻塞），审批 #55（good7ob approval get 55）/);
+    expect(r.stdout).not.toContain('扣');
     expect(r.exitCode).toBeUndefined();
   });
 
@@ -200,8 +201,10 @@ describe('prd request-approval --analyze-first', () => {
       expect(r.http.post).toHaveBeenCalledTimes(1);
       expect(r.stdout).toMatch(/✗ 结果未知/);
       expect(r.stdout).toContain('当前版本已有有效的 AI 分析结论（阻塞项 2 个');
-      expect(r.stdout).toContain('不要再加 --analyze-first 重跑（会再分析、再扣一次）');
-      expect(r.stdout).toContain('有 2 个阻塞，不能提交');
+      // backend #1794: a rerun reuses the valid judgement, no model call and no charge (#158 review §4)
+      expect(r.stdout).toContain('是这次分析做的就已扣 Credits');
+      expect(r.stdout).toContain('有 2 个阻塞，不能提交（再加 --analyze-first 重跑只会复用这条结论、不扣费，照样不提交）');
+      expect(r.stdout).not.toContain('再扣一次');
       expect(r.stdout).not.toContain('重跑同一条命令');
       expect(r.exitCode).toBe(1);
     });
@@ -209,7 +212,8 @@ describe('prd request-approval --analyze-first', () => {
     it('a valid judgement without blockers: submit without --analyze-first, no second charge', async () => {
       const r = await unknownRun(ok({ status: 'ready_for_review', evaluate: evaluate({}) }));
       // the last poll may have missed an approval opened just before the deadline (review N7)
-      expect(r.stdout).toContain('没有阻塞：先用 good7ob prd approval-status 500 确认是否已经提交（最后一次轮询可能没赶上）；没提交就去掉 --analyze-first 直接提交（good7ob prd request-approval 500），不会再扣费');
+      expect(r.stdout).toContain('没有阻塞：先用 good7ob prd approval-status 500 确认是否已经提交（最后一次轮询可能没赶上）；没提交就直接提交（good7ob prd request-approval 500），加不加 --analyze-first 都不会再扣费（加了会复用这条结论）');
+      expect(r.stdout).not.toContain('再扣一次');
       expect(r.stdout).not.toContain('重跑同一条命令');
     });
 
@@ -227,6 +231,12 @@ describe('prd request-approval --analyze-first', () => {
       expect(r.stdout).not.toContain('或去掉 --analyze-first 直接提交');
     });
 
+    it('a judgement stale by a delivery level change (backend B3): no valid one, it stops nothing, a rerun analyses and charges', async () => {
+      const r = await unknownRun(ok({ status: 'needs_clarification', evaluate: evaluate({ gateFresh: false, staleReason: 'DELIVERY_LEVEL_CHANGED', blockerCount: 2 }) }));
+      expect(r.stdout).toContain('当前版本没有有效的 AI 分析结论（交付等级在判定之后改过）：这次分析应当没有做成，没有扣费。可以再加 --analyze-first 提交（会分析一次、扣一次），或去掉 --analyze-first 直接提交');
+      expect(r.stdout).not.toContain('仍会拦直接提交');
+    });
+
     it('a sent-back judgement without blockers does not stop a direct submit', async () => {
       const r = await unknownRun(ok({ status: 'ready_for_review', evaluate: evaluate({ gateFresh: false, staleReason: 'SENT_BACK', blockerCount: 0 }) }));
       expect(r.stdout).toContain('或去掉 --analyze-first 直接提交');
@@ -242,7 +252,9 @@ describe('prd request-approval --analyze-first', () => {
     it('the judgement can not be read: check first, and do not rerun --analyze-first before that', async () => {
       const r = await unknownRun(null);
       expect(r.stdout).toContain('good7ob prd approval-status 500');
-      expect(r.stdout).toContain('确认之前不要再加 --analyze-first 重跑（服务端会再分析一次、再扣一次）');
+      // backend #1794: a judgement this run made is reused by a rerun; none made means none charged
+      expect(r.stdout).toContain('没提交的，再加 --analyze-first 提交时，这次分析若已做成会复用那条结论、不再扣费，没做成则分析一次、扣一次');
+      expect(r.stdout).not.toContain('再扣一次');
       expect(r.stdout).not.toContain('重跑同一条命令');
       expect(r.exitCode).toBe(1);
     });
