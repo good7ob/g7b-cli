@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { runCli } from '../../../utils/__tests__/cliHarness';
 import { readListenStatus, updateListenStatus } from '../../agent/listenStatus';
+import { writePause } from '../../agent/pause';
 import { ServiceCommandDeps, registerServiceCommands } from '../index';
 import {
   RunResult,
@@ -260,6 +261,16 @@ describe('status', () => {
     updateListenStatus(s.dataDir, { keyInvalidAt: undefined });
     const st2 = status(s, fakeSys('linux', { 'systemctl --user show': { code: 0, stdout: 'ActiveState=inactive\nExecMainStatus=6\n', stderr: '' } }));
     expect(st2.keyInvalid).toBe(true);
+  });
+
+  it('DF-36: a paused listen shows as paused (the desktop reads it from status --json)', () => {
+    const s = spec('darwin');
+    install(s, fakeSys('darwin'));
+    expect(status(s, fakeSys('darwin')).paused).toBeNull();
+    writePause(s.dataDir, { pausedAt: '2026-12-24T01:00:00.000Z', reason: 'memory' });
+    const st = status(s, fakeSys('darwin'));
+    expect(st.paused).toEqual({ pausedAt: '2026-12-24T01:00:00.000Z', reason: 'memory' });
+    expect(describeStatus(st, controlHints(s, 501))).toContain('接单: 已暂停（2026-12-24T01:00:00.000Z，memory）');
   });
 
   it('not installed', () => {

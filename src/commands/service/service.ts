@@ -13,6 +13,7 @@ import { CredentialVault, KeychainFactory, REPAIR_HINT, autoStore, forcedStore, 
 import { RUNNER_LOG } from '../../services/profile';
 import { onPath } from '../agent/enroll';
 import { ListenStatus, readListenStatus, updateListenStatus } from '../agent/listenStatus';
+import { PauseState, describePause, readPause } from '../agent/pause';
 import { CREDENTIAL_UNREADABLE_MESSAGE, KEY_INVALID_MESSAGE } from '../agent/runner';
 import {
   CREDENTIAL_UNREADABLE_EXIT,
@@ -276,6 +277,8 @@ export interface ServiceStatus {
   profile?: string;
   dataDir: string;
   listen: ListenStatus;
+  /** DF-36: `agent pause` in force for this data dir (listen takes no new task), null = taking work. */
+  paused: PauseState | null;
   keyInvalid: boolean;
   /** listen exited 7: the key is in the keychain but could not be read (arc-0015 §5.2). */
   credentialUnreadable: boolean;
@@ -363,6 +366,7 @@ export function status(s: ServiceSpec, sys: Sys, o: { lines?: number } = {}): Se
     profile: s.profile,
     dataDir: s.dataDir,
     listen,
+    paused: readPause(s.dataDir),
     keyInvalid: !!listen.keyInvalidAt || (state.lastExitCode === KEY_INVALID_EXIT && !state.running),
     credentialUnreadable: !!listen.credentialErrorAt || (state.lastExitCode === CREDENTIAL_UNREADABLE_EXIT && !state.running),
     logFile,
@@ -395,6 +399,7 @@ export function describeStatus(st: ServiceStatus, hints: ReturnType<typeof contr
   } else {
     lines.push('  最近心跳: 还没有');
   }
+  if (st.paused) lines.push(`  ${describePause(st.paused)}`);
   if (st.credentialUnreadable) {
     const p = st.profile ? ` --profile ${st.profile}` : '';
     const why = st.listen.credentialError ? `（${st.listen.credentialError}）` : '';

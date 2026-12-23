@@ -45,6 +45,28 @@ describe('runRound', () => {
     expect(forward).toHaveBeenCalledWith(expect.objectContaining({ id: 2, taskNo: 'T2', claimedAtMs: T0 }));
   });
 
+  it('DF-36 paused + idle: no queue pull, no claim', async () => {
+    const { api, deps } = setup({ get: async () => [{ id: 1 }] });
+    const forward = vi.fn();
+    const r = await runRound({ ...deps, paused: () => true }, forward);
+    expect(r.kind).toBe('paused');
+    expect(api.get).not.toHaveBeenCalled();
+    expect(api.post).not.toHaveBeenCalled();
+    expect(forward).not.toHaveBeenCalled();
+  });
+
+  it('DF-36 paused + busy: the slot is still reconciled, a finished task frees it, nothing new is claimed', async () => {
+    const { store, api, deps } = setup({
+      get: async (url: string) => (url === '/progress/tasks/7' ? { status: 'awaiting_acceptance' } : [{ id: 8 }]),
+    });
+    store.write(busyState({ id: 7 }, T0, 60));
+    const r = await runRound({ ...deps, paused: () => true });
+    expect(r.kind).toBe('paused');
+    expect(api.get.mock.calls.map((c) => c[0])).toEqual(['/progress/tasks/7']);
+    expect(api.post).not.toHaveBeenCalled();
+    expect(store.read()).toEqual(IDLE);
+  });
+
   it('passes agent.projectId to the queue query', async () => {
     const { api, deps } = setup({ get: async () => [] });
     const r = await runRound({ ...deps, cfg: { ...cfg, projectId: 9 } });
