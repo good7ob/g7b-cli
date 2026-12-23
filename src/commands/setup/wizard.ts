@@ -21,7 +21,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { ConfigService } from '../../services/ConfigService';
-import { PROFILES_DIR, activeProfile, normalizeProfile, profileDir, readEnvFile, writeEnvFile } from '../../services/profile';
+import { PROFILES_DIR, normalizeProfile, profileDir, profileOption, readEnvFile, writeEnvFile } from '../../services/profile';
 import {
   AGENT_KIND_OF,
   AI_TOOLS,
@@ -236,7 +236,8 @@ export function findEnrolledProfile(home: string, token: string, explicit?: stri
 
 export async function ensureEnrollment(d: SetupDeps, o: SetupOptions, tool: AiTool): Promise<Enrollment> {
   const token = validateToken(o.token);
-  const explicit = o.profile !== undefined ? normalizeProfile(o.profile) : activeProfile(d.env);
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
+  const explicit = profileOption(o.profile, d.env);
   const existing = findEnrolledProfile(d.home, token, explicit);
   if (existing) {
     d.io.log(`✓ 复用已接入的配置档 ${existing.profile}（这个令牌已经兑换过，不再重复兑换）`);

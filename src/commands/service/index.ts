@@ -5,7 +5,7 @@
  */
 
 import { Command } from 'commander';
-import { activeProfile, normalizeProfile } from '../../services/profile';
+import { profileOption } from '../../services/profile';
 import {
   ServiceStatus,
   Sys,
@@ -30,7 +30,8 @@ function fail(prefix: string, e: unknown): never {
 
 /** `--profile` of the subcommand, else the global one / GOOD7OB_PROFILE, else none (the install's own data dir). */
 function profileOf(flag: string | undefined): string | undefined {
-  return flag !== undefined ? normalizeProfile(flag) : activeProfile();
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
+  return profileOption(flag);
 }
 
 export interface ServiceCommandDeps {

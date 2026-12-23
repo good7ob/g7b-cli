@@ -14,6 +14,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 export const PROFILE_ENV = 'GOOD7OB_PROFILE';
+/**
+ * Set to `1` by `agent listen` for the forward command (arc-0015 §6.3): the child and every `good7ob` it runs stay
+ * on the profile they inherited (or on none); a `--profile` naming another one is refused.
+ */
+export const PROFILE_LOCK_ENV = 'GOOD7OB_PROFILE_LOCK';
 export const PROFILES_DIR = '.good7ob-profiles';
 /** Model keys and other secrets for the agent process, `KEY=value` per line, mode 600. */
 export const ENV_FILE = 'env';
@@ -58,11 +63,35 @@ export function profileFromArgv(argv: string[]): string | undefined {
   return undefined;
 }
 
-/** `--profile` on the command line wins over an inherited GOOD7OB_PROFILE; the result is written back to `env`. */
+// fix: #160 https://github.com/good7ob/g7b-cli/issues/160
+/** Under {@link PROFILE_LOCK_ENV}, throws unless `name` is the inherited profile. Names no key. */
+function assertProfileUnlocked(name: string, env: NodeJS.ProcessEnv): void {
+  if (!env[PROFILE_LOCK_ENV]?.trim()) return;
+  const inherited = activeProfile(env);
+  if (name === inherited) return;
+  const current = inherited ? `配置档 ${inherited}` : '默认数据目录（不用配置档）';
+  throw new Error(`这个进程由 agent listen 启动（${PROFILE_LOCK_ENV}），只能用${current}，不能切换到配置档 ${name}`);
+}
+
+/**
+ * `--profile` on the command line wins over an inherited GOOD7OB_PROFILE; the result is written back to `env`.
+ * Inside a Runner child ({@link PROFILE_LOCK_ENV}) only the inherited profile may be named.
+ */
 export function applyProfileArgv(argv: string[], env: NodeJS.ProcessEnv = process.env): string | undefined {
   const flag = profileFromArgv(argv);
-  if (flag !== undefined) env[PROFILE_ENV] = normalizeProfile(flag);
+  if (flag !== undefined) env[PROFILE_ENV] = profileOption(flag, env);
   return activeProfile(env);
+}
+
+/**
+ * A subcommand's own `--profile` (`agent enroll`, `setup`, `service …`), else the active one; under
+ * {@link PROFILE_LOCK_ENV} only the inherited profile may be named.
+ */
+export function profileOption(flag: unknown, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (flag === undefined) return activeProfile(env);
+  const name = normalizeProfile(flag);
+  assertProfileUnlocked(name, env);
+  return name;
 }
 
 /** `KEY=value` lines; blank lines and `#` comments skipped, surrounding quotes on the value removed. */

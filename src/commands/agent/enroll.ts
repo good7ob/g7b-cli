@@ -18,7 +18,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { ConfigService } from '../../services/ConfigService';
 import { currentFlavor } from '../../services/flavor';
-import { PROFILES_DIR, activeProfile, normalizeProfile, profileDir, writeEnvFile } from '../../services/profile';
+import { PROFILES_DIR, normalizeProfile, profileDir, profileOption, writeEnvFile } from '../../services/profile';
 import { USER_AGENT } from '../../services/version';
 import { InputError } from '../../utils/cliHelpers';
 import { validateCommandTemplate } from './forward';
@@ -297,7 +297,8 @@ export function defaultForwardCommand(dir: string): string {
 export async function enroll(o: EnrollOptions): Promise<EnrollResult> {
   const home = o.home ?? os.homedir();
   const token = validateToken(o.token);
-  const explicit = o.profile !== undefined ? normalizeProfile(o.profile) : activeProfile();
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
+  const explicit = profileOption(o.profile);
   const existing = explicit ? new ConfigService({ profile: explicit, homeDir: home }) : undefined;
   const apiUrl = validateApiUrl(o.apiUrl ?? existing?.get('apiUrl') ?? currentFlavor.apiUrl);
   const existingAgent = existing?.get('agent') ?? {};
