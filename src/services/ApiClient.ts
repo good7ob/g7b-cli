@@ -7,6 +7,7 @@ import axios, { AxiosInstance, AxiosRequestConfig } from 'axios';
 import * as fs from 'fs';
 import * as path from 'path';
 import configService from './ConfigService';
+import { PROFILE_LOCK_ENV } from './profile';
 import { USER_AGENT, upgradeNotice } from './version';
 import { SESSION_HEADER, sessionHeaderValue } from './session';
 import { longSafeTransformResponse } from '../utils/longSafeJson';
@@ -48,12 +49,15 @@ export function withInfraOrg<T extends AxiosRequestConfig>(config: T, orgId: num
 
 /**
  * The key every request carries: a profile's own key, else GOOD7OB_API_KEY, else the stored key ('' = none).
+ * In a Runner child (GOOD7OB_PROFILE_LOCK) the key `agent listen` handed down in GOOD7OB_MCP_KEY comes first.
  * Shared with the task-sync hooks, which use their own HTTP port (commands/agent/hook/hookHttp.ts).
  */
 export function resolveApiKey(
   cfg: { profileName(): string | undefined; get(k: string): any } = configService,
   env: NodeJS.ProcessEnv = process.env
 ): string {
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — arc-0015 1.0.2 §5.3, with or without a profile
+  if (env[PROFILE_LOCK_ENV]?.trim() && env.GOOD7OB_MCP_KEY) return env.GOOD7OB_MCP_KEY;
   const profileKey = cfg.profileName() ? cfg.get('apiKey') : '';
   return profileKey || env.GOOD7OB_API_KEY || cfg.get('apiKey') || '';
 }

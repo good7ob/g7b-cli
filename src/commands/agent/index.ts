@@ -13,7 +13,7 @@ import * as path from 'path';
 import apiClient from '../../services/ApiClient';
 import configService from '../../services/ConfigService';
 import { dataDir, runnerLogFile } from '../../services/flavor';
-import { PROFILE_LOCK_ENV, activeProfile, readEnvFile } from '../../services/profile';
+import { PROFILE_LOCK_ENV, activeProfile, profileLockValue, readEnvFile } from '../../services/profile';
 import { InputError, collect, parseId } from '../../utils/cliHelpers';
 import { describeRunError, stepLost } from '../run/input';
 import { INTERVAL_MS as HEARTBEAT_INTERVAL_MS, finish as finishHeartbeat, sendBeat } from '../heartbeat';
@@ -288,14 +288,14 @@ export function registerAgentCommands(program: Command) {
       // also goes to <profile>/runner.log. Without one nothing changes.
       // g7b #3633: plus GOOD7OB_MCP_KEY (the profile's own key), which the MCP entry `setup` writes refers to as
       // ${GOOD7OB_MCP_KEY}, so no MCP config file ever holds the key and a re-enrolled key reaches it at once.
-      // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — plus GOOD7OB_PROFILE_LOCK=1, with or without a
-      // profile (arc-0015 §6.3): the child and every `good7ob` it runs cannot `--profile` into another employee's key.
+      // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — plus GOOD7OB_PROFILE_LOCK=<profile> (`-` without
+      // one, arc-0015 1.0.2 §6.3): the child and every `good7ob` it runs cannot switch to another employee's key.
       const profile = activeProfile();
       let childEnv: Record<string, string>;
       try {
         const profileKey = profile ? String(configService.get('apiKey') ?? '') : '';
         const profileEnv = profile ? { ...readEnvFile(dataDir()), ...(profileKey ? { GOOD7OB_MCP_KEY: profileKey } : {}) } : {};
-        childEnv = { ...profileEnv, [PROFILE_LOCK_ENV]: '1' };
+        childEnv = { ...profileEnv, [PROFILE_LOCK_ENV]: profileLockValue(profile) };
       } catch (e) {
         fail('读取配置档 env 文件失败', e);
       }

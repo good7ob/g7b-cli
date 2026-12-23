@@ -48,38 +48,59 @@ describe('profile name and argv', () => {
 });
 
 // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
-describe('profile lock: a Runner child stays on the profile it inherited', () => {
-  const locked = (profile?: string): NodeJS.ProcessEnv => ({ [PROFILE_LOCK_ENV]: '1', ...(profile ? { [PROFILE_ENV]: profile } : {}) });
+describe('profile lock (arc-0015 1.0.2 §6.3): a Runner child stays on the profile it was locked to', () => {
+  // the lock is the locked profile's name, `-` for a listen without a profile
+  const locked = (lock: string, profile?: string): NodeJS.ProcessEnv => ({ [PROFILE_LOCK_ENV]: lock, ...(profile !== undefined ? { [PROFILE_ENV]: profile } : {}) });
 
   it('refuses a root --profile naming another profile, and leaves GOOD7OB_PROFILE alone', () => {
-    const env = locked('org1-emp42');
+    const env = locked('org1-emp42', 'org1-emp42');
     expect(() => applyProfileArgv(argv('--profile', 'org1-emp43', 'whoami'), env)).toThrow(PROFILE_LOCK_ENV);
     expect(() => applyProfileArgv(argv('--profile=org1-emp43', 'whoami'), env)).toThrow('org1-emp43');
     expect(env[PROFILE_ENV]).toBe('org1-emp42');
   });
 
-  it('a runner without a profile: any --profile is a switch', () => {
-    expect(() => applyProfileArgv(argv('--profile', 'org1-emp43', 'whoami'), locked())).toThrow(PROFILE_LOCK_ENV);
-    expect(applyProfileArgv(argv('whoami'), locked())).toBeUndefined();
+  it('GOOD7OB_PROFILE=<another profile> good7ob whoami is refused', () => {
+    expect(() => applyProfileArgv(argv('whoami'), locked('org1-emp42', 'org1-emp43'))).toThrow(/org1-emp42.*org1-emp43/);
+    // --profile naming the locked one does not launder a changed GOOD7OB_PROFILE
+    expect(() => applyProfileArgv(argv('--profile', 'org1-emp42', 'whoami'), locked('org1-emp42', 'org1-emp43'))).toThrow(PROFILE_LOCK_ENV);
   });
 
-  it('the same profile, or none on the command line, still works', () => {
-    expect(applyProfileArgv(argv('--profile', 'org1-emp42', 'whoami'), locked('org1-emp42'))).toBe('org1-emp42');
-    expect(applyProfileArgv(argv('whoami'), locked('org1-emp42'))).toBe('org1-emp42');
+  it('GOOD7OB_PROFILE cleared: still the locked profile, never the default data dir', () => {
+    for (const env of [locked('org1-emp42'), locked('org1-emp42', ''), locked('org1-emp42', ' ')]) {
+      expect(applyProfileArgv(argv('whoami'), env)).toBe('org1-emp42');
+      expect(env[PROFILE_ENV]).toBe('org1-emp42'); // exported, so ConfigService and every child follow it
+    }
+  });
+
+  it('a listen without a profile (lock -): any --profile or GOOD7OB_PROFILE is refused, none = the default data dir', () => {
+    expect(() => applyProfileArgv(argv('--profile', 'org1-emp43', 'whoami'), locked('-'))).toThrow(PROFILE_LOCK_ENV);
+    expect(() => applyProfileArgv(argv('whoami'), locked('-', 'org1-emp43'))).toThrow(PROFILE_LOCK_ENV);
+    expect(applyProfileArgv(argv('whoami'), locked('-'))).toBeUndefined();
+    expect(applyProfileArgv(argv('whoami'), locked('-', ''))).toBeUndefined();
+  });
+
+  it('the locked profile, given again or inherited, still works', () => {
+    expect(applyProfileArgv(argv('--profile', 'org1-emp42', 'whoami'), locked('org1-emp42', 'org1-emp42'))).toBe('org1-emp42');
+    expect(applyProfileArgv(argv('whoami'), locked('org1-emp42', 'org1-emp42'))).toBe('org1-emp42');
+  });
+
+  it('a malformed lock fails closed', () => {
+    expect(() => applyProfileArgv(argv('whoami'), locked('../x', 'org1-emp42'))).toThrow(PROFILE_LOCK_ENV);
   });
 
   it('a subcommand --profile (agent enroll, setup, service) obeys the lock too', () => {
-    expect(() => profileOption('org1-emp43', locked('org1-emp42'))).toThrow(PROFILE_LOCK_ENV);
-    expect(() => profileOption('org1-emp43', locked())).toThrow(PROFILE_LOCK_ENV);
-    expect(profileOption('org1-emp42', locked('org1-emp42'))).toBe('org1-emp42');
-    expect(profileOption(undefined, locked('org1-emp42'))).toBe('org1-emp42');
-    expect(profileOption(undefined, locked())).toBeUndefined();
+    expect(() => profileOption('org1-emp43', locked('org1-emp42', 'org1-emp42'))).toThrow(PROFILE_LOCK_ENV);
+    expect(() => profileOption('org1-emp43', locked('-'))).toThrow(PROFILE_LOCK_ENV);
+    expect(profileOption('org1-emp42', locked('org1-emp42', 'org1-emp42'))).toBe('org1-emp42');
+    expect(profileOption(undefined, locked('org1-emp42', 'org1-emp42'))).toBe('org1-emp42');
+    expect(profileOption(undefined, locked('-'))).toBeUndefined();
   });
 
-  it('without the lock nothing changes', () => {
+  it('known limit: a process that clears the lock itself can switch (arc-0015 §6.3, D4); without the lock nothing changes', () => {
+    expect(applyProfileArgv(argv('--profile', 'b', 'whoami'), { [PROFILE_ENV]: 'a', [PROFILE_LOCK_ENV]: '' })).toBe('b');
+    expect(applyProfileArgv(argv('whoami'), { [PROFILE_ENV]: 'b' })).toBe('b');
     expect(profileOption('b', { [PROFILE_ENV]: 'a' })).toBe('b');
     expect(profileOption(undefined, { [PROFILE_ENV]: 'a' })).toBe('a');
-    expect(applyProfileArgv(argv('--profile', 'b', 'whoami'), { [PROFILE_ENV]: 'a', [PROFILE_LOCK_ENV]: '' })).toBe('b');
   });
 });
 

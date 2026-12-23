@@ -151,7 +151,7 @@ describe('agent listen with a profile', () => {
 
   // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
   it.each([['with a profile', 'org115-emp41'], ['without a profile', undefined]])(
-    'locks the forward command to its profile (%s): GOOD7OB_PROFILE_LOCK=1',
+    'locks the forward command to its profile (%s): GOOD7OB_PROFILE_LOCK=<name>, - without one',
     async (_label, profile) => {
       if (profile) process.env[PROFILE_ENV] = profile;
       const out = path.join(tmpHome, 'lock-env.txt');
@@ -163,7 +163,7 @@ describe('agent listen with a profile', () => {
         return ok({ id: 9, status: 'in_progress' });
       });
       expect(r.exitCode).toBeUndefined();
-      expect(fs.readFileSync(out, 'utf-8')).toBe(`1|${profile ?? ''}`);
+      expect(fs.readFileSync(out, 'utf-8')).toBe(`${profile ?? '-'}|${profile ?? ''}`);
       expect(process.env[PROFILE_LOCK_ENV]).toBeUndefined(); // the lock is for the child, not this process
     }
   );
@@ -334,7 +334,7 @@ describe('good7ob agent enroll', () => {
   // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
   it('inside a Runner child (GOOD7OB_PROFILE_LOCK) refuses another profile before any request', async () => {
     process.env[PROFILE_ENV] = 'org115-emp41';
-    process.env[PROFILE_LOCK_ENV] = '1';
+    process.env[PROFILE_LOCK_ENV] = 'org115-emp41';
     const http = vi.fn(async () => httpOk(answer({ profile: 'org115-emp42' })));
     try {
       await expect(enroll({ token: TOKEN, profile: 'org115-emp42', apiUrl: 'https://x.test', http })).rejects.toThrow(PROFILE_LOCK_ENV);
