@@ -8,7 +8,7 @@ import { bizError, httpError, ok, runCli } from '../../../utils/__tests__/cliHar
 import configService from '../../../services/ConfigService';
 import { ConfigService } from '../../../services/ConfigService';
 import { dataDir } from '../../../services/flavor';
-import { PROFILE_ENV, writeEnvFile } from '../../../services/profile';
+import { PROFILE_ENV, PROFILE_LOCK_ENV, writeEnvFile } from '../../../services/profile';
 import { AgentStateStore } from '../state';
 import { readListenStatus } from '../listenStatus';
 import { runRound } from '../round';
@@ -147,6 +147,47 @@ describe('agent listen with a profile', () => {
     expect(r.stdout).toContain('转交命令附带环境变量: ANTHROPIC_API_KEY');
     expect(r.stdout + r.stderr).not.toContain(MODEL_KEY);
     expect(fs.readFileSync(path.join(profileRoot('org115-emp41'), 'runner.log'), 'utf-8')).not.toContain(MODEL_KEY);
+  });
+
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
+  it.each([['with a profile', 'org115-emp41'], ['without a profile', undefined]])(
+    'locks the forward command to its profile (%s): GOOD7OB_PROFILE_LOCK=<name>, - without one',
+    async (_label, profile) => {
+      if (profile) process.env[PROFILE_ENV] = profile;
+      const out = path.join(tmpHome, 'lock-env.txt');
+      configService.set('agent', { forward: { command: `printf '%s|%s' "$${PROFILE_LOCK_ENV}" "$${PROFILE_ENV}" > '${out}'` } });
+      const r = await runCli(registerAgentCommands, ['agent', 'listen', '--once'], (m, url) => {
+        if (m === 'post' && url === '/api/v1/me/runners') return ok({ id: 5 });
+        if (m === 'post' && url === '/api/v1/me/heartbeat') return ok({});
+        if (m === 'get') return ok([{ id: 9 }]);
+        return ok({ id: 9, status: 'in_progress' });
+      });
+      expect(r.exitCode).toBeUndefined();
+      expect(fs.readFileSync(out, 'utf-8')).toBe(`${profile ?? '-'}|${profile ?? ''}`);
+      expect(process.env[PROFILE_LOCK_ENV]).toBeUndefined(); // the lock is for the child, not this process
+    }
+  );
+
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — review N1 of #161
+  it('without a profile the forward command gets listen\'s own key as GOOD7OB_MCP_KEY, not one inherited from the shell', async () => {
+    const out = path.join(tmpHome, 'mcp-default.txt');
+    process.env.GOOD7OB_MCP_KEY = 'g7k_INHERITED_FROM_THE_SHELL';
+    configService.set('apiKey', EMPLOYEE_KEY);
+    configService.set('agent', { forward: { command: `printf '%s' "$GOOD7OB_MCP_KEY" > '${out}'` } });
+    try {
+      const r = await runCli(registerAgentCommands, ['agent', 'listen', '--once'], (m, url) => {
+        if (m === 'post' && url === '/api/v1/me/runners') return ok({ id: 5 });
+        if (m === 'post' && url === '/api/v1/me/heartbeat') return ok({});
+        if (m === 'get') return ok([{ id: 9 }]);
+        return ok({ id: 9, status: 'in_progress' });
+      });
+      expect(r.exitCode).toBeUndefined();
+      expect(fs.readFileSync(out, 'utf-8')).toBe(EMPLOYEE_KEY);
+      expect(r.stdout + r.stderr).not.toContain(EMPLOYEE_KEY);
+    } finally {
+      delete process.env.GOOD7OB_MCP_KEY;
+      configService.set('apiKey', '');
+    }
   });
 
   it('gives the forward command GOOD7OB_MCP_KEY (the MCP entry refers to it) and records the heartbeat for setup / service status', async () => {
@@ -310,6 +351,20 @@ describe('good7ob agent enroll', () => {
     expect(r.stderr).toContain(message);
     expect(secretsIn(r.stdout + r.stderr)).toEqual([]);
     expect(fs.existsSync(profileRoot('org115-emp41'))).toBe(false);
+  });
+
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
+  it('inside a Runner child (GOOD7OB_PROFILE_LOCK) refuses another profile before any request', async () => {
+    process.env[PROFILE_ENV] = 'org115-emp41';
+    process.env[PROFILE_LOCK_ENV] = 'org115-emp41';
+    const http = vi.fn(async () => httpOk(answer({ profile: 'org115-emp42' })));
+    try {
+      await expect(enroll({ token: TOKEN, profile: 'org115-emp42', apiUrl: 'https://x.test', http })).rejects.toThrow(PROFILE_LOCK_ENV);
+      expect(http).not.toHaveBeenCalled();
+      expect(fs.existsSync(profileRoot('org115-emp42'))).toBe(false);
+    } finally {
+      delete process.env[PROFILE_LOCK_ENV];
+    }
   });
 
   it('rejects a malformed token or profile before any request', async () => {

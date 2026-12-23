@@ -10,10 +10,10 @@ import { Command } from 'commander';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import apiClient from '../../services/ApiClient';
+import apiClient, { resolveApiKey } from '../../services/ApiClient';
 import configService from '../../services/ConfigService';
 import { dataDir, runnerLogFile } from '../../services/flavor';
-import { activeProfile, readEnvFile } from '../../services/profile';
+import { PROFILE_LOCK_ENV, activeProfile, profileLockValue, readEnvFile } from '../../services/profile';
 import { InputError, collect, parseId } from '../../utils/cliHelpers';
 import { describeRunError, stepLost } from '../run/input';
 import { INTERVAL_MS as HEARTBEAT_INTERVAL_MS, finish as finishHeartbeat, sendBeat } from '../heartbeat';
@@ -288,11 +288,15 @@ export function registerAgentCommands(program: Command) {
       // also goes to <profile>/runner.log. Without one nothing changes.
       // g7b #3633: plus GOOD7OB_MCP_KEY (the profile's own key), which the MCP entry `setup` writes refers to as
       // ${GOOD7OB_MCP_KEY}, so no MCP config file ever holds the key and a re-enrolled key reaches it at once.
+      // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — plus GOOD7OB_PROFILE_LOCK=<profile> (`-` without
+      // one, arc-0015 1.0.2 §6.3): the child and every `good7ob` it runs cannot switch to another employee's key.
       const profile = activeProfile();
-      let childEnv: Record<string, string> | undefined;
+      let childEnv: Record<string, string>;
       try {
-        const profileKey = profile ? String(configService.get('apiKey') ?? '') : '';
-        childEnv = profile ? { ...readEnvFile(dataDir()), ...(profileKey ? { GOOD7OB_MCP_KEY: profileKey } : {}) } : undefined;
+        // review N1 of #161: without a profile too, the child gets listen's own key, not a GOOD7OB_MCP_KEY the shell had
+        const ownKey = profile ? String(configService.get('apiKey') ?? '') : resolveApiKey();
+        const profileEnv = profile ? readEnvFile(dataDir()) : {};
+        childEnv = { ...profileEnv, ...(ownKey ? { GOOD7OB_MCP_KEY: ownKey } : {}), [PROFILE_LOCK_ENV]: profileLockValue(profile) };
       } catch (e) {
         fail('读取配置档 env 文件失败', e);
       }
