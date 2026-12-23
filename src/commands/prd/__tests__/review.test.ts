@@ -234,6 +234,23 @@ describe('prd analyze', () => {
     expect(back.stdout).toMatch(/✓ prd-0007 {2}AI 分析完成 → 待澄清（needs_clarification）.*下一步 prd gate-ignore/);
   });
 
+  it('judged meanwhile (another analysis won the race): the backend reused it, says so instead of "AI 分析完成"', async () => {
+    // stateful: a fresh backend per run
+    const reusing = (): Responder => {
+      const b = analyzeBackend();
+      return (m, url) => {
+        const res = b.responder(m, url);
+        return m === 'post' ? ok({ completeness: { alreadyJudged: true, gate: { reportId: 899, verdict: 'PASS', blockerCount: 0 } } }) : res;
+      };
+    };
+    const r = await prd(['analyze', 'prd-0001', '--product-id', '2'], reusing());
+    expect(r.stdout).toMatch(/✓ prd-0001 {2}已有本版本的 AI 分析，没有重复扣费 → 待评审（ready_for_review）.*判定 #899；下一步 prd request-approval/);
+    expect(r.stdout).not.toContain('AI 分析完成');
+
+    const json = await prd(['analyze', 'prd-0001', '--product-id', '2', '--json'], reusing());
+    expect(JSON.parse(json.stdout).results[0].detail).toMatchObject({ gateReportId: 899, alreadyJudged: true });
+  });
+
   it('ready_for_review whose current version is judged: skipped, no second charge', async () => {
     const r = await prd(['analyze', 'prd-0003', '--product-id', '2'], analyzeBackend().responder);
     expect(writes(r)).toBe(0);
@@ -407,6 +424,25 @@ describe('prd proposal submit', () => {
     const blocked = ok(proposalVo(301, { approvalId: 77 }, { gate: { reportId: 961, verdict: 'BLOCKED', blockerCount: 2 }, analysis: 'SUBMIT', mergeable: false }));
     const r = await prd(['proposal', 'submit', 'prd-0005', '--product-id', '2', '--analyze-first'], proposalBackend([proposalVo(301)], blocked));
     expect(r.stdout).toMatch(/✗ prd-0005 {2}已提交（审批 #77），提交时做了 AI 放行判定（判定 #961，已扣 Credits），有 2 个阻塞项：这条提议不能批准合并.*重新 prd import-file.*重新提交时可以不做 AI 分析/);
+    expect(r.exitCode).toBe(1);
+  });
+
+  /** prd-0020 1.0.35 rp-forge-prd-0190 / 0121 (backend #1794 S2): the proposed version's valid judgement reused, no charge. */
+  it('--analyze-first, judgement reused: says it was not charged again; --json keeps the flag', async () => {
+    const reused = ok(proposalVo(301, { approvalId: 77 }, { gate: { reportId: 960, verdict: 'PASS', blockerCount: 0 }, analysis: 'SUBMIT', alreadyJudged: true }));
+    const r = await prd(['proposal', 'submit', 'prd-0005', '--product-id', '2', '--analyze-first'], proposalBackend([proposalVo(301)], reused));
+    expect(r.stdout).toMatch(/✓ prd-0005 {2}已提交：审批 #77，已有本版本的 AI 分析，没有重复扣费（放行判定 PASS，判定 #960）；下一步审批人 approval approve 77/);
+    expect(r.stdout).not.toContain('已扣 Credits');
+
+    const json = await prd(['proposal', 'submit', 'prd-0005', '--product-id', '2', '--analyze-first', '--json'], proposalBackend([proposalVo(301)], reused));
+    expect(JSON.parse(json.stdout).results[0].detail).toMatchObject({ approvalId: 77, alreadyJudged: true });
+  });
+
+  it('--analyze-first, reused judgement with blockers: failed as a fresh one, but not charged', async () => {
+    const blocked = ok(proposalVo(301, { approvalId: 77 }, { gate: { reportId: 961, verdict: 'BLOCKED', blockerCount: 2 }, analysis: 'SUBMIT', mergeable: false, alreadyJudged: true }));
+    const r = await prd(['proposal', 'submit', 'prd-0005', '--product-id', '2', '--analyze-first'], proposalBackend([proposalVo(301)], blocked));
+    expect(r.stdout).toMatch(/✗ prd-0005 {2}已提交（审批 #77），已有本版本的 AI 分析，没有重复扣费（判定 #961），有 2 个阻塞项：这条提议不能批准合并/);
+    expect(r.stdout).not.toContain('已扣 Credits');
     expect(r.exitCode).toBe(1);
   });
 

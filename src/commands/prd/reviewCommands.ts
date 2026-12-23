@@ -10,10 +10,12 @@
  * - POST /forge/prd/prds/{prdId}/gate/ignore {reason, itemCodes?, includeOpenQuestions?}: PRD creator or org
  *   owner/admin, not AI employees / MCP keys; no model call, no charge.
  * - POST /forge/prd/{documentId}/request-approval {description?, analyzeFirst?}: without analyzeFirst no model call;
- *   with it, PrdReviewSubmitVo {submitted, approval, gate, status, message} (analysed and charged, submitted only
- *   without blockers); quota 4015 / 4031 / 4032 before any charge.
+ *   with it, PrdReviewSubmitVo {submitted, approval, gate, status, message, alreadyJudged} (analysed and charged,
+ *   submitted only without blockers); quota 4015 / 4031 / 4032 before any charge.
  * - POST /forge/prd/proposals/{id}/submit {description?, analyzeFirst?}: opens a PRD_PROPOSAL approval; only with
  *   analyzeFirst judges the merged content (one model call, charged); its blockers keep the approval open but unmergeable.
+ * - backend #1794 (prd-0020 1.0.35 rp-forge-prd-0190): analyze, analyzeFirst and the proposal's analyzeFirst reuse the
+ *   version's valid judgement, no model call, no charge, `alreadyJudged: true`; an older backend has no such field.
  * - POST /forge/prd/approvals/{approvalId}/supplement-analysis {confirmCharge: true} -> {gate, versionChanged}: the
  *   clicker pays; GET /forge/prd/approvals/{id}/document|proposal carry analysis, running and canSupplement.
  */
@@ -72,6 +74,12 @@ const freshlyJudged = (e?: Evaluate) => !!(e?.judged && e.gateFresh);
 /** Why there is no valid judgement; a reason this CLI does not know yet is shown as is. */
 const staleText = (e?: Evaluate) => (e?.staleReason ? STALE[e.staleReason] ?? `判定已过期（${e.staleReason}）` : '还没有判定');
 const counts = (e?: Evaluate) => `阻塞项 ${e?.blockerCount ?? 0} 个，待确认问题 ${e?.openQuestionCount ?? 0} 个`;
+
+// fix: #1792 https://github.com/good7ob/backend/issues/1792 (backend #1794, prd-0020 1.0.35 rp-forge-prd-0190): a reused
+// judgement ran no model and charged nothing, so never say 「已扣 Credits」 for it; no flag (older backend): as before
+const REUSED = '已有本版本的 AI 分析，没有重复扣费';
+/** `did（facts，已扣 Credits）`, or for a reused judgement `REUSED（facts）`. */
+const analysedText = (reused: boolean | undefined, did: string, facts: string) => (reused ? `${REUSED}（${facts}）` : `${did}（${facts}，已扣 Credits）`);
 
 /** Statuses past the step: nothing to do, say so. */
 function pastStep(status: string | undefined, what: string): string | undefined {
@@ -139,14 +147,15 @@ function checkAnalyze(timeoutMs: number) {
   };
 }
 
-async function analyzedDone(prdId: string, polled: boolean, reportId?: unknown): Promise<Done | null> {
+/** `reused`: the backend answered with the version's judgement made meanwhile (another analysis won the race). */
+async function analyzedDone(prdId: string, polled: boolean, reportId?: unknown, reused?: boolean): Promise<Done | null> {
   const r = await readiness(prdId);
   if (r.status === 'draft' || r.status === 'ai_analyzing' || !freshlyJudged(r.evaluate)) return null;
   const next = r.status === 'ready_for_review' ? '下一步 prd request-approval' : '下一步 prd gate-ignore';
   return {
     ok: true,
-    message: `AI 分析完成${polled ? '（轮询确认）' : ''} → ${label(r.status)}，${counts(r.evaluate)}${reportId ? `，判定 #${reportId}` : ''}；${next}`,
-    detail: { status: r.status, evaluate: r.evaluate, ...(reportId ? { gateReportId: reportId } : {}) },
+    message: `${reused ? REUSED : 'AI 分析完成'}${polled ? '（轮询确认）' : ''} → ${label(r.status)}，${counts(r.evaluate)}${reportId ? `，判定 #${reportId}` : ''}；${next}`,
+    detail: { status: r.status, evaluate: r.evaluate, ...(reportId ? { gateReportId: reportId } : {}), ...(reused ? { alreadyJudged: true } : {}) },
   };
 }
 
@@ -155,7 +164,7 @@ async function runAnalyze(prdId: string, sessionId: string, timeoutMs: number): 
   return settle(
     async () => {
       const res = await apiClient.post(`/forge/prd/sessions/${sessionId}/analyze`, undefined, { timeout: timeoutMs });
-      return (await analyzedDone(prdId, false, res?.completeness?.gate?.reportId))
+      return (await analyzedDone(prdId, false, res?.completeness?.gate?.reportId, res?.completeness?.alreadyJudged))
         ?? { ok: false, message: '分析接口已返回，但状态没有变化（请用 prd list 核对）' };
     },
     () => analyzedDone(prdId, true),
@@ -249,6 +258,8 @@ interface ProposalVo {
   previousGate?: Gate | null;
   supplementGate?: Gate | null;
   mergeable?: boolean;
+  /** Only on a submit answer with analyzeFirst: the version's valid judgement was reused as the gate (backend #1794 S2). */
+  alreadyJudged?: boolean;
 }
 
 interface SubmitOpts {
@@ -257,13 +268,13 @@ interface SubmitOpts {
   timeoutMs: number;
 }
 
-const BLOCKED_HINT = '这条提议不能批准合并（提交时做了 AI 分析且结论为阻塞；已批准 PRD 不能再忽略阻塞项）；改正文（文档版本 +1）后重新 prd import-file 会生成新提议并自动撤销这条，重新提交时可以不做 AI 分析';
+const blockedHint = (why = '提交时做了 AI 分析且结论为阻塞') => `这条提议不能批准合并（${why}；已批准 PRD 不能再忽略阻塞项）；改正文（文档版本 +1）后重新 prd import-file 会生成新提议并自动撤销这条，重新提交时可以不做 AI 分析`;
 
 /** What the submit answered: rendered from the gate it carries, so a backend that still always analyses is reported as charged. */
 function submittedDone(vo: ProposalVo, polled: boolean): Done {
   const p = vo.proposal ?? {};
   const g = vo.gate;
-  const detail = { proposalId: p.id, approvalId: p.approvalId, gate: g, analysis: vo.analysis, previousGate: vo.previousGate, mergeable: vo.mergeable };
+  const detail = { proposalId: p.id, approvalId: p.approvalId, gate: g, analysis: vo.analysis, previousGate: vo.previousGate, mergeable: vo.mergeable, alreadyJudged: vo.alreadyJudged };
   const head = `已提交${polled ? '（轮询确认）' : ''}`;
   const next = `下一步审批人 approval approve ${p.approvalId}`;
   const earlier = vo.previousGate ?? vo.supplementGate;
@@ -275,9 +286,11 @@ function submittedDone(vo: ProposalVo, polled: boolean): Done {
   if (!g) {
     return { ok: true, detail, message: `${head}：审批 #${p.approvalId}，未做 AI 分析，没扣 Credits（审查页标「未做 AI 分析」，可以合并）；需要时审查人或你可以补做 prd supplement-analyze ${p.approvalId}；${next}` };
   }
+  const reused = vo.alreadyJudged;
+  const passed = reused ? `${REUSED}（放行判定 ${g.verdict ?? '—'}，判定 #${g.reportId}）` : `提交时做了 AI 放行判定 ${g.verdict ?? '—'}（判定 #${g.reportId}，已扣 Credits）`;
   return (g.blockerCount ?? 0) > 0
-    ? { ok: false, detail, message: `已提交（审批 #${p.approvalId}），提交时做了 AI 放行判定（判定 #${g.reportId}，已扣 Credits），有 ${g.blockerCount} 个阻塞项：${BLOCKED_HINT}` }
-    : { ok: true, detail, message: `${head}：审批 #${p.approvalId}，提交时做了 AI 放行判定 ${g.verdict ?? '—'}（判定 #${g.reportId}，已扣 Credits）；${next}` };
+    ? { ok: false, detail, message: `已提交（审批 #${p.approvalId}），${analysedText(reused, '提交时做了 AI 放行判定', `判定 #${g.reportId}`)}，有 ${g.blockerCount} 个阻塞项：${blockedHint(reused ? '本版本已有的 AI 分析结论为阻塞' : undefined)}` }
+    : { ok: true, detail, message: `${head}：审批 #${p.approvalId}，${passed}；${next}` };
 }
 
 function judgeProposal(vo: ProposalVo, row: PrdRow, opts: SubmitOpts): Checked {
@@ -288,7 +301,7 @@ function judgeProposal(vo: ProposalVo, row: PrdRow, opts: SubmitOpts): Checked {
   if (p.approvalId) {
     const blockers = vo.gate?.blockerCount ?? 0;
     return blockers > 0
-      ? { kind: 'fail', row, detail, message: `修改提议 #${p.id} 已提交（审批 #${p.approvalId}），但放行判定有 ${blockers} 个阻塞项：${BLOCKED_HINT}` }
+      ? { kind: 'fail', row, detail, message: `修改提议 #${p.id} 已提交（审批 #${p.approvalId}），但放行判定有 ${blockers} 个阻塞项：${blockedHint()}` }
       : { kind: 'skip', row, detail, message: `修改提议 #${p.id} 已提交（审批 #${p.approvalId}），等审批人批准` };
   }
   if (row.status !== 'approved') return { kind: 'fail', row, detail, message: `PRD 是 ${label(row.status)}，不是已批准，不能提交修改提议` };
@@ -350,6 +363,8 @@ type ReviewSubmitVo = {
   gate?: Gate | null;
   status?: string;
   message?: string | null;
+  /** The version's valid judgement was reused: no model call, nothing charged (backend #1794); absent on older ones. */
+  alreadyJudged?: boolean;
   /** A backend without analyzeFirst answers the plain approval. */
   id?: unknown;
 };
@@ -361,13 +376,16 @@ function reviewSubmitDone(docId: number, vo: ReviewSubmitVo): Done {
     return { ok: true, detail: vo, message: `文档 #${docId} 已提交审批，但服务端没有先做 AI 分析（服务端还不认 --analyze-first），${approvalRef(vo.id)}` };
   }
   const g = vo.gate ?? {};
+  const reused = vo.alreadyJudged;
   if (vo.submitted) {
-    return { ok: true, detail: vo, message: `文档 #${docId} 先做了 AI 分析（判定 #${g.reportId}，${g.verdict}，阻塞 ${g.blockerCount ?? 0} 个，已扣 Credits）并已提交审批，${approvalRef(vo.approval?.id)}` };
+    return { ok: true, detail: vo, message: `文档 #${docId} ${analysedText(reused, '先做了 AI 分析', `判定 #${g.reportId}，${g.verdict}，阻塞 ${g.blockerCount ?? 0} 个`)}并已提交审批，${approvalRef(vo.approval?.id)}` };
   }
-  const why = vo.message ? `：${vo.message}` : '';
+  // the backend ends its reason with the same note when reused (PrdReviewSubmitService.REUSED_NOTE): say it once
+  const reason = reused ? vo.message?.replace(`（${REUSED}）`, '') : vo.message;
+  const why = reason ? `：${reason}` : '';
   return (g.blockerCount ?? 0) > 0
-    ? { ok: false, detail: vo, message: `文档 #${docId} 已做 AI 分析（判定 #${g.reportId}，阻塞 ${g.blockerCount} 个，已扣 Credits），有阻塞，未提交审批；PRD 现在是${label(vo.status)}${why}。改正文后重新分析，或 prd gate-ignore 忽略阻塞项后再提交` }
-    : { ok: false, detail: vo, message: `文档 #${docId} 已做 AI 分析（判定 #${g.reportId}，${g.verdict}，已扣 Credits），但没有提交审批${why}` };
+    ? { ok: false, detail: vo, message: `文档 #${docId} ${analysedText(reused, '已做 AI 分析', `判定 #${g.reportId}，阻塞 ${g.blockerCount} 个`)}，有阻塞，未提交审批；PRD 现在是${label(vo.status)}${why}。改正文后重新分析，或 prd gate-ignore 忽略阻塞项后再提交` }
+    : { ok: false, detail: vo, message: `文档 #${docId} ${analysedText(reused, '已做 AI 分析', `判定 #${g.reportId}，${g.verdict}`)}，但没有提交审批${why}` };
 }
 
 /**

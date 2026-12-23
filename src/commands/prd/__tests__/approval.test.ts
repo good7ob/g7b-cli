@@ -90,6 +90,54 @@ describe('prd request-approval --analyze-first', () => {
     expect(r.exitCode).toBe(1);
   });
 
+  /** prd-0020 1.0.35 rp-forge-prd-0190 (backend #1794): the version's valid judgement reused, no model call, no charge. */
+  describe('alreadyJudged: the judgement was reused', () => {
+    const REUSED = '已有本版本的 AI 分析，没有重复扣费';
+    const reused = (vo: Record<string, unknown>) => ok({ alreadyJudged: true, ...vo });
+
+    it('submitted: says it was not charged again, never "已扣 Credits"', async () => {
+      const r = await prd(['request-approval', '500', '--analyze-first'], reused({
+        submitted: true, approval: { id: 55 }, gate: { reportId: 900, verdict: 'PASS', blockerCount: 0 }, status: 'reviewing', message: null,
+      }));
+      expect(r.stdout).toMatch(/✓ 文档 #500 已有本版本的 AI 分析，没有重复扣费（判定 #900，PASS，阻塞 0 个）并已提交审批，审批 #55（good7ob approval get 55）/);
+      expect(r.stdout).not.toContain('已扣 Credits');
+      expect(r.exitCode).toBeUndefined();
+    });
+
+    it('blocked: the note once (the backend reason ends with it too), never "已扣 Credits"; --json keeps the flag', async () => {
+      const vo = {
+        submitted: false, approval: null, gate: { reportId: 901, verdict: 'BLOCKED', blockerCount: 2 }, status: 'needs_clarification',
+        message: `AI 分析有 2 个阻塞问题，未提交评审（PRD 现在是待澄清）；请修改后再分析或提交（${REUSED}）`,
+      };
+      const r = await prd(['request-approval', '500', '--analyze-first'], reused(vo));
+      expect(r.stdout).toMatch(/✗ 文档 #500 已有本版本的 AI 分析，没有重复扣费（判定 #901，阻塞 2 个），有阻塞，未提交审批；PRD 现在是待澄清（needs_clarification）：AI 分析有 2 个阻塞问题，未提交评审（PRD 现在是待澄清）；请修改后再分析或提交。改正文后重新分析/);
+      expect(r.stdout.split(REUSED)).toHaveLength(2);
+      expect(r.stdout).not.toContain('已扣 Credits');
+      expect(r.exitCode).toBe(1);
+
+      const json = await prd(['request-approval', '500', '--analyze-first', '--json'], reused(vo));
+      expect(JSON.parse(json.stdout)).toEqual({ alreadyJudged: true, ...vo });
+    });
+
+    it('not submitted without blockers: the reason, the note once', async () => {
+      const r = await prd(['request-approval', '500', '--analyze-first'], reused({
+        submitted: false, approval: null, gate: { reportId: 902, verdict: 'PASS', blockerCount: 0 }, status: 'ready_for_review',
+        message: `AI 分析已完成，但提交评审未成功：该 PRD 已有待处理的审批申请（${REUSED}）`,
+      }));
+      expect(r.stdout).toMatch(/✗ 文档 #500 已有本版本的 AI 分析，没有重复扣费（判定 #902，PASS），但没有提交审批：AI 分析已完成，但提交评审未成功：该 PRD 已有待处理的审批申请/);
+      expect(r.stdout.split(REUSED)).toHaveLength(2);
+      expect(r.stdout).not.toContain('已扣 Credits');
+    });
+
+    it('alreadyJudged=false (a fresh analysis): charged, as before', async () => {
+      const r = await prd(['request-approval', '500', '--analyze-first'], ok({
+        alreadyJudged: false, submitted: true, approval: { id: 55 }, gate: { reportId: 900, verdict: 'PASS', blockerCount: 0 }, status: 'reviewing', message: null,
+      }));
+      expect(r.stdout).toMatch(/✓ 文档 #500 先做了 AI 分析（判定 #900，PASS，阻塞 0 个，已扣 Credits）并已提交审批/);
+      expect(r.stdout).not.toContain(REUSED);
+    });
+  });
+
   it.each([4015, 4031, 4032])('quota code %i: not analysed, not charged, hint to drop --analyze-first', async (code) => {
     const r = await prd(['request-approval', '500', '--analyze-first'], bizError(code, 'ORG_QUOTA_EXHAUSTED: 额度不足（未能做 AI 分析；可以不做分析直接提交评审）'));
     expect(r.exitCode).toBe(1);
