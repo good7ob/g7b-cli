@@ -142,7 +142,11 @@ export function describeMigrate(rows: MigrateRow[], to: StoreKind, dryRun: boole
 
 // ---------------------------------------------------------------- repair
 
-/** Re-writes every keychain entry of the data dir with the node running now; a key that cannot be read is asked for. */
+/**
+ * Re-writes every keychain entry of the data dir with the node running now; a key that cannot be read is asked for.
+ * Everything is read first, so a write that fails after its delete still has the value: what was read then goes to
+ * the 0600 files (the data dir moves to the file), after the other entries have been tried. Returns the failures.
+ */
 export async function repair(t: Target, ask: (q: string) => Promise<string>, log: (m: string) => void): Promise<number> {
   // the entries config.json records, whatever GOOD7OB_CREDENTIAL_STORE says
   const v = new CredentialVault(t.cfg, { env: { ...process.env, [STORE_ENV]: '' } });
@@ -151,6 +155,8 @@ export async function repair(t: Target, ask: (q: string) => Promise<string>, log
     return 0;
   }
   let failed = 0;
+  // fix: #162 https://github.com/good7ob/g7b-cli/pull/162#issuecomment-8010684452 (S1: read all first, nothing lost)
+  const read: Array<[string, string]> = [];
   for (const name of v.keychainNames()) {
     let value: string | undefined;
     try {
@@ -164,12 +170,42 @@ export async function repair(t: Target, ask: (q: string) => Promise<string>, log
       log(`✗ ${v.account(name)}：没有值可写${t.profile ? `，重新运行 good7ob setup <令牌> --profile ${t.profile}` : ''}`);
       continue;
     }
-    await v.rewrite(name, value);
-    log(`✓ 已重写 ${v.account(name)}`);
+    read.push([name, value]);
   }
+  const broken: string[] = [];
+  for (const [name, value] of read) {
+    try {
+      await v.rewrite(name, value);
+      log(`✓ 已重写 ${v.account(name)}`);
+    } catch (e) {
+      broken.push(name);
+      log(`✗ ${msgOf(e)}`);
+    }
+  }
+  if (broken.length) return failed + broken.length + (await fallBack(t, v, read, broken, log));
   updateListenStatus(t.cfg.directory(), { credentialErrorAt: undefined, credentialError: undefined });
   log(`下一步: good7ob service install${profileFlag(t)}（让服务重新启动并读一次）`);
   return failed;
+}
+
+/** After a failed rewrite: the credentials read go to the 0600 files; 1 when even that fails (said, not thrown). */
+async function fallBack(t: Target, v: CredentialVault, read: Array<[string, string]>, broken: string[], log: (m: string) => void): Promise<number> {
+  const names = read.map(([n]) => n).join(', ');
+  try {
+    await v.fallBackToFile(read);
+  } catch (e) {
+    const lost = broken.map((n) => v.account(n)).join(', ');
+    log(`✗ 写回 0600 文件也失败了（${msgOf(e)}）：${lost} 可能已经不在钥匙串里，重新运行 good7ob setup <令牌>${profileFlag(t)}`);
+    return 1;
+  }
+  updateListenStatus(t.cfg.directory(), { credentialErrorAt: undefined, credentialError: undefined });
+  log(
+    [
+      `! 钥匙串写入失败，为了不丢凭据，已把读到的 ${names} 写回 0600 文件（${t.cfg.directory()}），${label(t)}改用文件，钥匙串里的这些条目已删`,
+      `下一步: good7ob service install${profileFlag(t)}（让服务重新启动并读一次）；钥匙串好了以后可以运行 good7ob credentials migrate${profileFlag(t)} 再搬回去`,
+    ].join('\n')
+  );
+  return 0;
 }
 
 // ---------------------------------------------------------------- commands

@@ -2,12 +2,21 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Readable } from 'stream';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfigService } from '../../../services/ConfigService';
 import { CredentialVault } from '../../../services/credentials';
+import { PROFILE_LOCK_ENV } from '../../../services/profile';
 import { readStdinLine, tokenArg } from '../../../utils/secretInput';
-import { AsyncEntry, fakeEntries, fakeEntry } from '../../../__tests__/fakeKeyring';
-import { allTargets, describeMigrate, migrateTargets, repair } from '../index';
+import { runCli } from '../../../utils/__tests__/cliHarness';
+import { AsyncEntry, fakeEntries, fakeEntry, fakeFaults, fakeOps, resetFakeKeyring } from '../../../__tests__/fakeKeyring';
+import { allTargets, describeMigrate, migrateTargets, registerCredentialsCommands, repair } from '../index';
+
+// the shared ConfigService (via the commands) must never read the real ~/.good7ob*
+vi.mock('os', async () => {
+  const actual = (await vi.importActual('os')) as typeof import('os');
+  const homedir = () => '/nonexistent-test-home';
+  return { ...actual, default: { ...actual, homedir }, homedir };
+});
 
 const KEY = 'g7k_TEST_EMPLOYEE_KEY_000000abcd';
 
@@ -24,7 +33,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   fs.rmSync(home, { recursive: true, force: true });
-  fakeEntries.clear();
+  resetFakeKeyring();
+  vi.restoreAllMocks();
 });
 
 describe('credentials migrate --all', () => {
@@ -57,6 +67,20 @@ describe('credentials migrate --all', () => {
     expect(text).toContain('credentials migrate --to file');
     expect(text).not.toContain(KEY);
   });
+
+  it('inside a Runner child (GOOD7OB_PROFILE_LOCK) --all is refused before anything is read or written', async () => {
+    writeProfile('org1-emp1', { apiKey: KEY });
+    process.env[PROFILE_LOCK_ENV] = 'org1-emp1';
+    try {
+      const r = await runCli(registerCredentialsCommands, ['credentials', 'migrate', '--all']);
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain(`agent listen 启动（${PROFILE_LOCK_ENV}）`);
+    } finally {
+      delete process.env[PROFILE_LOCK_ENV];
+    }
+    expect(fakeOps).toEqual([]);
+    expect(onDisk('org1-emp1').apiKey).toBe(KEY);
+  });
 });
 
 describe('credentials repair', () => {
@@ -64,12 +88,20 @@ describe('credentials repair', () => {
     writeProfile('org1-emp1', { credentials: { store: 'keychain', apiKeyHint: '…0000', names: ['api-key', 'env/ANTHROPIC_API_KEY'] } });
     await new AsyncEntry('good7ob-cli', 'profile:org1-emp1/env/ANTHROPIC_API_KEY').setPassword('sk-ant-TEST');
     fs.writeFileSync(path.join(profileDir('org1-emp1'), 'listen-status.json'), JSON.stringify({ credentialErrorAt: '2026-12-24T01:00:00Z' }));
+    fakeOps.length = 0;
     const asked: string[] = [];
     const logs: string[] = [];
     const t = { profile: 'org1-emp1', cfg: new ConfigService({ profile: 'org1-emp1', homeDir: home }) };
     const failed = await repair(t, async (q) => (asked.push(q), KEY), (m) => logs.push(m));
     expect(failed).toBe(0);
     expect(asked).toHaveLength(1); // the key was gone: asked once
+    // each entry deleted, then written again by the node running now (§5.2: a re-write alone keeps the old trust)
+    expect(fakeOps).toEqual([
+      'delete profile:org1-emp1/api-key',
+      'set profile:org1-emp1/api-key',
+      'delete profile:org1-emp1/env/ANTHROPIC_API_KEY',
+      'set profile:org1-emp1/env/ANTHROPIC_API_KEY',
+    ]);
     expect(fakeEntry('good7ob-cli', 'profile:org1-emp1/api-key')).toBe(KEY);
     expect(onDisk('org1-emp1').credentials.apiKeyHint).toBe('…abcd');
     expect(JSON.parse(fs.readFileSync(path.join(profileDir('org1-emp1'), 'listen-status.json'), 'utf-8')).credentialErrorAt).toBeUndefined();
@@ -77,6 +109,35 @@ describe('credentials repair', () => {
     expect(logs.join('\n')).not.toContain(KEY);
     const vault = new CredentialVault(new ConfigService({ profile: 'org1-emp1', homeDir: home }), { env: { GOOD7OB_CREDENTIAL_STORE: '' } });
     expect(await vault.get('env/ANTHROPIC_API_KEY')).toBe('sk-ant-TEST');
+  });
+
+  it('a write failing right after its delete loses nothing: what was read goes to the 0600 files, the rest still runs, and it says so', async () => {
+    const acct = (n: string) => `profile:org1-emp1/${n}`;
+    writeProfile('org1-emp1', {
+      agent: { forward: { url: 'https://hook.test' } },
+      credentials: { store: 'keychain', apiKeyHint: '…abcd', names: ['api-key', 'env/ANTHROPIC_API_KEY', 'forward-secret'] },
+    });
+    await new AsyncEntry('good7ob-cli', acct('api-key')).setPassword(KEY);
+    await new AsyncEntry('good7ob-cli', acct('env/ANTHROPIC_API_KEY')).setPassword('sk-ant-TEST');
+    await new AsyncEntry('good7ob-cli', acct('forward-secret')).setPassword('whsec_TEST');
+    fakeFaults.failSet.add(acct('api-key')); // its delete works, the new write does not
+    const logs: string[] = [];
+    const t = { profile: 'org1-emp1', cfg: new ConfigService({ profile: 'org1-emp1', homeDir: home }) };
+    const failed = await repair(t, async () => '', (m) => logs.push(m));
+    expect(failed).toBe(1);
+    const text = logs.join('\n');
+    expect(text).toContain(`旧条目 ${acct('api-key')} 已删`);
+    expect(text).toContain(`✓ 已重写 ${acct('forward-secret')}`); // the entries after it still ran
+    expect(text).toContain('0600 文件');
+    expect(text).toContain('credentials migrate --profile org1-emp1');
+    expect(text).not.toContain(KEY);
+    // nothing lost: everything read is in the files, the data dir recorded as file, its entries out of the keychain
+    expect(onDisk('org1-emp1')).toMatchObject({ apiKey: KEY, agent: { forward: { url: 'https://hook.test', secret: 'whsec_TEST' } }, credentials: { store: 'file' } });
+    expect(fs.readFileSync(path.join(profileDir('org1-emp1'), 'env'), 'utf-8')).toBe('ANTHROPIC_API_KEY=sk-ant-TEST\n');
+    expect(fs.statSync(path.join(profileDir('org1-emp1'), 'config.json')).mode & 0o777).toBe(0o600);
+    expect([...fakeEntries.keys()].filter((k) => k.includes('org1-emp1'))).toEqual([]);
+    const vault = new CredentialVault(new ConfigService({ profile: 'org1-emp1', homeDir: home }), { env: { GOOD7OB_CREDENTIAL_STORE: '' } });
+    expect(await vault.readAll()).toEqual({ apiKey: KEY, forwardSecret: 'whsec_TEST', env: { ANTHROPIC_API_KEY: 'sk-ant-TEST' } });
   });
 
   it('a data dir on the file needs nothing', async () => {

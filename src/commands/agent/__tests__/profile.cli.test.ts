@@ -16,7 +16,8 @@ import { KEY_INVALID_MESSAGE } from '../runner';
 import { CLAUDE_MISSING, DEFAULT_PROMPT, INVALID_TOKEN, REDEEM_PATH, describeEnroll, enroll } from '../enroll';
 import { forwardCommand, validateCommandTemplate } from '../forward';
 import { STORE_ENV } from '../../../services/credentials';
-import { AsyncEntry, fakeEntries } from '../../../__tests__/fakeKeyring';
+import { AsyncEntry, fakeFaults, resetFakeKeyring } from '../../../__tests__/fakeKeyring';
+import { Readable } from 'stream';
 
 // Same isolation as agent.cli.test.ts: os.homedir() is mocked so nothing touches the real ~/.good7ob*.
 vi.mock('os', async () => {
@@ -226,7 +227,7 @@ describe('agent listen with a profile', () => {
     afterEach(() => {
       process.env[STORE_ENV] = 'file';
       configService.set('credentials', undefined);
-      fakeEntries.clear();
+      resetFakeKeyring();
     });
     const listenOnce = () =>
       runCli(registerAgentCommands, ['agent', 'listen', '--once'], (m, url) => {
@@ -264,6 +265,27 @@ describe('agent listen with a profile', () => {
       expect(st.credentialErrorAt).toBeTruthy();
       expect(st.credentialError).toContain('找不到');
       expect(fs.readFileSync(path.join(profileRoot('kc2'), 'runner.log'), 'utf-8')).toContain('读不到钥匙串里的 Key');
+    });
+
+    it('a keychain that never answers: listen gives up after 10 seconds with exit 7, before any request', async () => {
+      process.env[PROFILE_ENV] = 'kc3';
+      seed(['api-key']);
+      fakeFaults.hang.add(`${configService.credentialScope()}/api-key`);
+      configService.set('agent', { forward: { command: 'true' } });
+      // the timers armed are recorded and fire at once, so the test does not wait the 10 s itself
+      const realSetTimeout = global.setTimeout;
+      const armed: number[] = [];
+      vi.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+        armed.push(ms ?? 0);
+        return realSetTimeout(fn, 0);
+      }) as never);
+      const r = await listenOnce();
+      expect(r.exitCode).toBe(EXIT_CREDENTIAL_UNREADABLE);
+      expect(armed).toContain(10_000);
+      expect(Math.max(...armed)).toBe(10_000);
+      expect(r.stderr).toContain('超时（10 秒）');
+      expect(r.http.post).not.toHaveBeenCalled();
+      expect(readListenStatus(profileRoot('kc3')).credentialError).toContain('超时（10 秒）');
     });
   });
 
@@ -355,6 +377,24 @@ describe('good7ob agent enroll', () => {
     })();
     expect(JSON.parse(j.stdout)).toMatchObject({ profile: 'org115-emp41', modelKeyEnvs: ['ANTHROPIC_API_KEY'], aiEmployeeName: '开发助理' });
     expect(secretsIn(j.stdout + j.stderr)).toEqual([]);
+  });
+
+  it('--token-stdin reads the token from stdin (not the arguments) and redeems it', async () => {
+    const post = vi.spyOn(axios, 'post').mockResolvedValue(httpOk(answer()) as never);
+    const stdin = Object.getOwnPropertyDescriptor(process, 'stdin')!;
+    Object.defineProperty(process, 'stdin', { configurable: true, value: Readable.from([`${TOKEN}\n`]) });
+    let r;
+    try {
+      r = await runCli(registerAgentCommands, ['agent', 'enroll', '--token-stdin', '--api-url', 'http://127.0.0.1:9']);
+    } finally {
+      Object.defineProperty(process, 'stdin', stdin);
+    }
+    expect(r.exitCode).toBeUndefined();
+    expect(post).toHaveBeenCalledTimes(1);
+    const [url, body] = post.mock.calls[0] as [string, any];
+    expect(url).toBe(`http://127.0.0.1:9${REDEEM_PATH}`);
+    expect(body.token).toBe(TOKEN);
+    expect(secretsIn(r.stdout + r.stderr)).toEqual([]);
   });
 
   it('a retry sends the same hostId (re-redeem within 15 minutes), and listen registers under it', async () => {

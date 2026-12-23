@@ -163,6 +163,15 @@ const toEntries = (s: Partial<Secrets>): Array<[string, string]> => [
   ...Object.entries(s.env ?? {}).map(([k, v]) => [envCredential(k), v] as [string, string]),
 ];
 
+/** The inverse of toEntries, on top of `env` (env entries added to the file by hand). */
+const toSecrets = (entries: Array<[string, string]>, env: Record<string, string>): Secrets =>
+  entries.reduce<Secrets>((out, [name, v]) => {
+    if (name === API_KEY) return { ...out, apiKey: v };
+    if (name === FORWARD_SECRET) return { ...out, forwardSecret: v };
+    if (name.startsWith(ENV_PREFIX)) return { ...out, env: { ...out.env, [name.slice(ENV_PREFIX.length)]: v } };
+    return out;
+  }, { env: { ...env } });
+
 /** The credentials of one data dir (a ConfigService: the default one, a dev clone's or a profile's). */
 export class CredentialVault {
   constructor(readonly cfg: ConfigService, private readonly o: VaultOptions = {}) {}
@@ -242,14 +251,12 @@ export class CredentialVault {
   /** Everything this data dir holds; with the keychain, env entries added to the file by hand come too. */
   async readAll(): Promise<Secrets> {
     if (this.store() === 'file') return this.fileSecrets();
-    const out: Secrets = { env: { ...readEnvFile(this.cfg.directory()) } };
+    const entries: Array<[string, string]> = [];
     for (const name of this.keychainNames()) {
       const v = await this.get(name);
-      if (name === API_KEY) out.apiKey = v;
-      else if (name === FORWARD_SECRET) out.forwardSecret = v;
-      else if (name.startsWith(ENV_PREFIX) && v !== undefined) out.env[name.slice(ENV_PREFIX.length)] = v;
+      if (v !== undefined) entries.push([name, v]);
     }
-    return out;
+    return toSecrets(entries, readEnvFile(this.cfg.directory()));
   }
 
   /** The store a new credential goes to (§2.3), and whether to record that choice. */
@@ -360,8 +367,21 @@ export class CredentialVault {
   async rewrite(name: string, value: string): Promise<void> {
     const kc = await this.keychain();
     await kc.delete(this.account(name));
-    await this.copyToKeychain([[name, value]], false);
+    try {
+      await this.copyToKeychain([[name, value]], false);
+    } catch (e) {
+      // fix: #162 https://github.com/good7ob/g7b-cli/pull/162#issuecomment-8010684452 (S1: say the old entry is gone)
+      throw new CredentialError(`旧条目 ${this.account(name)} 已删，新条目没写进去：${msgOf(e)}`);
+    }
     this.recordKeychain([name], name === API_KEY ? value : undefined);
+  }
+
+  /**
+   * `credentials repair` after a rewrite failed (its old entry may be gone): the credentials it read go to the 0600
+   * files as `migrate --to file` does (written and read back first), and only those entries leave the keychain.
+   */
+  async fallBackToFile(read: Array<[string, string]>): Promise<void> {
+    await this.toFile(toSecrets(read, readEnvFile(this.cfg.directory())), read, read.map(([n]) => n));
   }
 
   /**
@@ -398,9 +418,8 @@ export class CredentialVault {
     }
   }
 
-  /** Keychain → file: the file written and read back first; the keychain entries are deleted last. */
-  private async toFile(secrets: Secrets, entries: Array<[string, string]>): Promise<string[]> {
-    const names = this.keychainNames();
+  /** Keychain → file: the file written and read back first; the keychain entries (`drop`) are deleted last. */
+  private async toFile(secrets: Secrets, entries: Array<[string, string]>, drop = this.keychainNames()): Promise<string[]> {
     const agent = this.cfg.get('agent') ?? {};
     if (Object.keys(secrets.env).length) writeEnvFile(this.cfg.directory(), secrets.env);
     this.cfg.update({
@@ -413,7 +432,7 @@ export class CredentialVault {
       throw new CredentialError(`${this.cfg.directory()}/config.json 写入后读回不一致，钥匙串里的条目保留`);
     }
     const kc = await this.keychain();
-    for (const name of names) await kc.delete(this.account(name)).catch(() => undefined);
+    for (const name of drop) await kc.delete(this.account(name)).catch(() => undefined);
     return entries.map(([n]) => n);
   }
 }

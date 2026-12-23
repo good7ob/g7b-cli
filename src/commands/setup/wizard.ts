@@ -434,13 +434,15 @@ export async function servicePreflight(d: SetupDeps, o: SetupOptions, tool: AiTo
   }
 }
 
+export type HeartbeatOutcome = 'online' | 'key-invalid' | 'credential-unreadable' | 'timeout';
+
 /** Waits for a heartbeat newer than `sinceMs` in listen-status.json; a rejected key ends the wait at once. */
 export async function waitForHeartbeat(
-  d: SetupDeps,
+  d: Pick<SetupDeps, 'now' | 'sleep'>,
   dir: string,
   sinceMs: number,
   timeoutMs: number
-): Promise<'online' | 'key-invalid' | 'credential-unreadable' | 'timeout'> {
+): Promise<HeartbeatOutcome> {
   const deadline = sinceMs + timeoutMs;
   for (;;) {
     const st = readListenStatus(dir);
@@ -450,6 +452,22 @@ export async function waitForHeartbeat(
     if (d.now() >= deadline) return 'timeout';
     await d.sleep(2000);
   }
+}
+
+/**
+ * What to say when the first heartbeat does not come (setup and `service install` say the same, arc-0015 §5.2);
+ * `again` is the command to run after the repair, e.g. `重跑 good7ob setup`.
+ */
+export function heartbeatProblem(outcome: Exclude<HeartbeatOutcome, 'online'>, spec: ServiceSpec, uid: number, timeoutMs: number, again: string): string {
+  const p = spec.profile ? ` --profile ${spec.profile}` : '';
+  const why =
+    outcome === 'key-invalid'
+      ? `${KEY_INVALID_MESSAGE}：请在网页上重新生成令牌后运行 good7ob setup <新令牌>`
+      : outcome === 'credential-unreadable'
+      ? `${CREDENTIAL_UNREADABLE_MESSAGE}：运行 good7ob${p} credentials repair，再${again}`
+      : `${Math.round(timeoutMs / 1000)} 秒内没有收到心跳`;
+  const log = tail(serviceLogFile(spec), 5).map((l) => `    ${l}`);
+  return [why, `  查看: ${controlHints(spec, uid).status}`, ...(log.length ? ['  最近日志:', ...log] : [])].join('\n');
 }
 
 /**
@@ -502,18 +520,10 @@ export async function runSetup(o: SetupOptions, d: SetupDeps): Promise<SetupResu
   const since = d.now();
   d.installService(spec, d.sys);
   const hints = controlHints(spec, d.sys.uid);
-  d.io.log(`✓ 已安装后台服务，等待第一次心跳（最多 ${Math.round((o.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS) / 1000)} 秒）…`);
-  const outcome = await waitForHeartbeat(d, e.profileDir, since, o.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS);
-  if (outcome !== 'online') {
-    const log = tail(serviceLogFile(spec), 5).map((l) => `    ${l}`);
-    const why =
-      outcome === 'key-invalid'
-        ? `${KEY_INVALID_MESSAGE}：请在网页上重新生成令牌后运行 good7ob setup <新令牌>`
-        : outcome === 'credential-unreadable'
-        ? `${CREDENTIAL_UNREADABLE_MESSAGE}：运行 good7ob --profile ${e.profile} credentials repair，再重跑 good7ob setup`
-        : '60 秒内没有收到心跳';
-    throw new SetupError([why, `  查看: ${hints.status}`, ...(log.length ? ['  最近日志:', ...log] : [])].join('\n'));
-  }
+  const timeoutMs = o.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
+  d.io.log(`✓ 已安装后台服务，等待第一次心跳（最多 ${Math.round(timeoutMs / 1000)} 秒）…`);
+  const outcome = await waitForHeartbeat(d, e.profileDir, since, timeoutMs);
+  if (outcome !== 'online') throw new SetupError(heartbeatProblem(outcome, spec, d.sys.uid, timeoutMs, '重跑 good7ob setup'));
   d.io.log(
     [
       `✓ 已上线：${e.employeeName || 'AI 员工'}${e.orgName ? `（组织 ${e.orgName}）` : ''}，配置档 ${e.profile}`,
