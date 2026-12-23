@@ -65,14 +65,19 @@ async function rowOf(t: Target, ctx: Ctx): Promise<PrdRow> {
   return t.kind === 'prdNo' ? (await ctx.prdByNo(t.prdNo))! : prdDetail(t.id);
 }
 
-const STALE: Record<string, string> = { DOCUMENT_CHANGED: '文档在判定之后又改过', SENT_BACK: '评审打回后还没重新分析' };
+const STALE: Record<string, string> = {
+  DOCUMENT_CHANGED: '文档在判定之后又改过',
+  // backend B3 #1786 (prd-0020 1.0.29 rp-forge-prd-0092 / 0189): readiness and the review pages' gate say so
+  DELIVERY_LEVEL_CHANGED: '交付等级在判定之后改过',
+  SENT_BACK: '评审打回后还没重新分析',
+};
 /**
- * A valid judgement (prd-0020 1.0.28 rp-forge-prd-0190 「有效判定」): of the current version and not stale. The backend
- * says so in `gateFresh` / `staleReason` (new version, sent back; a delivery level change comes with B3).
+ * A valid judgement (prd-0020 1.0.29 rp-forge-prd-0190 「有效判定」): of the current version and not stale. The backend
+ * says so in `gateFresh` / `staleReason` (new version, delivery level changed, sent back).
  */
 const freshlyJudged = (e?: Evaluate) => !!(e?.judged && e.gateFresh);
 /** Why there is no valid judgement; a reason this CLI does not know yet is shown as is. */
-const staleText = (e?: Evaluate) => (e?.staleReason ? STALE[e.staleReason] ?? `判定已过期（${e.staleReason}）` : '还没有判定');
+const staleText = (e?: { staleReason?: string | null }) => (e?.staleReason ? STALE[e.staleReason] ?? `判定已过期（${e.staleReason}）` : '还没有判定');
 const counts = (e?: Evaluate) => `阻塞项 ${e?.blockerCount ?? 0} 个，待确认问题 ${e?.openQuestionCount ?? 0} 个`;
 
 // fix: #1792 https://github.com/good7ob/backend/issues/1792 (backend #1794, prd-0020 1.0.35 rp-forge-prd-0190): a reused
@@ -274,7 +279,8 @@ const blockedHint = (why = '提交时做了 AI 分析且结论为阻塞') => `�
 function submittedDone(vo: ProposalVo, polled: boolean): Done {
   const p = vo.proposal ?? {};
   const g = vo.gate;
-  const detail = { proposalId: p.id, approvalId: p.approvalId, gate: g, analysis: vo.analysis, previousGate: vo.previousGate, mergeable: vo.mergeable, alreadyJudged: vo.alreadyJudged };
+  // fix: #158 https://github.com/good7ob/g7b-cli/pull/158 (review §4): a GET never carries alreadyJudged (always false)
+  const detail = { proposalId: p.id, approvalId: p.approvalId, gate: g, analysis: vo.analysis, previousGate: vo.previousGate, mergeable: vo.mergeable, ...(polled ? {} : { alreadyJudged: vo.alreadyJudged }) };
   const head = `已提交${polled ? '（轮询确认）' : ''}`;
   const next = `下一步审批人 approval approve ${p.approvalId}`;
   const earlier = vo.previousGate ?? vo.supplementGate;
@@ -285,6 +291,12 @@ function submittedDone(vo: ProposalVo, polled: boolean): Done {
   }
   if (!g) {
     return { ok: true, detail, message: `${head}：审批 #${p.approvalId}，未做 AI 分析，没扣 Credits（审查页标「未做 AI 分析」，可以合并）；需要时审查人或你可以补做 prd supplement-analyze ${p.approvalId}；${next}` };
+  }
+  if (polled) {
+    // whether this submission reused the judgement (no charge) is unknown: say nothing about the charge
+    return (g.blockerCount ?? 0) > 0
+      ? { ok: false, detail, message: `已提交（审批 #${p.approvalId}，轮询确认），放行判定有 ${g.blockerCount} 个阻塞项（判定 #${g.reportId}）：${blockedHint('本版本的 AI 分析结论为阻塞')}` }
+      : { ok: true, detail, message: `${head}：审批 #${p.approvalId}，放行判定 ${g.verdict ?? '—'}（判定 #${g.reportId}）；${next}` };
   }
   const reused = vo.alreadyJudged;
   const passed = reused ? `${REUSED}（放行判定 ${g.verdict ?? '—'}，判定 #${g.reportId}）` : `提交时做了 AI 放行判定 ${g.verdict ?? '—'}（判定 #${g.reportId}，已扣 Credits）`;
@@ -399,9 +411,10 @@ export async function requestApprovalAnalyzedFirst(docId: number, body: Record<s
     async () => reviewSubmitDone(docId, (await apiClient.post(`/forge/prd/${docId}/request-approval`, body, { timeout: ms })) ?? {}),
     async () => {
       const s = await apiClient.get(`/forge/prd/${docId}/approval`);
-      // an approval opens only after an analysis without blockers, so it ran and was charged
+      // an approval opens only after an analysis without blockers; the state does not say whether it was reused
+      // (backend #1794), so nothing about the charge (#158 review §4)
       return s?.approvalId && (s.status === 'pending' || s.status === 'approved')
-        ? { ok: true, detail: s, message: `文档 #${docId} 先做了 AI 分析（无阻塞，已扣 Credits）并已提交审批（轮询确认），${approvalRef(s.approvalId)}` }
+        ? { ok: true, detail: s, message: `文档 #${docId} 已提交审批（轮询确认，AI 分析没有阻塞），${approvalRef(s.approvalId)}` }
         : null;
     },
     ms + POLL_EXTRA_MS,
@@ -414,14 +427,15 @@ export async function requestApprovalAnalyzedFirst(docId: number, body: Record<s
 }
 
 /**
- * After an unknown `--analyze-first` outcome: rerunning it analyses and charges again (the backend lets a new analysis
- * replace the version's own judgement), so read the version's valid judgement and say what to do without paying twice.
- * By the time this runs the server's model deadline has passed, so no valid judgement means none was stored or charged.
+ * After an unknown `--analyze-first` outcome: read the version's valid judgement and say what to do next. A rerun with
+ * `--analyze-first` reuses a valid judgement, no model call and no charge (backend #1794, prd-0020 1.0.35 rp-0190), and
+ * analyses (and charges) only when there is none. By the time this runs the server's model deadline has passed, so no
+ * valid judgement means none was stored or charged.
  */
 async function afterUnknownSubmit(docId: number): Promise<string> {
   const check = `先用 good7ob prd approval-status ${docId} 看是否已提交，再看当前版本有没有有效的 AI 分析结论`
     + `（good7ob prd analyze <会话 id> --dry-run，会话 id 见 good7ob prd get ${docId}）；`
-    + '确认之前不要再加 --analyze-first 重跑（服务端会再分析一次、再扣一次）';
+    + '没提交的，再加 --analyze-first 提交时，这次分析若已做成会复用那条结论、不再扣费，没做成则分析一次、扣一次';
   try {
     const doc = await apiClient.get(`/forge/prd/${docId}`);
     if (!doc?.prdId) return check;
@@ -435,12 +449,13 @@ async function afterUnknownSubmit(docId: number): Promise<string> {
       // a blocked judgement from before a send-back still stops a direct submit (prd-0020 1.0.28 rp-forge-prd-0098)
       return e?.staleReason === 'SENT_BACK' && (e.blockerCount ?? 0) > 0
         ? `当前版本没有新的有效 AI 分析结论：这次分析应当没有做成，没有扣费。打回前那条阻塞判定（阻塞 ${e.blockerCount} 个）仍会拦直接提交：只能重新分析（再加 --analyze-first 提交，或 prd analyze）通过后提交，或改出新版本`
-        : '当前版本没有有效的 AI 分析结论：这次分析应当没有做成，没有扣费。可以再加 --analyze-first 提交（会分析一次、扣一次），或去掉 --analyze-first 直接提交';
+        : `当前版本没有有效的 AI 分析结论${e?.staleReason ? `（${staleText(e)}）` : ''}：这次分析应当没有做成，没有扣费。可以再加 --analyze-first 提交（会分析一次、扣一次），或去掉 --analyze-first 直接提交`;
     }
+    // fix: #158 https://github.com/good7ob/g7b-cli/pull/158 (review §4, backend #1794): a rerun reuses this judgement
     const next = (e?.blockerCount ?? 0) > 0
-      ? `有 ${e?.blockerCount} 个阻塞，不能提交：改正文后再分析，或 prd gate-ignore 忽略阻塞项后，去掉 --analyze-first 再提交`
-      : `没有阻塞：先用 good7ob prd approval-status ${docId} 确认是否已经提交（最后一次轮询可能没赶上）；没提交就去掉 --analyze-first 直接提交（good7ob prd request-approval ${docId}），不会再扣费`;
-    return `当前版本已有有效的 AI 分析结论（${counts(e)}，已扣 Credits），PRD 现在是${label(r.status)}；不要再加 --analyze-first 重跑（会再分析、再扣一次）。${next}`;
+      ? `有 ${e?.blockerCount} 个阻塞，不能提交（再加 --analyze-first 重跑只会复用这条结论、不扣费，照样不提交）：改正文后再分析，或 prd gate-ignore 忽略阻塞项后，去掉 --analyze-first 再提交`
+      : `没有阻塞：先用 good7ob prd approval-status ${docId} 确认是否已经提交（最后一次轮询可能没赶上）；没提交就直接提交（good7ob prd request-approval ${docId}），加不加 --analyze-first 都不会再扣费（加了会复用这条结论）`;
+    return `当前版本已有有效的 AI 分析结论（${counts(e)}；是这次分析做的就已扣 Credits，之前就有的这次没扣），PRD 现在是${label(r.status)}。${next}`;
   } catch {
     return check;
   }
@@ -453,6 +468,8 @@ interface Gate {
   verdict?: string;
   blockerCount?: number;
   triggerKind?: string;
+  /** Set on a review page's judgement made at another delivery level: no valid judgement (backend B3, rp-0189 / 0193). */
+  staleReason?: string | null;
 }
 
 /** `GET /forge/prd/approvals/{id}/document` (PRD review) or `/proposal` (modification proposal). */
@@ -542,7 +559,9 @@ async function supplementAnalyze(rawId: string, o: { dryRun?: boolean; yes?: boo
   const view: ReviewView = (await apiClient.get(viewUrl)) ?? {};
   const head = `审批 #${id}（${type.what(view)}）`;
   const existing = view.gate ?? view.supplementGate ?? view.previousGate;
-  if (view.analysis ? view.analysis !== 'NONE' : !!existing) {
+  // a judgement stale by a delivery level change counts as none: it can be supplemented (backend B3, rp-forge-prd-0193)
+  const stale = existing?.staleReason ? `被审版本的判定 #${existing.reportId ?? '—'} 已过期（${staleText(existing)}），等于没有有效判定` : undefined;
+  if (!stale && (view.analysis ? view.analysis !== 'NONE' : !!existing)) {
     // the facts only: the review page also carries the whole PRD text
     const facts = { approvalId: id, targetType: approval.targetType, analysis: view.analysis ?? null, gate: existing ?? null, running: view.running ?? null, canSupplement: view.canSupplement ?? null };
     emit(o.json, facts, () => `- ${head} 被审版本已有 AI 分析结论（${existing ? gateText(existing) : view.analysis}），不需要补做`);
@@ -558,8 +577,8 @@ async function supplementAnalyze(rawId: string, o: { dryRun?: boolean; yes?: boo
   const who = payerWho(actor);
   if (o.dryRun) {
     const eligibility = view.canSupplement === undefined ? '服务端没有返回补做资格（补做接口可能还没上线），由服务端在提交时判断' : '你可以补做';
-    const facts = { approvalId: id, targetType: approval.targetType, canSupplement: view.canSupplement ?? null, analysis: view.analysis ?? null, running: view.running ?? null, payer: actor };
-    emit(o.json, facts, () => [`→ ${head}`, `    被审版本还没有 AI 分析结论；${eligibility}`, `    会扣：${payer}`, '（--dry-run，未调用任何写接口）'].join('\n'));
+    const facts = { approvalId: id, targetType: approval.targetType, canSupplement: view.canSupplement ?? null, analysis: view.analysis ?? null, ...(stale ? { staleGate: existing } : {}), running: view.running ?? null, payer: actor };
+    emit(o.json, facts, () => [`→ ${head}`, `    ${stale ?? '被审版本还没有 AI 分析结论'}；${eligibility}`, `    会扣：${payer}`, '（--dry-run，未调用任何写接口）'].join('\n'));
     return true;
   }
   if (!(await confirmOrThrow(o.yes, stripControl(`将对${head}补做 AI 分析，调用一次模型；会扣${payer}`)))) {

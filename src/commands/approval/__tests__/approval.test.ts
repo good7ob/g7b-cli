@@ -151,6 +151,66 @@ describe('approval approve', () => {
   });
 
   it('rejects a bad id', () => expectRejected(['approve', '0'], 'id'));
+
+  /**
+   * 带阻塞批准 (backend B3 #1786, prd-0020 rp-forge-prd-0196): a PRD review / proposal whose version's newest valid
+   * judgement has open blockers is refused (1007, the judgement summary in data) unless acknowledgedGateReportId is
+   * that judgement's id.
+   */
+  describe('--ack-blockers (blocked PRD review / proposal)', () => {
+    const gate = {
+      reportId: 952, verdict: 'BLOCKED', blockerCount: 2, triggerKind: 'SUPPLEMENT', approvalId: 31,
+      blockers: [
+        { severity: 'BLOCKER', itemCode: 'ACCEPTANCE', itemName: '验收标准', evidence: '第 3 节没有\n可验证的验收条件' },
+        { severity: 'BLOCKER', itemCode: 'SCOPE', itemName: null, evidence: '范围\u001b[2J不清' },
+      ],
+    };
+    const refused = (msg = '被审版本的 AI 分析有 2 个阻塞问题（判定 #952）：验收标准、SCOPE。已知晓仍要批准的，请带上 acknowledgedGateReportId=952 再批准') =>
+      ({ code: 1007, msg, success: false, data: gate });
+
+    it('sends acknowledgedGateReportId with the comment and says what was confirmed', async () => {
+      const r = await approval(['approve', '31', '--comment', '已看过', '--ack-blockers', '952'], ok({ ...VO, targetType: 'PRD', status: 'approved' }));
+      expect(r.http.post).toHaveBeenCalledWith('/approvals/31/approve', { comment: '已看过', acknowledgedGateReportId: 952 });
+      expect(r.stdout).toContain('审批 #31 已批准 (approved)');
+      expect(r.stdout).toContain('确认已知晓判定 #952 的阻塞问题');
+    });
+
+    it('without it: lists every open blocker with its evidence and the id to confirm, exit 1; no API field names', async () => {
+      const r = await approval(['approve', '31'], refused());
+      expect(r.exitCode).toBe(1);
+      expect(r.http.post).toHaveBeenCalledTimes(1);
+      expect(r.stderr).toContain('批准审批失败');
+      expect(r.stderr).toContain('判定 #952');
+      expect(r.stderr).toContain('2 个未忽略的阻塞问题');
+      expect(r.stderr).toContain('1. 验收标准（ACCEPTANCE）：第 3 节没有 可验证的验收条件');
+      expect(r.stderr).toContain('2. SCOPE：范围不清');
+      expect(r.stderr).toContain('good7ob approval approve 31 --ack-blockers 952');
+      expect(r.stderr).not.toContain('acknowledgedGateReportId');
+      expect(r.stderr).not.toContain('\u001b');
+    });
+
+    it('an outdated id (a newer judgement came meanwhile): says so and gives the current one', async () => {
+      const r = await approval(['approve', '31', '--ack-blockers', '900'], refused('确认的判定 #900 不是被审版本的最新判定；被审版本的 AI 分析有 2 个阻塞问题（判定 #952）。'));
+      expect(r.http.post).toHaveBeenCalledWith('/approvals/31/approve', { acknowledgedGateReportId: 900 });
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain('你确认的判定 #900 不是被审版本现在的最新判定');
+      expect(r.stderr).toContain('--ack-blockers 952');
+    });
+
+    it('a 1007 without a judgement (e.g. a proposal blocked at its own submission) stays the server reason', async () => {
+      const r = await approval(['approve', '31', '--ack-blockers', '952'], bizError(1007, '提交时做的 AI 分析有阻塞，不能合并'));
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain('提交时做的 AI 分析有阻塞，不能合并');
+      expect(r.stderr).not.toContain('--ack-blockers 952');
+    });
+
+    it('rejects a bad judgement id before calling the API', () => expectRejected(['approve', '31', '--ack-blockers', 'x'], '--ack-blockers'));
+
+    it('help names the option', async () => {
+      const r = await approval(['approve', '--help']);
+      expect(r.stdout).toContain('--ack-blockers <judgement-id>');
+    });
+  });
 });
 
 describe('approval reject', () => {

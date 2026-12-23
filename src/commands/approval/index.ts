@@ -1,8 +1,8 @@
 import { Command } from 'commander';
 import apiClient from '../../services/ApiClient';
-import { emit, fail, parseId } from '../../utils/cliHelpers';
+import { emit, fail, parseId, stripControl } from '../../utils/cliHelpers';
 import { APPROVAL_ERROR_CODES, STATUSES, buildDecisionBody, buildListParams } from './input';
-import { Approval, renderApprovalDetail, renderApprovalList } from './render';
+import { Approval, blockedGateOf, renderApprovalDetail, renderApprovalList, renderBlockersToConfirm } from './render';
 
 /**
  * Approval commands (/approvals): decide the requests other features open (a release
@@ -58,21 +58,33 @@ export function registerApprovalCommands(program: Command) {
     cmd
       .option('--json', 'Output as JSON')
       .action(async (id, o) => {
+        let aid = 0;
         try {
-          const aid = parseId(id, 'id');
-          const body = buildDecisionBody(o.comment, verb === 'reject');
+          aid = parseId(id, 'id');
+          const ack = o.ackBlockers === undefined ? undefined : parseId(o.ackBlockers, '--ack-blockers');
+          const body = { ...buildDecisionBody(o.comment, verb === 'reject'), ...(ack ? { acknowledgedGateReportId: ack } : {}) };
           const decided: Approval = await apiClient.post(`${BASE}/${aid}/${verb}`, body);
           emit(o.json, decided, () => `✓ 审批 #${aid} ${done}` +
+            (ack ? `，确认已知晓判定 #${ack} 的阻塞问题` : '') +
             (decided?.selfApproved ? '（⚠ 自批：你是该组织唯一的审批人）' : ''));
         } catch (error) {
+          const gate = blockedGateOf(error);
+          if (gate) {
+            console.error(stripControl(`✗ ${failPrefix}: ${renderBlockersToConfirm(aid, gate, o.ackBlockers)}`));
+            process.exit(1);
+          }
           fail(failPrefix, error, APPROVAL_ERROR_CODES);
         }
       });
 
   decide(
     approval.command('approve <id>')
-      .description('Approve a pending request (owner/admin, not the requester)')
-      .option('--comment <text>', 'Optional comment'),
+      .description('Approve a pending request (owner/admin, not the requester). A PRD review / proposal whose version\'s'
+        + ' newest valid AI analysis has open blockers needs --ack-blockers (without it the server refuses and the CLI'
+        + ' lists the blockers and the judgement id)')
+      .option('--comment <text>', 'Optional comment')
+      .option('--ack-blockers <judgement-id>', '已知晓被审版本 AI 分析的阻塞问题，仍然批准（修改提议即合并）：填那条判定的 id；'
+        + '审批记录写「带阻塞批准」/「带阻塞合并」'),
     'approve', '已批准 (approved)', '批准审批失败',
   );
   decide(
