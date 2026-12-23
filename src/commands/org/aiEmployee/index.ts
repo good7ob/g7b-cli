@@ -20,7 +20,8 @@ export function renderIssuedKey(employeeId: number, action: KeyAction, key: Issu
     '',
     `  ${dash(key.rawKey)}`,
     '',
-    `在该员工的机器上执行: good7ob config set api-key ${dash(key.rawKey)}`,
+    // arc-0015 §4: typed or piped in, the key stays out of the shell history and the process arguments
+    '在该员工的机器上执行: good7ob config set api-key（不带值，按提示粘贴；或 printf %s "<Key>" | good7ob config set api-key）',
   ].join('\n');
 }
 

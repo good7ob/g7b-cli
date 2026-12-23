@@ -13,6 +13,7 @@ import {
   describeStatus,
   install,
   installPlan,
+  keychainStep,
   notReady,
   parseLaunchctlPrint,
   parseSchtasks,
@@ -321,3 +322,79 @@ describe('good7ob service (commands)', () => {
     expect(JSON.parse(r.stdout)).toMatchObject({ name: serviceNames('p1').label, installed: false, manager: 'launchd' });
   });
 });
+
+describe('credentials in the keychain (arc-0015 §5.2)', () => {
+  it('exit 7 (unreadable) stops the restarts on every system, like exit 6', () => {
+    const w = launchdWrapper(spec('darwin'));
+    expect(w).toMatch(/if \[ "\$code" -eq 7 \]; then\n.*credentials repair.*\n  exit 0\nfi/);
+    expect(systemdUnit(spec('linux'))).toContain('RestartPreventExitStatus=6 7');
+    const cmd = windowsScript(spec('win32'));
+    expect(cmd).toContain('if "%code%"=="7" goto unreadable');
+    expect(cmd.indexOf(':unreadable')).toBeGreaterThan(cmd.indexOf('goto end'));
+  });
+
+  it('status says how to repair, from listen-status or a last exit 7', () => {
+    const s = spec('linux');
+    install(s, fakeSys('linux'));
+    updateListenStatus(s.dataDir, { credentialErrorAt: '2026-12-24T01:00:00Z', credentialError: '读取钥匙串条目超时' });
+    const st = status(s, fakeSys('linux', { 'systemctl --user show': { code: 0, stdout: 'ActiveState=failed\nExecMainStatus=7\n', stderr: '' } }));
+    expect(st).toMatchObject({ credentialUnreadable: true, keyInvalid: false });
+    const text = describeStatus(st, controlHints(s, 0));
+    expect(text).toContain('Runner 读不到钥匙串里的 Key（读取钥匙串条目超时）');
+    expect(text).toContain('good7ob --profile org115-emp41 credentials repair');
+    // a reinstall starts clean
+    install(s, fakeSys('linux'));
+    expect(readListenStatus(s.dataDir).credentialErrorAt).toBeUndefined();
+  });
+
+  it('a key recorded in the keychain counts as ready', () => {
+    writeProfile('org115-emp41', { credentials: { store: 'keychain', names: ['api-key'] }, agent: { forward: { command: 'true' } } });
+    expect(notReady(spec('darwin'))).toBeUndefined();
+  });
+
+  describe('install offers the keychain and checks the service can read it', () => {
+    const kc = () => {
+      const entries = new Map<string, string>();
+      return { entries, factory: async () => ({ get: async (a: string) => entries.get(a) ?? null, set: async (a: string, v: string) => void entries.set(a, v), delete: async (a: string) => entries.delete(a) }) };
+    };
+    const plaintext = () => writeProfile('org115-emp41', { apiKey: 'g7k_TEST_KEY_0000', agent: { forward: { command: 'true' } } });
+    const env = { GOOD7OB_CREDENTIAL_STORE: '', CI: '' };
+    const reads = (readable: boolean): Record<string, RunResult> => ({
+      '/opt/node/bin/node /opt/good7ob/dist/index.js --profile org115-emp41 agent status --json': {
+        code: 0,
+        stdout: JSON.stringify(readable ? { credentialReadable: true } : { credentialReadable: false, credentialError: '读取钥匙串条目超时' }),
+        stderr: '',
+      },
+    });
+
+    it('yes: moved, and the service environment reads it', async () => {
+      const dir = plaintext();
+      const k = kc();
+      const sys = fakeSys('darwin', reads(true));
+      await keychainStep(spec('darwin'), sys, { yes: true, keychain: k.factory, env, log: () => undefined });
+      expect(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf-8')).credentials.store).toBe('keychain');
+      expect(k.entries.get('profile:org115-emp41/api-key')).toBe('g7k_TEST_KEY_0000');
+      expect(sys.calls.some((c) => c.endsWith('agent status --json'))).toBe(true);
+    });
+
+    it('moved but unreadable in the service environment: back to the file', async () => {
+      const dir = plaintext();
+      const k = kc();
+      const warnings: string[] = [];
+      await keychainStep(spec('darwin'), fakeSys('darwin', reads(false)), { yes: true, keychain: k.factory, env, log: () => undefined, warn: (m) => warnings.push(m) });
+      expect(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf-8'))).toMatchObject({ apiKey: 'g7k_TEST_KEY_0000', credentials: { store: 'file' } });
+      expect(k.entries.size).toBe(0);
+      expect(warnings.join('\n')).toContain('已改回文件');
+    });
+
+    it('no terminal and no --yes: nothing moves; an older keychain store the service cannot read stops the install', async () => {
+      const dir = plaintext();
+      await keychainStep(spec('darwin'), fakeSys('darwin'), { keychain: kc().factory, env });
+      expect(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf-8')).apiKey).toBe('g7k_TEST_KEY_0000');
+
+      writeProfile('org115-emp41', { credentials: { store: 'keychain', names: ['api-key'] }, agent: { forward: { command: 'true' } } });
+      await expect(keychainStep(spec('darwin'), fakeSys('darwin', reads(false)), { keychain: kc().factory, env })).rejects.toThrow('credentials repair');
+    });
+  });
+});
+

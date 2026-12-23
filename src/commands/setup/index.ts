@@ -15,6 +15,7 @@ import { enroll } from '../agent/enroll';
 import { buildSpec, install, realSys, which } from '../service/service';
 import { installTaskSync } from '../agent/hooks/install';
 import { ExecOptions, ExecResult, SetupDeps, SetupError, SetupIo, parseAgent, runSetup } from './wizard';
+import { readStdinLine, tokenArg } from '../../utils/secretInput';
 
 const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -99,6 +100,17 @@ export function terminalIo(): SetupIo {
   };
 }
 
+/** A secret: typed on the terminal without echo, else read from stdin (arc-0015 §4). Empty = nothing given. */
+export async function readSecret(question: string): Promise<string> {
+  if (!process.stdin.isTTY) return readStdinLine();
+  const io = terminalIo();
+  try {
+    return ((await io.askSecret(question)) ?? '').trim();
+  } finally {
+    io.close?.();
+  }
+}
+
 export function realSetupDeps(): SetupDeps {
   const sys = realSys();
   return {
@@ -120,9 +132,10 @@ export function realSetupDeps(): SetupDeps {
 
 export function registerSetupCommands(program: Command, deps: () => SetupDeps = realSetupDeps) {
   program
-    .command('setup <token>')
+    .command('setup [token]')
     .description('Set this machine up as a runner from a one-time enrollment token: AI tool, login check, enroll, forward command, MCP, background service')
     .option('--api-url <url>', 'API address to enroll at (the install script passes its site\'s)')
+    .option('--token-stdin', 'Read the token from stdin instead of the command line (the desktop app uses this)')
     .option('--profile <name>', 'Profile to write (default: the name in the enrollment answer, e.g. org115-emp41)')
     .option('--yes', 'Take every default without asking (installs Claude Code if no AI tool is found; fails instead of waiting for a login)')
     .option('--agent <tool>', 'AI tool to use: claude | gemini | codex (default: the first found in that order)')
@@ -134,7 +147,7 @@ export function registerSetupCommands(program: Command, deps: () => SetupDeps = 
       try {
         await runSetup(
           {
-            token,
+            token: await tokenArg(token, opts.tokenStdin),
             apiUrl: opts.apiUrl,
             profile: opts.profile,
             yes: !!opts.yes,

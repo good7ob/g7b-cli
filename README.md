@@ -72,8 +72,9 @@ A dev clone prints `[good7ob] 使用 dev 环境：<地址>` on stderr for every 
 ### Common config commands
 
 ```bash
-# Set API key
-good7ob config set api-key g7b_sk_your_api_key_here
+# Set API key: without a value it is typed without echo (or read from stdin), so it never sits in the shell history
+good7ob config set api-key
+printf %s "$KEY" | good7ob config set api-key
 
 # Read one value
 good7ob config get api-key
@@ -89,6 +90,40 @@ good7ob config reset
 ```
 
 > Note: the supported config keys are `api-url`, `api-key`, `user-id`, and `theme`.
+
+### Where credentials are stored (system keychain)
+
+The key (`api-key`), the webhook secret (`agent.forward.secret`) and a profile's model keys (`ANTHROPIC_API_KEY`,
+`CLAUDE_CODE_OAUTH_TOKEN`, …) live in one of these stores (arc-0015):
+
+- **System keychain**: macOS Keychain, Windows Credential Manager, Linux Secret Service (via `@napi-rs/keyring`). Service
+  `good7ob-cli`, one entry per credential, account `<scope>/<name>` (scope `default`, `flavor:<name>` or
+  `profile:<name>`). `config.json` then keeps only `credentials: { store, apiKeyHint, names }`, never the key.
+- **0600 files**: `config.json` and the profile's `env` file, as before. Used by data dirs from before, in CI, in
+  containers (the Docker runner) and wherever no keychain works (most Linux servers); a write there says
+  `本机没有可用的钥匙串，凭据存在 0600 文件里` once.
+- **Environment (read only)**: `GOOD7OB_API_KEY` (CI: nothing touches the keychain or the disk), and in a Runner child
+  `GOOD7OB_MCP_KEY` (see the profile lock below).
+
+New credentials (`config set api-key`, `agent enroll`, `setup`) go to the keychain when it works. Nothing moves by itself:
+data dirs from before keep working from the files, and a terminal says once a day how to move them. Force a store with
+`GOOD7OB_CREDENTIAL_STORE=keychain|file` (keychain without a keychain is an error, never a silent file).
+
+```bash
+good7ob credentials status [--json]                 # each data dir: store, readable now, …abcd
+good7ob credentials migrate [--profile <n> | --all] [--dry-run]   # into the keychain: written + read back, then the plaintext goes
+good7ob credentials migrate --to file               # back to the files — do this before downgrading to an older CLI
+good7ob credentials repair [--profile <n>]          # in a terminal: re-write entries the Runner cannot read (exit 7)
+```
+
+`service install` and `setup` offer to move a profile still in plaintext (default yes, `--yes` takes it) and check that
+the service's own environment can read the key; a fresh move it cannot read goes back to the files. A Runner (`agent
+listen`) reads its credentials once at start, within 10 s; if the keychain is locked, an entry is gone or a permission
+prompt nobody answers blocks it, it exits **7**, the service does not restart (like exit 6), and `service status` says
+to run `credentials repair`. macOS: a node from another build (e.g. after an nvm upgrade) may be asked for permission on
+read, which is what `repair` fixes; a Mac reached only over SSH (keychain locked) should use the files.
+This keeps keys out of `cat`, an agent's Read / Grep, backups and synced folders; it does not stop a program written to
+read the keychain as the same OS user.
 
 ## Version and forced upgrade
 
@@ -305,7 +340,7 @@ Template Center: browse the catalog, manage personal / organization templates an
 good7ob org --help
 good7ob org ai-employee capabilities 58
 good7ob org ai-employee profile 58 7 --role DEVELOPER --tools task_read,comment --products 10
-good7ob org ai-employee key issue 58 7                    # raw key printed once; then `good7ob config set api-key <key>`
+good7ob org ai-employee key issue 58 7                    # raw key printed once; then `good7ob config set api-key` (paste it)
 good7ob org ai-employee key disable 58 7                  # or: enable, regenerate
 ```
 
@@ -426,7 +461,12 @@ A registered runner (`agent listen`) claims with `sessionId=r<runnerId base36>_<
 
 #### Profiles and enrollment (`--profile`, `agent enroll`)
 
-A **profile** is a separate identity on one machine: its own key, API address, work slot, heartbeat entries, `runner.log`, `runs/`, cache, sync and worktree state, all under `~/.good7ob-profiles/<name>/`. Select it with the global `--profile <name>` (before the command) or env `GOOD7OB_PROFILE`; child processes (the heartbeat loop, the forward command and every `good7ob` it runs) inherit it. Without a profile nothing changes: `~/.good7ob` (`~/.good7ob-<flavor>` for a dev clone, e.g. `~/.good7ob-net`). Each profile has its own work slot, so `agent listen` of two profiles can run side by side, one per AI employee. A profile's own key wins over `GOOD7OB_API_KEY`; its API address is the one stored by `agent enroll` (else the install's default). The forward command of `agent listen` also gets `GOOD7OB_PROFILE_LOCK=<profile>` (`-` for a listen without a profile): in it, and in every `good7ob` it runs, a `--profile` (global, or that of `agent enroll` / `setup` / `service`) or a `GOOD7OB_PROFILE` naming anything but the locked profile is refused with exit 1 before any request; with neither, the locked profile is used (a cleared `GOOD7OB_PROFILE` never falls back to `~/.good7ob`), and `GOOD7OB_MCP_KEY` is the key it uses. So an agent on a Runner cannot casually switch to another AI employee's profile and key (#160). Known limit: a process that clears or rewrites `GOOD7OB_PROFILE_LOCK` itself is not stopped; real isolation needs the Runner under its own system user.
+A **profile** is a separate identity on one machine: its own key, API address, work slot, heartbeat entries, `runner.log`, `runs/`, cache, sync and worktree state, all under `~/.good7ob-profiles/<name>/`. Select it with the global `--profile <name>` (before the command) or env `GOOD7OB_PROFILE`; child processes (the heartbeat loop, the forward command and every `good7ob` it runs) inherit it. Without a profile nothing changes: `~/.good7ob` (`~/.good7ob-<flavor>` for a dev clone, e.g. `~/.good7ob-net`). Each profile has its own work slot, so `agent listen` of two profiles can run side by side, one per AI employee. A profile's own key wins over `GOOD7OB_API_KEY`; its API address is the one stored by `agent enroll` (else the install's default). The forward command of `agent listen` also gets `GOOD7OB_PROFILE_LOCK=<profile>` (`-` for a listen without a profile): in it, and in every `good7ob` it runs, a `--profile` (global, or that of `agent enroll` / `setup` / `service`) or a `GOOD7OB_PROFILE` naming anything but the locked profile is refused with exit 1 before any request; with neither, the locked profile is used (a cleared `GOOD7OB_PROFILE` never falls back to `~/.good7ob`), and `GOOD7OB_MCP_KEY` is the key it uses. So an agent on a Runner cannot casually switch to another AI employee's profile and key (#160).
+
+Known limits of the profile lock (it stops casual switching and misuse, it is not isolation; real isolation needs the Runner under its own system user, arc-0015 D4):
+
+- A process that clears or rewrites `GOOD7OB_PROFILE_LOCK` itself is not stopped (an agent allowed to run `npx` can run any code).
+- The lock `-` (a listen without a profile) does not name the install: a child that runs another install's `good7ob` (e.g. a dev clone) uses that install's own data dir, `~/.good7ob-<flavor>`, which may hold another key.
 
 ```bash
 # Redeem a one-time enrollment token (g7e_…, from the admin console or "run on my computer"; valid 24 h, single use)
@@ -451,6 +491,7 @@ good7ob --profile org115-emp41 agent status
 
 ```bash
 good7ob setup g7e_… [--api-url https://api.good7ob.com] [--profile <name>] [--yes] [--agent claude|gemini|codex] [--no-mcp] [--no-service]
+printf %s "$TOKEN" | good7ob setup --token-stdin …   # same, the token kept out of the process arguments (also agent enroll --token-stdin)
 ```
 
 1. **AI tool**: the first of `claude` → `gemini` → `codex` that answers `--version` (PATH and `~/.local/bin`), or the one `--agent` names. None: asks, then runs the official installer `curl -fsSL https://claude.ai/install.sh | bash` (Windows: `irm https://claude.ai/install.ps1 | iex`); `--yes` installs without asking. Gemini CLI / Codex are never installed, only used when present.

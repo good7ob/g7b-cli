@@ -1,0 +1,98 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { Readable } from 'stream';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ConfigService } from '../../../services/ConfigService';
+import { CredentialVault } from '../../../services/credentials';
+import { readStdinLine, tokenArg } from '../../../utils/secretInput';
+import { AsyncEntry, fakeEntries, fakeEntry } from '../../../__tests__/fakeKeyring';
+import { allTargets, describeMigrate, migrateTargets, repair } from '../index';
+
+const KEY = 'g7k_TEST_EMPLOYEE_KEY_000000abcd';
+
+let home: string;
+const profileDir = (p: string) => path.join(home, '.good7ob-profiles', p);
+const writeProfile = (p: string, cfg: Record<string, unknown>) => {
+  fs.mkdirSync(profileDir(p), { recursive: true });
+  fs.writeFileSync(path.join(profileDir(p), 'config.json'), JSON.stringify(cfg));
+};
+const onDisk = (p: string) => JSON.parse(fs.readFileSync(path.join(profileDir(p), 'config.json'), 'utf-8'));
+
+beforeEach(() => {
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'g7b-credcmd-'));
+});
+afterEach(() => {
+  fs.rmSync(home, { recursive: true, force: true });
+  fakeEntries.clear();
+});
+
+describe('credentials migrate --all', () => {
+  it('this install and every profile (not the host-id file); in a Runner child only the locked one', () => {
+    writeProfile('org1-emp1', { apiKey: KEY });
+    writeProfile('org1-emp2', { apiKey: KEY });
+    fs.writeFileSync(path.join(home, '.good7ob-profiles', 'host-id'), 'h-1\n');
+    expect(allTargets(home, {}).map((t) => t.profile)).toEqual([undefined, 'org1-emp1', 'org1-emp2']);
+    expect(allTargets(home, { GOOD7OB_PROFILE_LOCK: 'org1-emp1', GOOD7OB_PROFILE: 'org1-emp1' })).toHaveLength(1);
+  });
+
+  it('dry run names what would move and touches nothing; the real run moves each data dir and says what next', async () => {
+    writeProfile('org1-emp1', { apiKey: KEY });
+    fs.writeFileSync(path.join(profileDir('org1-emp1'), 'env'), 'ANTHROPIC_API_KEY=sk-ant-TEST\n', { mode: 0o600 });
+    const targets = allTargets(home, {}).filter((t) => t.profile);
+
+    const dry = await migrateTargets(targets, 'keychain', true);
+    expect(dry).toEqual([expect.objectContaining({ profile: 'org1-emp1', ok: true, moved: ['api-key', 'env/ANTHROPIC_API_KEY'], apiKeyHint: '…abcd' })]);
+    expect(describeMigrate(dry, 'keychain', true)).toContain('演练');
+    expect(fakeEntries.size).toBe(0);
+    expect(onDisk('org1-emp1').apiKey).toBe(KEY);
+
+    const rows = await migrateTargets(targets, 'keychain', false);
+    expect(rows[0]).toMatchObject({ ok: true, moved: ['api-key', 'env/ANTHROPIC_API_KEY'] });
+    expect(fakeEntry('good7ob-cli', 'profile:org1-emp1/api-key')).toBe(KEY);
+    expect(onDisk('org1-emp1').apiKey).toBeUndefined();
+    const text = describeMigrate(rows, 'keychain', false);
+    expect(text).toContain('搬完 1 个，失败 0 个');
+    expect(text).toContain('good7ob service install --profile org1-emp1');
+    expect(text).toContain('credentials migrate --to file');
+    expect(text).not.toContain(KEY);
+  });
+});
+
+describe('credentials repair', () => {
+  it('re-writes the entries it can read; asks for a key it cannot; the listen error is cleared', async () => {
+    writeProfile('org1-emp1', { credentials: { store: 'keychain', apiKeyHint: '…0000', names: ['api-key', 'env/ANTHROPIC_API_KEY'] } });
+    await new AsyncEntry('good7ob-cli', 'profile:org1-emp1/env/ANTHROPIC_API_KEY').setPassword('sk-ant-TEST');
+    fs.writeFileSync(path.join(profileDir('org1-emp1'), 'listen-status.json'), JSON.stringify({ credentialErrorAt: '2026-12-24T01:00:00Z' }));
+    const asked: string[] = [];
+    const logs: string[] = [];
+    const t = { profile: 'org1-emp1', cfg: new ConfigService({ profile: 'org1-emp1', homeDir: home }) };
+    const failed = await repair(t, async (q) => (asked.push(q), KEY), (m) => logs.push(m));
+    expect(failed).toBe(0);
+    expect(asked).toHaveLength(1); // the key was gone: asked once
+    expect(fakeEntry('good7ob-cli', 'profile:org1-emp1/api-key')).toBe(KEY);
+    expect(onDisk('org1-emp1').credentials.apiKeyHint).toBe('…abcd');
+    expect(JSON.parse(fs.readFileSync(path.join(profileDir('org1-emp1'), 'listen-status.json'), 'utf-8')).credentialErrorAt).toBeUndefined();
+    expect(logs.join('\n')).toContain('service install --profile org1-emp1');
+    expect(logs.join('\n')).not.toContain(KEY);
+    const vault = new CredentialVault(new ConfigService({ profile: 'org1-emp1', homeDir: home }), { env: { GOOD7OB_CREDENTIAL_STORE: '' } });
+    expect(await vault.get('env/ANTHROPIC_API_KEY')).toBe('sk-ant-TEST');
+  });
+
+  it('a data dir on the file needs nothing', async () => {
+    writeProfile('org1-emp1', { apiKey: KEY });
+    const logs: string[] = [];
+    expect(await repair({ profile: 'org1-emp1', cfg: new ConfigService({ profile: 'org1-emp1', homeDir: home }) }, async () => '', (m) => logs.push(m))).toBe(0);
+    expect(logs[0]).toContain('不需要修复');
+  });
+});
+
+describe('secrets off the command line (arc-0015 §4)', () => {
+  it('--token-stdin reads the first non-empty line; exactly one of argument and stdin', async () => {
+    expect(await tokenArg(undefined, true, Readable.from(['\n  g7e_TOKEN \nmore\n']))).toBe('g7e_TOKEN');
+    expect(await tokenArg('g7e_ARG', undefined)).toBe('g7e_ARG');
+    await expect(tokenArg('g7e_ARG', true, Readable.from(['x']))).rejects.toThrow('二选一');
+    await expect(tokenArg(undefined, undefined)).rejects.toThrow('缺少令牌');
+    expect(await readStdinLine(Readable.from([]))).toBe('');
+  });
+});

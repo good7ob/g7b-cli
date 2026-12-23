@@ -4,13 +4,13 @@
  *
  *   macOS   ~/Library/LaunchAgents/com.good7ob.runner.<profile>.plist → <data dir>/service/run.sh → agent listen
  *           KeepAlive = { SuccessfulExit: false }: restarted after a crash / non-zero exit. The wrapper turns exit 6
- *           (key rejected) into 0, so launchd stops restarting a machine whose key is gone.
- *   Linux   ~/.config/systemd/user/good7ob-runner-<profile>.service, Restart=on-failure, RestartPreventExitStatus=6.
+ *           (key rejected) and 7 (credentials unreadable, arc-0015 §5.2) into 0, so launchd stops restarting.
+ *   Linux   ~/.config/systemd/user/good7ob-runner-<profile>.service, Restart=on-failure, RestartPreventExitStatus=6 7.
  *   Windows (trial) <data dir>\service\run.cmd, started at logon by a scheduled task; the script itself restarts
- *           listen after a failure and stops on exit 0 / 6.
+ *           listen after a failure and stops on exit 0 / 6 / 7.
  *
  * The service gets a fixed PATH (node, the AI tools, git / gh, the usual system dirs) and the real HOME, never the
- * login shell's environment. Secrets stay out of these files: `agent listen` reads the profile's env file itself.
+ * login shell's environment. Secrets stay out of these files: `agent listen` reads them from the credential store.
  */
 
 import * as path from 'path';
@@ -21,6 +21,8 @@ export const SERVICE_DIR = 'service';
 export const SERVICE_LOG = 'service.log';
 /** listen's exit code for a rejected key (agent/index.ts EXIT_KEY_INVALID). */
 export const KEY_INVALID_EXIT = 6;
+/** listen's exit code for credentials it cannot read (EXIT_CREDENTIAL_UNREADABLE, arc-0015 §5.2): no restart either. */
+export const CREDENTIAL_UNREADABLE_EXIT = 7;
 export const RESTART_DELAY_SECONDS = 30;
 
 export interface ServiceSpec {
@@ -130,6 +132,11 @@ export function launchdWrapper(s: ServiceSpec): string {
     `  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] 这台设备的 Key 已失效，请重新接入；服务不再自动重启" >&2`,
     '  exit 0',
     'fi',
+    // arc-0015 §5.2: restarting would only bring the same prompt nobody answers
+    `if [ "$code" -eq ${CREDENTIAL_UNREADABLE_EXIT} ]; then`,
+    `  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] 读不到钥匙串里的 Key：运行 good7ob credentials repair；服务不再自动重启" >&2`,
+    '  exit 0',
+    'fi',
     'exit "$code"',
     '',
   ].join('\n');
@@ -206,7 +213,7 @@ export function systemdUnit(s: ServiceSpec): string {
     `ExecStart=${listenArgv(s).map(sdQuote).join(' ')}`,
     'Restart=on-failure',
     `RestartSec=${RESTART_DELAY_SECONDS}`,
-    `RestartPreventExitStatus=${KEY_INVALID_EXIT}`,
+    `RestartPreventExitStatus=${KEY_INVALID_EXIT} ${CREDENTIAL_UNREADABLE_EXIT}`,
     'KillMode=process',
     `StandardOutput=append:${log}`,
     `StandardError=append:${log}`,
@@ -225,7 +232,7 @@ export function windowsScriptFile(s: ServiceSpec): string {
 
 const cmdValue = (v: string) => v.replace(/%/g, '%%').replace(/"/g, '');
 
-/** Restarts listen after a failure (30 s apart); stops on a clean exit or a rejected key (exit 6). */
+/** Restarts listen after a failure (30 s apart); stops on a clean exit, a rejected key (6) or unreadable credentials (7). */
 export function windowsScript(s: ServiceSpec): string {
   const log = serviceLogFile(s);
   const argv = listenArgv(s)
@@ -240,11 +247,15 @@ export function windowsScript(s: ServiceSpec): string {
     `${argv} >> "${cmdValue(log)}" 2>&1`,
     'set code=%ERRORLEVEL%',
     `if "%code%"=="${KEY_INVALID_EXIT}" goto keyinvalid`,
+    `if "%code%"=="${CREDENTIAL_UNREADABLE_EXIT}" goto unreadable`,
     'if "%code%"=="0" goto end',
     `timeout /t ${RESTART_DELAY_SECONDS} /nobreak >nul`,
     'goto loop',
     ':keyinvalid',
     `echo Key rejected: re-enroll this machine (good7ob setup ^<token^>). >> "${cmdValue(log)}"`,
+    'goto end',
+    ':unreadable',
+    `echo Key in the credential store cannot be read: run good7ob credentials repair. >> "${cmdValue(log)}"`,
     ':end',
     '',
   ].join('\r\n');

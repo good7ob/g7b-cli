@@ -18,7 +18,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { ConfigService } from '../../services/ConfigService';
 import { currentFlavor } from '../../services/flavor';
-import { PROFILES_DIR, normalizeProfile, profileDir, profileOption, writeEnvFile } from '../../services/profile';
+import { API_KEY, CredentialVault, StoreKind } from '../../services/credentials';
+import { PROFILES_DIR, normalizeProfile, profileDir, profileOption } from '../../services/profile';
 import { USER_AGENT } from '../../services/version';
 import { InputError } from '../../utils/cliHelpers';
 import { validateCommandTemplate } from './forward';
@@ -196,6 +197,8 @@ export interface EnrollResult {
   aiEmployeeName: string;
   /** Names of the env file entries written (values never leave the file). */
   modelKeyEnvs: string[];
+  /** Where the key and the model keys went (arc-0015). */
+  credentialStore?: StoreKind;
   skippedModelKeys: string[];
   forwardConfigured: boolean;
   /** This enroll wrote the default Claude Code forward command. */
@@ -308,7 +311,7 @@ export async function enroll(o: EnrollOptions): Promise<EnrollResult> {
   const r = await redeem(apiUrl, { token, hostId, hostName: os.hostname(), agentKind }, o.http);
 
   try {
-    return save(r, {
+    return await save(r, {
       token,
       explicit,
       existing,
@@ -335,7 +338,7 @@ export function profileOf(r: Redeemed): string {
   return `org${r.orgId}-emp${r.aiEmployeeId}`;
 }
 
-function save(
+async function save(
   r: Redeemed,
   c: {
     token: string;
@@ -348,7 +351,7 @@ function save(
     forward: boolean;
     pathEnv?: string;
   }
-): EnrollResult {
+): Promise<EnrollResult> {
   const { home, apiUrl, hostId, agentKind } = c;
   const profile = c.explicit ?? profileOf(r);
   const target = c.existing ?? new ConfigService({ profile, homeDir: home });
@@ -373,7 +376,6 @@ function save(
   }
   target.update({
     apiUrl,
-    apiKey: r.key,
     orgId: r.orgId,
     agent,
     enrollment: {
@@ -387,10 +389,13 @@ function save(
       hostProvidesModel: r.hostProvidesModel,
     },
   });
-  // ConfigService.saveConfig only warns on a failed write: read it back so a lost key is never reported as success
-  if (new ConfigService({ profile, homeDir: home }).get('apiKey') !== r.key) throw new Error(`${target.directory()}/config.json 未写入`);
+  // arc-0015 §3: the key and the model keys go straight to the credential store (keychain when it works), no
+  // plaintext first. ConfigService.saveConfig only warns on a failed write: read it back so a lost key is never
+  // reported as success.
   const { values, skipped } = modelKeyEnv(r.modelKeys);
-  if (Object.keys(values).length) writeEnvFile(dir, values);
+  const credentialStore = await new CredentialVault(target).write({ apiKey: r.key, env: values });
+  const again = new CredentialVault(new ConfigService({ profile, homeDir: home }));
+  if ((await again.get(API_KEY)) !== r.key) throw new Error(`${target.directory()} 的 Key 未写入`);
   const forward = agent.forward ?? {};
   return {
     profile,
@@ -402,6 +407,7 @@ function save(
     aiEmployeeId: r.aiEmployeeId,
     aiEmployeeName: r.aiEmployeeName,
     modelKeyEnvs: Object.keys(values),
+    credentialStore,
     skippedModelKeys: skipped,
     forwardConfigured: !!(forward.url || forward.command),
     forwardDefaulted,
@@ -417,9 +423,10 @@ export function describeEnroll(r: EnrollResult): string {
     `✓ 已接入：${r.aiEmployeeName || `AI 员工 #${r.aiEmployeeId}`}（组织 ${r.orgName || `#${r.orgId}`}）`,
     `  配置档: ${r.profile}（${r.profileDir}）`,
     `  API: ${r.apiUrl}  hostId: ${r.hostId}`,
-    `  Key: 已写入配置档（不显示）`,
+    `  Key: 已写入${r.credentialStore === 'keychain' ? '系统钥匙串' : '配置档'}（不显示）`,
   ];
-  if (r.modelKeyEnvs.length) lines.push(`  模型 Key: 已写入 ${path.join(r.profileDir, 'env')}（${r.modelKeyEnvs.join(', ')}，不显示）`);
+  const modelKeysAt = r.credentialStore === 'keychain' ? '系统钥匙串' : path.join(r.profileDir, 'env');
+  if (r.modelKeyEnvs.length) lines.push(`  模型 Key: 已写入${r.credentialStore === 'keychain' ? '' : ' '}${modelKeysAt}（${r.modelKeyEnvs.join(', ')}，不显示）`);
   if (r.skippedModelKeys.length) lines.push(`  ! 无法识别的模型 Key 已跳过: ${r.skippedModelKeys.join(', ')}`);
   if (r.hostProvidesModel) lines.push(`  ! ${HOST_PROVIDES_MODEL}`);
   if (r.forwardDefaulted) {

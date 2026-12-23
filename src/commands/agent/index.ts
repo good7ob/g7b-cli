@@ -13,8 +13,10 @@ import * as path from 'path';
 import apiClient, { resolveApiKey } from '../../services/ApiClient';
 import configService from '../../services/ConfigService';
 import { dataDir, runnerLogFile } from '../../services/flavor';
-import { PROFILE_LOCK_ENV, activeProfile, profileLockValue, readEnvFile } from '../../services/profile';
+import { PROFILE_LOCK_ENV, activeProfile, profileLockValue } from '../../services/profile';
+import { CredentialError, CredentialVault, FORWARD_SECRET, LISTEN_TIMEOUT_MS, REPAIR_HINT, Secrets, credentialState, withTimeout } from '../../services/credentials';
 import { InputError, collect, parseId } from '../../utils/cliHelpers';
+import { tokenArg } from '../../utils/secretInput';
 import { describeRunError, stepLost } from '../run/input';
 import { INTERVAL_MS as HEARTBEAT_INTERVAL_MS, finish as finishHeartbeat, sendBeat } from '../heartbeat';
 import { runLoop } from '../heartbeat/loop';
@@ -42,6 +44,7 @@ import { EnrollResult, describeEnroll, enroll } from './enroll';
 import { ForwardTask, forwardCommand, forwardWebhook } from './forward';
 import { RoundDeps, releaseTask, runRound } from './round';
 import {
+  CREDENTIAL_UNREADABLE_MESSAGE,
   HeartbeatRunner,
   KEY_INVALID_MESSAGE,
   REGISTER_PATH,
@@ -74,9 +77,21 @@ const EXIT_EMPTY = 4;
 const EXIT_ASSIGNED_ELSEWHERE = 5;
 /** listen: the key was rejected (401). Distinct so a service manager can stop restarting (design 7.7-5). */
 export const EXIT_KEY_INVALID = 6;
+/** listen: the credentials are in the keychain but cannot be read (locked, unanswered prompt, entry gone), arc-0015 §5.2. */
+export const EXIT_CREDENTIAL_UNREADABLE = 7;
 
 const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const stamp = (msg: string) => `[${new Date().toISOString()}] ${msg}`;
+
+/** One line to a profile's runner.log; best effort (the terminal / service log still has it). */
+function appendLog(file: string, line: string): void {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(file, `${line}\n`, { mode: 0o600 });
+  } catch {
+    /* best effort */
+  }
+}
 
 function fail(prefix: string, e: unknown): never {
   console.error(e instanceof InputError ? `✗ 参数错误: ${e.message}` : `✗ ${prefix}: ${msgOf(e)}`);
@@ -274,11 +289,32 @@ export function registerAgentCommands(program: Command) {
     .option('--host-id <id>', 'Host identity the runner is registered under (default: agent.hostId or the hostname)')
     .option('--model <id>', 'Model id reported when claiming a task, checked by the backend model policy (default: env GOOD7OB_RUNNER_MODEL, then agent.model; none = not reported)')
     .action(async (opts) => {
+      const profile = activeProfile();
+      const statusDir = dataDir();
+      // arc-0015 §5: every credential read once, through the store, within 10 s; unreadable = exit 7 (no restart)
+      let secrets: Secrets;
+      let apiKey: string;
+      try {
+        const vault = new CredentialVault(configService, { timeoutMs: LISTEN_TIMEOUT_MS });
+        secrets = await withTimeout(LISTEN_TIMEOUT_MS, '读取凭据', () => vault.readAll());
+        apiKey = await resolveApiKey(configService, process.env, { stored: async () => secrets.apiKey });
+      } catch (e) {
+        if (!(e instanceof CredentialError)) fail('读取凭据失败', e);
+        const why = msgOf(e).includes(REPAIR_HINT) ? msgOf(e) : `${msgOf(e)}：${REPAIR_HINT}`;
+        const line = stamp(`✗ ${CREDENTIAL_UNREADABLE_MESSAGE}：${why}，再重新运行 good7ob service install`);
+        updateListenStatus(statusDir, { credentialErrorAt: new Date().toISOString(), credentialError: msgOf(e) });
+        console.error(line);
+        if (profile) appendLog(runnerLogFile(), line);
+        process.exit(EXIT_CREDENTIAL_UNREADABLE);
+      }
+      apiClient.setApiKey(apiKey);
+      updateListenStatus(statusDir, { credentialErrorAt: undefined, credentialError: undefined });
       let cfg: AgentConfig;
       let runnerOpts: RunnerOptions;
       try {
-        cfg = loadConfig();
-        if (opts.interval !== undefined) cfg = resolveAgentConfig({ ...configService.get('agent'), intervalSeconds: opts.interval });
+        const raw = configService.get('agent') ?? {};
+        const forward = { ...(raw.forward ?? {}), ...(secrets.forwardSecret ? { secret: secrets.forwardSecret } : {}) };
+        cfg = resolveAgentConfig({ ...raw, forward, ...(opts.interval !== undefined ? { intervalSeconds: opts.interval } : {}) });
         requireForward(cfg);
         runnerOpts = resolveRunnerOptions(opts, cfg);
       } catch (e) {
@@ -290,26 +326,14 @@ export function registerAgentCommands(program: Command) {
       // ${GOOD7OB_MCP_KEY}, so no MCP config file ever holds the key and a re-enrolled key reaches it at once.
       // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — plus GOOD7OB_PROFILE_LOCK=<profile> (`-` without
       // one, arc-0015 1.0.2 §6.3): the child and every `good7ob` it runs cannot switch to another employee's key.
-      const profile = activeProfile();
-      let childEnv: Record<string, string>;
-      try {
-        // review N1 of #161: without a profile too, the child gets listen's own key, not a GOOD7OB_MCP_KEY the shell had
-        const ownKey = profile ? String(configService.get('apiKey') ?? '') : resolveApiKey();
-        const profileEnv = profile ? readEnvFile(dataDir()) : {};
-        childEnv = { ...profileEnv, ...(ownKey ? { GOOD7OB_MCP_KEY: ownKey } : {}), [PROFILE_LOCK_ENV]: profileLockValue(profile) };
-      } catch (e) {
-        fail('读取配置档 env 文件失败', e);
-      }
-      const statusDir = dataDir();
+      // arc-0015: the model keys and the profile's own key come from the store (keychain or file), read above.
+      // Review N1 of #161: without a profile too, the child gets listen's own key, not a GOOD7OB_MCP_KEY the shell had.
+      const ownKey = profile ? secrets.apiKey : apiKey;
+      const profileEnv = profile ? secrets.env : {};
+      const childEnv: Record<string, string> = { ...profileEnv, ...(ownKey ? { GOOD7OB_MCP_KEY: ownKey } : {}), [PROFILE_LOCK_ENV]: profileLockValue(profile) };
       const logFile = profile ? runnerLogFile() : undefined;
       const toLogFile = (line: string) => {
-        if (!logFile) return;
-        try {
-          fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
-          fs.appendFileSync(logFile, `${line}\n`, { mode: 0o600 });
-        } catch {
-          /* the terminal / service log still has it */
-        }
+        if (logFile) appendLog(logFile, line);
       };
       const { url, secret, command } = cfg.forward;
       // N8: the exit of a child this process started is known by its event, not by a pid check
@@ -465,8 +489,9 @@ export function registerAgentCommands(program: Command) {
     });
 
   agent
-    .command('enroll <token>')
+    .command('enroll [token]')
     .description('Redeem a one-time enrollment token (g7e_…): writes the AI employee key, API address and model keys into a configuration profile, never printing them')
+    .option('--token-stdin', 'Read the token from stdin instead of the command line (keeps it out of the process arguments)')
     .option('--profile <name>', 'Profile to write (default: the global --profile / GOOD7OB_PROFILE, else the name in the answer, e.g. org115-emp41)')
     .option('--api-url <url>', 'API address to redeem at and store in the profile (default: the profile\'s, else this install\'s)')
     .option('--agent-kind <code>', 'Agent kind sent with the redeem and stored as agent.agentKind (default: CLAUDE_CODE)')
@@ -475,7 +500,7 @@ export function registerAgentCommands(program: Command) {
     .action(async (token, opts) => {
       let r: EnrollResult;
       try {
-        r = await enroll({ token, profile: opts.profile, apiUrl: opts.apiUrl, agentKind: opts.agentKind, forward: opts.forward });
+        r = await enroll({ token: await tokenArg(token, opts.tokenStdin), profile: opts.profile, apiUrl: opts.apiUrl, agentKind: opts.agentKind, forward: opts.forward });
       } catch (e) {
         return fail('接入失败', e);
       }
@@ -665,14 +690,20 @@ export function registerAgentCommands(program: Command) {
     .command('status')
     .description('Show the local work slot, the runner registration and the effective agent config')
     .option('--json', 'Output as JSON')
-    .action((opts) => {
+    .action(async (opts) => {
       try {
         const cfg = loadConfig();
         const store = new AgentStateStore();
         const slot = store.read();
         const runner = store.readRunner();
-        if (opts.json) return console.log(JSON.stringify({ slot, runner, config: { ...cfg, forward: { ...cfg.forward, secret: cfg.forward.secret ? '(set)' : undefined } } }, null, 2));
-        const { url, secret, command } = cfg.forward;
+        const vault = new CredentialVault(configService);
+        const cred = await credentialState(vault);
+        const secret = cfg.forward.secret || vault.keychainNames().includes(FORWARD_SECRET);
+        if (opts.json) {
+          const config = { ...cfg, forward: { ...cfg.forward, secret: secret ? '(set)' : undefined } };
+          return console.log(JSON.stringify({ slot, runner, config, ...cred }, null, 2));
+        }
+        const { url, command } = cfg.forward;
         if (activeProfile()) console.log(`配置档: ${activeProfile()}（${dataDir()}）`);
         console.log(`工作槽: ${describeSlot(slot)}`);
         console.log(`Runner: ${describeRunner(runner)}`);
@@ -689,6 +720,8 @@ export function registerAgentCommands(program: Command) {
         console.log(`  forward.url:     ${url || '(not set)'}`);
         console.log(`  forward.secret:  ${secret ? '(set)' : '(not set)'}`);
         console.log(`  forward.command: ${command || '(not set)'}`);
+        const where = cred.credentialStore === 'keychain' ? '钥匙串' : '文件';
+        console.log(`凭据: ${where}${cred.apiKeyHint ? ` ${cred.apiKeyHint}` : ''}，${cred.credentialReadable ? '能读到' : `读不到（${cred.credentialError}）`}`);
       } catch (e) {
         fail('读取 agent 状态失败', e);
       }

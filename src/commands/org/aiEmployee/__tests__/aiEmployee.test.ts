@@ -24,8 +24,9 @@ describe('org ai-employee key', () => {
     expect(r.http.post).toHaveBeenCalledWith('/api/v1/orgs/58/ai-employees/7/key', undefined);
     expect(r.stdout).toContain('已签发 AI 员工 #7 的 Key');
     expect(r.stdout).toContain('只显示这一次');
-    expect(r.stdout).toContain('good7ob config set api-key g7b_sk_abcdef0123456789');
-    expect(r.stdout.split('g7b_sk_abcdef0123456789').length - 1).toBe(2); // once on its own line + once in the hint
+    // arc-0015 §4: the hint no longer puts the key on a command line (shell history); the key shows once
+    expect(r.stdout).toContain('good7ob config set api-key（不带值，按提示粘贴');
+    expect(r.stdout.split('g7b_sk_abcdef0123456789').length - 1).toBe(1);
     expect(r.stdout).toContain('前缀 g7b_sk_abcd');
     expect(r.exitCode).toBeUndefined();
   });
