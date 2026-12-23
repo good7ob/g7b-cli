@@ -1,10 +1,14 @@
 /**
  * `good7ob service install | uninstall | status [--profile <name>]` (g7b #3633, design B4): run `agent listen` of a
  * profile as a background service that starts at login and comes back after a crash, but stays down once the key
- * is rejected (exit 6, design 7.7-5). See spec.ts for the per-OS definitions.
+ * is rejected (exit 6, design 7.7-5) or its credentials cannot be read (exit 7, arc-0015 §5.2). See spec.ts.
  */
 
 import { Command } from 'commander';
+import * as fs from 'fs';
+import { ConfigService } from '../../services/ConfigService';
+import { CredentialVault, KeychainFactory, credentialState } from '../../services/credentials';
+import { terminalIo } from '../setup/index';
 import { profileOption } from '../../services/profile';
 import {
   ServiceStatus,
@@ -15,6 +19,7 @@ import {
   describeStatus,
   install,
   notReady,
+  keychainStep,
   realSys,
   status,
   uninstall,
@@ -37,11 +42,22 @@ function profileOf(flag: string | undefined): string | undefined {
 export interface ServiceCommandDeps {
   sys: () => Sys;
   spec: (profile: string | undefined, sys: Sys) => ServiceSpec;
+  /** A yes / no question on the terminal; `null` = no terminal. */
+  ask?: (question: string) => Promise<string | null>;
+  keychain?: KeychainFactory;
 }
 
 export const defaultServiceDeps: ServiceCommandDeps = {
   sys: realSys,
   spec: (profile, sys) => buildSpec({ profile, os: sys.os }),
+  ask: async (q) => {
+    const io = terminalIo();
+    try {
+      return await io.ask(q);
+    } finally {
+      io.close?.();
+    }
+  },
 };
 
 export function describeInstall(spec: ServiceSpec, sys: Sys, r: ReturnType<typeof install>): string {
@@ -68,10 +84,11 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
 
   service
     .command('install')
-    .description('Write and start the background service; restarts after a crash, stays stopped once the key is rejected (exit 6)')
+    .description('Write and start the background service; restarts after a crash, stays stopped once the key is rejected (exit 6) or cannot be read (exit 7)')
     .option('--profile <name>', 'Profile to run (default: the global --profile / GOOD7OB_PROFILE, else the default data dir)')
     .option('--dry-run', 'Print the files and commands without writing or running anything')
-    .action((opts) => {
+    .option('--yes', 'Move plaintext credentials into the system keychain without asking (the default answer)')
+    .action(async (opts) => {
       try {
         const profile = profileOf(opts.profile);
         const sys = deps.sys();
@@ -79,6 +96,7 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
         const missing = notReady(spec);
         if (missing && !opts.dryRun) throw new Error(missing);
         if (missing) console.error(`! ${missing}`);
+        if (!opts.dryRun) await keychainStep(spec, sys, { yes: !!opts.yes, ask: deps.ask, keychain: deps.keychain });
         console.log(describeInstall(spec, sys, install(spec, sys, { dryRun: !!opts.dryRun })));
       } catch (e) {
         fail('安装后台服务失败', e);
@@ -113,7 +131,7 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
     .option('--profile <name>', 'Profile to inspect (default: the global --profile / GOOD7OB_PROFILE)')
     .option('--lines <n>', 'Log lines to show (default 10)', '10')
     .option('--json', 'Output as JSON')
-    .action((opts) => {
+    .action(async (opts) => {
       let st: ServiceStatus;
       let spec: ServiceSpec;
       let sys: Sys;
@@ -126,6 +144,11 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
       } catch (e) {
         return fail('查询后台服务失败', e);
       }
-      console.log(opts.json ? JSON.stringify(st, null, 2) : describeStatus(st, controlHints(spec, sys.uid)));
+      if (!opts.json) return console.log(describeStatus(st, controlHints(spec, sys.uid)));
+      // arc-0015 §4: credentialStore / credentialReadable / credentialError (no data dir yet: nothing to read)
+      const cred = fs.existsSync(spec.dataDir)
+        ? await credentialState(new CredentialVault(new ConfigService({ profile: spec.profile ?? null, homeDir: spec.home })))
+        : undefined;
+      console.log(JSON.stringify({ ...st, ...cred }, null, 2));
     });
 }

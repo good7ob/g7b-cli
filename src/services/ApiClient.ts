@@ -6,7 +6,8 @@
 import axios, { AxiosInstance, AxiosRequestConfig } from 'axios';
 import * as fs from 'fs';
 import * as path from 'path';
-import configService from './ConfigService';
+import configService, { ConfigService } from './ConfigService';
+import { API_KEY, CredentialVault } from './credentials';
 import { PROFILE_LOCK_ENV } from './profile';
 import { USER_AGENT, upgradeNotice } from './version';
 import { SESSION_HEADER, sessionHeaderValue } from './session';
@@ -49,23 +50,29 @@ export function withInfraOrg<T extends AxiosRequestConfig>(config: T, orgId: num
 
 /**
  * The key every request carries: a profile's own key, else GOOD7OB_API_KEY, else the stored key ('' = none).
- * In a Runner child (GOOD7OB_PROFILE_LOCK) the key `agent listen` handed down in GOOD7OB_MCP_KEY comes first.
+ * In a Runner child (GOOD7OB_PROFILE_LOCK) the key `agent listen` handed down in GOOD7OB_MCP_KEY comes first, so
+ * neither the agent's commands nor the hooks read the keychain (arc-0015 §5.3). The stored key comes through the
+ * credential store (keychain or file, credentials.ts), read only when needed: GOOD7OB_API_KEY alone never touches it.
  * Shared with the task-sync hooks, which use their own HTTP port (commands/agent/hook/hookHttp.ts).
  */
-export function resolveApiKey(
-  cfg: { profileName(): string | undefined; get(k: string): any } = configService,
-  env: NodeJS.ProcessEnv = process.env
-): string {
+export async function resolveApiKey(
+  cfg: ConfigService = configService,
+  env: NodeJS.ProcessEnv = process.env,
+  o: { timeoutMs?: number; stored?: () => Promise<string | undefined> } = {}
+): Promise<string> {
   // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — arc-0015 1.0.2 §5.3, with or without a profile
   if (env[PROFILE_LOCK_ENV]?.trim() && env.GOOD7OB_MCP_KEY) return env.GOOD7OB_MCP_KEY;
-  const profileKey = cfg.profileName() ? cfg.get('apiKey') : '';
-  return profileKey || env.GOOD7OB_API_KEY || cfg.get('apiKey') || '';
+  const read = o.stored ?? (() => new CredentialVault(cfg, { env, timeoutMs: o.timeoutMs }).get(API_KEY));
+  const stored = async () => (await read()) ?? '';
+  if (cfg.profileName()) return (await stored()) || env.GOOD7OB_API_KEY || '';
+  return env.GOOD7OB_API_KEY || (await stored());
 }
 
 export class ApiClient {
   private instance: AxiosInstance;
   private baseURL: string;
-  private apiKey: string;
+  /** Resolved on the first request (the keychain is async), see resolveApiKey. */
+  private apiKey: Promise<string> | undefined;
   private infraOrgId: number | undefined;
   /** See explainsSeatErrors. */
   private seatErrorsExplained = false;
@@ -75,7 +82,6 @@ export class ApiClient {
     // GOOD7OB_API_KEY still overrides the key (CI, one-off admin tokens) — except over a profile's own key: a profile
     // is an explicit identity, and its agent's children inherit the shell's GOOD7OB_API_KEY too (g7b #3632).
     this.baseURL = configService.get('apiUrl');
-    this.apiKey = resolveApiKey();
 
     this.instance = axios.create({
       baseURL: this.baseURL,
@@ -93,9 +99,10 @@ export class ApiClient {
     });
 
     // Add request interceptor for authentication
-    this.instance.interceptors.request.use((config) => {
-      if (this.apiKey && config.headers) {
-        config.headers['Authorization'] = `Bearer ${this.apiKey}`;
+    this.instance.interceptors.request.use(async (config) => {
+      const apiKey = await (this.apiKey ??= resolveApiKey());
+      if (apiKey && config.headers) {
+        config.headers['Authorization'] = `Bearer ${apiKey}`;
       }
       // task #2761: the backend uses this as the default session id of agent start/end; every other endpoint ignores it
       const session = sessionHeaderValue();
@@ -325,7 +332,7 @@ export class ApiClient {
    * Set API Key
    */
   setApiKey(apiKey: string): void {
-    this.apiKey = apiKey;
+    this.apiKey = Promise.resolve(apiKey);
   }
 
   /**

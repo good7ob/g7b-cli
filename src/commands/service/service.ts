@@ -8,11 +8,15 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { currentFlavor, dataDir } from '../../services/flavor';
-import { RUNNER_LOG, readEnvFile } from '../../services/profile';
+import { ConfigService } from '../../services/ConfigService';
+import { CredentialVault, KeychainFactory, REPAIR_HINT, autoStore, forcedStore, nativeKeychain, recordHasApiKey } from '../../services/credentials';
+import { RUNNER_LOG } from '../../services/profile';
 import { onPath } from '../agent/enroll';
 import { ListenStatus, readListenStatus, updateListenStatus } from '../agent/listenStatus';
-import { KEY_INVALID_MESSAGE } from '../agent/runner';
+import { CREDENTIAL_UNREADABLE_MESSAGE, KEY_INVALID_MESSAGE } from '../agent/runner';
 import {
+  CREDENTIAL_UNREADABLE_EXIT,
+  KEY_INVALID_EXIT,
   ServiceOs,
   ServiceSpec,
   launchdPlist,
@@ -35,17 +39,19 @@ export interface RunResult {
   stderr: string;
 }
 
+const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 export interface Sys {
   os: ServiceOs;
   uid: number;
-  run(cmd: string, args: string[]): RunResult;
+  run(cmd: string, args: string[], env?: NodeJS.ProcessEnv): RunResult;
 }
 
 export const realSys = (): Sys => ({
   os: toServiceOs(process.platform),
   uid: typeof process.getuid === 'function' ? process.getuid() : 0,
-  run(cmd, args) {
-    const r = spawnSync(cmd, args, { encoding: 'utf-8', timeout: 30_000 });
+  run(cmd, args, env) {
+    const r = spawnSync(cmd, args, { encoding: 'utf-8', timeout: 30_000, ...(env ? { env } : {}) });
     return { code: r.status ?? (r.error ? 127 : 1), stdout: r.stdout ?? '', stderr: r.stderr ?? (r.error ? r.error.message : '') };
   },
 });
@@ -214,7 +220,7 @@ export function readConfigFile(dir: string): Record<string, any> {
 export function notReady(s: ServiceSpec): string | undefined {
   const cfg = readConfigFile(s.dataDir);
   const hint = s.profile ? `good7ob setup <令牌> --profile ${s.profile}` : 'good7ob setup <令牌>';
-  if (!cfg.apiKey) return `${s.dataDir} 里还没有 Key，先运行 ${hint}`;
+  if (!recordHasApiKey(cfg)) return `${s.dataDir} 里还没有 Key，先运行 ${hint}`;
   const fwd = cfg.agent?.forward ?? {};
   if (!fwd.url && !fwd.command) return `还没有配置转发命令，先运行 ${hint}`;
   return undefined;
@@ -234,8 +240,8 @@ export function install(s: ServiceSpec, sys: Sys, o: { dryRun?: boolean } = {}):
     fs.writeFileSync(f.path, f.content, { encoding: 'utf-8', mode: f.mode });
     fs.chmodSync(f.path, f.mode);
   }
-  // a reinstall after re-enrolling starts clean: no stale "key rejected" from the old key
-  updateListenStatus(s.dataDir, { keyInvalidAt: undefined });
+  // a reinstall after re-enrolling (or `credentials repair`) starts clean: no stale "key rejected" / "unreadable"
+  updateListenStatus(s.dataDir, { keyInvalidAt: undefined, credentialErrorAt: undefined, credentialError: undefined });
   runAll(sys, plan.commands);
   return { plan, dryRun: false };
 }
@@ -271,6 +277,8 @@ export interface ServiceStatus {
   dataDir: string;
   listen: ListenStatus;
   keyInvalid: boolean;
+  /** listen exited 7: the key is in the keychain but could not be read (arc-0015 §5.2). */
+  credentialUnreadable: boolean;
   logFile: string;
   logTail: string[];
 }
@@ -355,7 +363,8 @@ export function status(s: ServiceSpec, sys: Sys, o: { lines?: number } = {}): Se
     profile: s.profile,
     dataDir: s.dataDir,
     listen,
-    keyInvalid: !!listen.keyInvalidAt || (state.lastExitCode === 6 && !state.running),
+    keyInvalid: !!listen.keyInvalidAt || (state.lastExitCode === KEY_INVALID_EXIT && !state.running),
+    credentialUnreadable: !!listen.credentialErrorAt || (state.lastExitCode === CREDENTIAL_UNREADABLE_EXIT && !state.running),
     logFile,
     logTail,
   };
@@ -386,6 +395,11 @@ export function describeStatus(st: ServiceStatus, hints: ReturnType<typeof contr
   } else {
     lines.push('  最近心跳: 还没有');
   }
+  if (st.credentialUnreadable) {
+    const p = st.profile ? ` --profile ${st.profile}` : '';
+    const why = st.listen.credentialError ? `（${st.listen.credentialError}）` : '';
+    lines.push(`  ! ${CREDENTIAL_UNREADABLE_MESSAGE}${why}：运行 good7ob${p} credentials repair，再运行 good7ob service install${p}`);
+  }
   if (st.keyInvalid) {
     lines.push(`  ! ${KEY_INVALID_MESSAGE}${st.listen.keyInvalidAt ? `（${st.listen.keyInvalidAt}）` : ''}：在网页上生成新令牌后运行 good7ob setup <新令牌>${st.profile ? ` --profile ${st.profile}` : ''}`);
   }
@@ -400,7 +414,72 @@ export function describeStatus(st: ServiceStatus, hints: ReturnType<typeof contr
   return lines.join('\n');
 }
 
-/** The env the service hands the forward command: its own env plus the profile's env file (as listen does). */
-export function serviceRunEnv(s: ServiceSpec): Record<string, string> {
-  return { ...s.env, ...(s.profile ? readEnvFile(s.dataDir) : {}) };
+/**
+ * arc-0015 §5.2: whether `agent status` run with the service's own environment (HOME, PATH, GOOD7OB_PROFILE, LANG,
+ * nothing else) reads the key, before the service depends on it.
+ */
+export function serviceReadsKey(s: ServiceSpec, sys: Sys): { ok: boolean; why?: string } {
+  const r = sys.run(s.nodePath, [s.cliEntry, ...(s.profile ? ['--profile', s.profile] : []), 'agent', 'status', '--json'], s.env);
+  try {
+    const j = JSON.parse(r.stdout);
+    return j.credentialReadable ? { ok: true } : { ok: false, why: String(j.credentialError ?? '读不到') };
+  } catch {
+    return { ok: false, why: (r.stderr || r.stdout).trim().slice(0, 300) || `退出码 ${r.code}` };
+  }
+}
+
+/**
+ * arc-0015 §3 / §5.2, before the service starts: a data dir still in plaintext is offered the keychain (default
+ * yes); then, with the keychain, the service's own environment must read the key. A fresh move that the service
+ * cannot read goes back to the file; an older keychain store that it cannot read stops the install.
+ */
+export async function keychainStep(
+  spec: ServiceSpec,
+  sys: Sys,
+  o: {
+    yes?: boolean;
+    /** A yes / no question on the terminal; `null` = no terminal (then nothing is moved). */
+    ask?: (question: string) => Promise<string | null>;
+    keychain?: KeychainFactory;
+    env?: NodeJS.ProcessEnv;
+    log?: (m: string) => void;
+    warn?: (m: string) => void;
+  } = {}
+): Promise<void> {
+  const env = o.env ?? process.env;
+  const keychain = o.keychain ?? nativeKeychain;
+  const log = o.log ?? ((m: string) => console.log(m));
+  const warn = o.warn ?? ((m: string) => console.error(m));
+  const v = new CredentialVault(new ConfigService({ profile: spec.profile ?? null, homeDir: spec.home }), { keychain, env });
+  let moved: string[] = [];
+  const offer = !v.cfg.get('credentials') && v.hasPlaintext() && !forcedStore(env) && (await autoStore(keychain, env)) === 'keychain';
+  if (offer) {
+    const answer = o.yes ? 'y' : (await o.ask?.('凭据还是明文，改存系统钥匙串？[Y/n] ')) ?? null;
+    if (answer !== null && !/^n/i.test(answer.trim())) {
+      try {
+        moved = await v.migrate('keychain');
+        log(`✓ 已改存系统钥匙串: ${moved.join(', ')}`);
+      } catch (e) {
+        warn(`! 没有改存钥匙串，仍用文件: ${msgOf(e)}`);
+      }
+    }
+  }
+  if (v.store() !== 'keychain') return;
+  const r = serviceReadsKey(spec, sys);
+  if (r.ok) return log('✓ 后台服务环境下能读到钥匙串里的 Key');
+  if (moved.length) {
+    await v.migrate('file');
+    warn(`! 后台服务环境下读不到钥匙串里的 Key（${r.why}），已改回文件`);
+    return;
+  }
+  throw new Error(
+    `后台服务环境下读不到钥匙串里的 Key（${r.why}）：${REPAIR_HINT}；只用 SSH 登录、没有图形登录的机器可以运行 good7ob credentials migrate${spec.profile ? ` --profile ${spec.profile}` : ''} --to file`
+  );
+}
+
+/** The env the service hands the forward command: its own env plus the profile's model keys (as listen does). */
+export async function serviceRunEnv(s: ServiceSpec): Promise<Record<string, string>> {
+  if (!s.profile) return { ...s.env };
+  const vault = new CredentialVault(new ConfigService({ profile: s.profile, homeDir: s.home }));
+  return { ...s.env, ...(await vault.readAll()).env };
 }

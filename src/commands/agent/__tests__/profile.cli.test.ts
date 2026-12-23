@@ -3,7 +3,7 @@ import axios from 'axios';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { EXIT_KEY_INVALID, registerAgentCommands } from '../index';
+import { EXIT_CREDENTIAL_UNREADABLE, EXIT_KEY_INVALID, registerAgentCommands } from '../index';
 import { bizError, httpError, ok, runCli } from '../../../utils/__tests__/cliHarness';
 import configService from '../../../services/ConfigService';
 import { ConfigService } from '../../../services/ConfigService';
@@ -15,6 +15,8 @@ import { runRound } from '../round';
 import { KEY_INVALID_MESSAGE } from '../runner';
 import { CLAUDE_MISSING, DEFAULT_PROMPT, INVALID_TOKEN, REDEEM_PATH, describeEnroll, enroll } from '../enroll';
 import { forwardCommand, validateCommandTemplate } from '../forward';
+import { STORE_ENV } from '../../../services/credentials';
+import { AsyncEntry, fakeEntries } from '../../../__tests__/fakeKeyring';
 
 // Same isolation as agent.cli.test.ts: os.homedir() is mocked so nothing touches the real ~/.good7ob*.
 vi.mock('os', async () => {
@@ -126,6 +128,8 @@ describe('two profiles on one machine run agent listen side by side', () => {
 describe('agent listen with a profile', () => {
   beforeEach(() => {
     vi.spyOn(configService, 'saveConfig').mockImplementation(() => undefined);
+    // in the CLI the shared config is built after --profile is applied, so its directory is the profile's
+    vi.spyOn(configService, 'directory').mockImplementation(() => dataDir());
   });
   afterEach(() => configService.set('agent', undefined));
 
@@ -212,6 +216,55 @@ describe('agent listen with a profile', () => {
     } finally {
       configService.set('apiKey', '');
     }
+  });
+
+  describe('credentials in the system keychain (arc-0015)', () => {
+    const seed = (names: string[]) => {
+      process.env[STORE_ENV] = 'keychain';
+      configService.set('credentials', { store: 'keychain', apiKeyHint: '…6789', names });
+    };
+    afterEach(() => {
+      process.env[STORE_ENV] = 'file';
+      configService.set('credentials', undefined);
+      fakeEntries.clear();
+    });
+    const listenOnce = () =>
+      runCli(registerAgentCommands, ['agent', 'listen', '--once'], (m, url) => {
+        if (m === 'post' && url === '/api/v1/me/runners') return ok({ id: 5 });
+        if (m === 'post' && url === '/api/v1/me/heartbeat') return ok({});
+        if (m === 'get') return ok([{ id: 9 }]);
+        return ok({ id: 9, status: 'in_progress' });
+      });
+
+    it('reads the key and the model keys from the keychain once and hands them to the forward command', async () => {
+      process.env[PROFILE_ENV] = 'kc1';
+      seed(['api-key', 'env/ANTHROPIC_API_KEY']);
+      const scope = configService.credentialScope();
+      await new AsyncEntry('good7ob-cli', `${scope}/api-key`).setPassword(EMPLOYEE_KEY);
+      await new AsyncEntry('good7ob-cli', `${scope}/env/ANTHROPIC_API_KEY`).setPassword(MODEL_KEY);
+      const out = path.join(tmpHome, 'kc-env.txt');
+      configService.set('agent', { forward: { command: `printf '%s|%s' "$GOOD7OB_MCP_KEY" "$ANTHROPIC_API_KEY" > '${out}'` } });
+      const r = await listenOnce();
+      expect(r.exitCode).toBeUndefined();
+      expect(fs.readFileSync(out, 'utf-8')).toBe(`${EMPLOYEE_KEY}|${MODEL_KEY}`);
+      expect(r.stdout + r.stderr).not.toContain(EMPLOYEE_KEY);
+      expect(fs.existsSync(path.join(profileRoot('kc1'), 'env'))).toBe(false);
+    });
+
+    it('an entry it cannot read: exit 7 before any request, the reason in listen-status.json for service status', async () => {
+      process.env[PROFILE_ENV] = 'kc2';
+      seed(['api-key']); // recorded, but not in the keychain
+      configService.set('agent', { forward: { command: 'true' } });
+      const r = await listenOnce();
+      expect(r.exitCode).toBe(EXIT_CREDENTIAL_UNREADABLE);
+      expect(r.stderr).toContain('Runner 读不到钥匙串里的 Key');
+      expect(r.stderr).toContain('credentials repair');
+      expect(r.http.post).not.toHaveBeenCalled();
+      const st = readListenStatus(profileRoot('kc2'));
+      expect(st.credentialErrorAt).toBeTruthy();
+      expect(st.credentialError).toContain('找不到');
+      expect(fs.readFileSync(path.join(profileRoot('kc2'), 'runner.log'), 'utf-8')).toContain('读不到钥匙串里的 Key');
+    });
   });
 
   const unauthorized = httpError(401, { code: 401, msg: '未授权' });
