@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { Readable } from 'stream';
 import { ConfigService } from '../../../services/ConfigService';
 import { PROFILE_ENV, readEnvFile, writeEnvFile } from '../../../services/profile';
 import { EnrollOptions, RedeemHttp, defaultForwardCommand, enroll, forwardCommandFor, tokenFingerprint } from '../../agent/enroll';
@@ -519,6 +520,23 @@ describe('good7ob setup (command)', () => {
     expect(h.out.join('\n')).toContain('✓ 已上线');
     expect(new ConfigService({ profile: 'mine', homeDir: home }).get('agent').agentKind).toBe('GEMINI_CLI');
     expect(h.calls.some((c) => c.cmd === 'npx')).toBe(false);
+  });
+
+  it('--token-stdin reads the token from stdin (not the arguments) and enrolls with it', async () => {
+    const seen: string[] = [];
+    const h = harness({ http: async (_url, body) => (seen.push(body.token), answer()) });
+    const stdin = Object.getOwnPropertyDescriptor(process, 'stdin')!;
+    Object.defineProperty(process, 'stdin', { configurable: true, value: Readable.from([`${TOKEN}\n`]) });
+    let r;
+    try {
+      r = await runCli((p) => registerSetupCommands(p, () => h), ['setup', '--token-stdin', '--api-url', 'http://127.0.0.1:9', '--yes', '--no-mcp', '--no-service', '--no-hooks']);
+    } finally {
+      Object.defineProperty(process, 'stdin', stdin);
+    }
+    expect(r.exitCode).toBeUndefined();
+    expect(seen).toEqual([TOKEN]);
+    expect(new ConfigService({ profile: 'org115-emp41', homeDir: home }).get('enrollment').tokenSha256).toBe(tokenFingerprint(TOKEN));
+    expect([...h.out, ...h.err, r.stdout, r.stderr].join('\n')).not.toContain(TOKEN);
   });
 
   it('--no-hooks 传给向导', async () => {
