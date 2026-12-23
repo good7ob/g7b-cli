@@ -168,6 +168,28 @@ describe('agent listen with a profile', () => {
     }
   );
 
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — review N1 of #161
+  it('without a profile the forward command gets listen\'s own key as GOOD7OB_MCP_KEY, not one inherited from the shell', async () => {
+    const out = path.join(tmpHome, 'mcp-default.txt');
+    process.env.GOOD7OB_MCP_KEY = 'g7k_INHERITED_FROM_THE_SHELL';
+    configService.set('apiKey', EMPLOYEE_KEY);
+    configService.set('agent', { forward: { command: `printf '%s' "$GOOD7OB_MCP_KEY" > '${out}'` } });
+    try {
+      const r = await runCli(registerAgentCommands, ['agent', 'listen', '--once'], (m, url) => {
+        if (m === 'post' && url === '/api/v1/me/runners') return ok({ id: 5 });
+        if (m === 'post' && url === '/api/v1/me/heartbeat') return ok({});
+        if (m === 'get') return ok([{ id: 9 }]);
+        return ok({ id: 9, status: 'in_progress' });
+      });
+      expect(r.exitCode).toBeUndefined();
+      expect(fs.readFileSync(out, 'utf-8')).toBe(EMPLOYEE_KEY);
+      expect(r.stdout + r.stderr).not.toContain(EMPLOYEE_KEY);
+    } finally {
+      delete process.env.GOOD7OB_MCP_KEY;
+      configService.set('apiKey', '');
+    }
+  });
+
   it('gives the forward command GOOD7OB_MCP_KEY (the MCP entry refers to it) and records the heartbeat for setup / service status', async () => {
     process.env[PROFILE_ENV] = 'mcp1';
     const out = path.join(tmpHome, 'mcp-env.txt');

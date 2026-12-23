@@ -227,6 +227,29 @@ describe('step 2: enrollment', () => {
     expect(findEnrolledProfile(home, TOKEN, 'other')).toBeUndefined();
   });
 
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — review M1 of #161
+  it('in a Runner child (GOOD7OB_PROFILE_LOCK) a token another profile used never reuses that profile', async () => {
+    const dir = profileDir('x1');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ apiKey: 'k', enrollment: { tokenSha256: tokenFingerprint(TOKEN) } }));
+    const locked = async (lock: string, profile?: string) => {
+      let redeems = 0;
+      const h = harness({ http: async () => (redeems++, answer()) });
+      h.env = { PATH: '/bin', GOOD7OB_PROFILE_LOCK: lock, ...(profile ? { GOOD7OB_PROFILE: profile } : {}) };
+      const e = await ensureEnrollment(h, opts(), 'claude');
+      return { e, redeems };
+    };
+    // lock - (a listen on the default data dir): no profile is reused, the token goes to the backend again
+    const none = await locked('-');
+    expect(none.e.profile).not.toBe('x1');
+    expect(none.redeems).toBe(1);
+    // locked to another profile: x1 is not reused either
+    const other = await locked('org115-emp41', 'org115-emp41');
+    expect(other.e.profile).not.toBe('x1');
+    // locked to x1 itself: reusing it is fine
+    expect(await locked('x1', 'x1')).toMatchObject({ e: { profile: 'x1', reused: true }, redeems: 0 });
+  });
+
   it('sends the tool\'s agentKind; gemini gets no Claude default from enroll', async () => {
     const bodies: any[] = [];
     const h = harness({ http: async (_u, b) => (bodies.push(b), answer()) });

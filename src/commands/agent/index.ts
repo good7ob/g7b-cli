@@ -10,7 +10,7 @@ import { Command } from 'commander';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import apiClient from '../../services/ApiClient';
+import apiClient, { resolveApiKey } from '../../services/ApiClient';
 import configService from '../../services/ConfigService';
 import { dataDir, runnerLogFile } from '../../services/flavor';
 import { PROFILE_LOCK_ENV, activeProfile, profileLockValue, readEnvFile } from '../../services/profile';
@@ -293,9 +293,10 @@ export function registerAgentCommands(program: Command) {
       const profile = activeProfile();
       let childEnv: Record<string, string>;
       try {
-        const profileKey = profile ? String(configService.get('apiKey') ?? '') : '';
-        const profileEnv = profile ? { ...readEnvFile(dataDir()), ...(profileKey ? { GOOD7OB_MCP_KEY: profileKey } : {}) } : {};
-        childEnv = { ...profileEnv, [PROFILE_LOCK_ENV]: profileLockValue(profile) };
+        // review N1 of #161: without a profile too, the child gets listen's own key, not a GOOD7OB_MCP_KEY the shell had
+        const ownKey = profile ? String(configService.get('apiKey') ?? '') : resolveApiKey();
+        const profileEnv = profile ? readEnvFile(dataDir()) : {};
+        childEnv = { ...profileEnv, ...(ownKey ? { GOOD7OB_MCP_KEY: ownKey } : {}), [PROFILE_LOCK_ENV]: profileLockValue(profile) };
       } catch (e) {
         fail('读取配置档 env 文件失败', e);
       }

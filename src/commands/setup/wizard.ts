@@ -21,7 +21,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { ConfigService } from '../../services/ConfigService';
-import { PROFILES_DIR, normalizeProfile, profileDir, profileOption, readEnvFile, writeEnvFile } from '../../services/profile';
+import { PROFILES_DIR, PROFILE_LOCK_ENV, normalizeProfile, profileDir, profileOption, readEnvFile, writeEnvFile } from '../../services/profile';
 import {
   AGENT_KIND_OF,
   AI_TOOLS,
@@ -238,7 +238,9 @@ export async function ensureEnrollment(d: SetupDeps, o: SetupOptions, tool: AiTo
   const token = validateToken(o.token);
   // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
   const explicit = profileOption(o.profile, d.env);
-  const existing = findEnrolledProfile(d.home, token, explicit);
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — review M1 of #161: in a Runner child only the locked
+  // profile may be reused (lock `-`: none), never one found by the token's fingerprint
+  const existing = explicit || !d.env[PROFILE_LOCK_ENV]?.trim() ? findEnrolledProfile(d.home, token, explicit) : undefined;
   if (existing) {
     d.io.log(`✓ 复用已接入的配置档 ${existing.profile}（这个令牌已经兑换过，不再重复兑换）`);
     return existing;
