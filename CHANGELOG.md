@@ -3,6 +3,87 @@
 Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is pushed; the tarball is
 `good7ob-cli.tgz` on the GitHub release (see [README](README.md#install)). The version lives in `package.json`.
 
+## 0.5.1
+
+**Downgrading** to 0.5.0 or older: run `good7ob credentials migrate --to file` (with `--profile <name>` for each
+profile) first. Older versions do not read the keychain and would find no key.
+
+### Credentials in the system keychain (#162, #163, #165, #166; arc-0015)
+- The key, the webhook secret (`agent.forward.secret`) and a profile's model keys now live in the system keychain
+  (macOS Keychain, Windows Credential Manager, Linux Secret Service; service `good7ob-cli`, one entry per credential,
+  account `<scope>/<name>`). `config.json` keeps only `credentials: { store, apiKeyHint, names }`. The 0600 files
+  are the fallback: data dirs from before, CI, containers, and machines without a working keychain.
+  `GOOD7OB_API_KEY` alone never touches the keychain. `GOOD7OB_CREDENTIAL_STORE=keychain|file` forces a store.
+- Nothing moves by itself: existing data dirs keep their files, and an interactive terminal says at most once a day
+  how to move them. New `credentials status`, `credentials migrate [--profile <n> | --all] [--to keychain|file]
+  [--dry-run]` (each entry written and read back before the plaintext goes; a failure leaves that data dir as it was)
+  and `credentials repair [--profile <n>]` (in a terminal: re-writes the entries with the node running now, e.g. after
+  a node upgrade made macOS ask for permission on every read).
+- `config set api-key` without a value reads the key without echo, or from stdin (the old form with the value still
+  works but leaves it in the shell history). `config get / list` show only the last 4 characters and where the key is
+  stored. `config clear-credentials` / `config reset` also delete the keychain entries. `setup` and `agent enroll` take
+  `--token-stdin`.
+- `agent listen` reads its credentials once at start, within 10 s. If it cannot, it sends no request, records the error
+  in `listen-status.json` and exits **7**. The service does not restart on 7 (launchd, systemd
+  `RestartPreventExitStatus=6 7`, Windows). `service status` then says to run `credentials repair` and
+  `service install`. `agent status --json` / `service status --json` carry `credentialStore`, `credentialReadable`
+  and `credentialError`.
+- `service install` (new `--yes`) and `setup` offer to move a data dir still in plaintext into the keychain, then check
+  that the service's own environment can read the key. A fresh move it cannot read goes back to the files.
+  `service install` now waits up to 60 s for the first heartbeat. It exits 1 and keeps the service when there is no
+  heartbeat, the key is refused (6) or the credentials cannot be read (7).
+- `credentials repair` does not lose a key. It reads everything first. A delete that fails leaves that entry in the
+  keychain untouched, with nothing written in plaintext. If an entry did leave the keychain, every credential it read
+  goes back to the 0600 files and the data dir switches to the file. That covers a delete followed by a failed
+  write, or a delete that timed out (60 s) and whose permission prompt was answered later while repair was still
+  running. With an entry still not fixed, the last line says to run `repair` again, not `service install`.
+
+### Runner children locked to their profile (#161, security)
+- `agent listen` sets `GOOD7OB_PROFILE_LOCK` for the forwarded command. Inside it, a `--profile` or `GOOD7OB_PROFILE`
+  naming another profile exits 1 without a request. With neither, the locked profile is used. A locked child uses
+  `GOOD7OB_MCP_KEY`, and `setup` there reuses only the locked profile. A process that clears the variable itself is
+  not stopped (see README, known limits).
+
+### Agent pause / resume (#164, #167; desktop DF-36)
+- `agent pause [--reason <text>]` / `agent resume`: local only (no request, no credential read, so no keychain
+  prompt). While paused, `listen` still frees a finished slot and releases a timed-out task but claims nothing. A
+  running task keeps its leases. `agent next` (manual claim) is not affected. `agent status --json` and
+  `service status --json` carry `paused: {pausedAt, reason?} | null`.
+- Every runner heartbeat while paused carries `paused: true` and `pauseReason`. **The platform shows the runner as
+  paused only with a backend that supports pausing (backend #1878):** it answers `paused: true`, leases nothing to
+  the runner, hands its unclaimed assignments back and keeps it online. **An older backend falls back to taking the
+  runner offline once the slot is idle:** listen sends `DELETE /api/v1/me/heartbeat?runnerId=…` once, then only the
+  plain employee heartbeat, and the platform shows the runner offline. `resume` brings it back online with the next
+  heartbeat.
+
+### Task status sync hooks (#153, #154; prd-0192)
+- `agent hooks install | uninstall | status`: Claude Code session hooks, the task-sync skill, a Codex `AGENTS.md`
+  block, the repository's project mapping and a git `pre-push` (`--no-git` skips it; `--git-template` for future
+  clones, off by default). Uninstall removes only what install added and restores the rest byte for byte. `setup`
+  installs the hooks by default (`--no-hooks` skips).
+- `agent hook session-start | prompt | session-end` find the task (`GOOD7OB_TASK_ID`, then the prompt, then the branch
+  name) and start, renew and end it on the platform. They only signal in linked repositories
+  (`git config --local good7ob.projectId`) or with `GOOD7OB_TASK_ID`, and always exit 0 within 3 s.
+  `agent hook git-pre-push` reports the not yet pushed commits whose title has `g7b #`, and never blocks a push.
+- `agent start / end` accept display numbers. `agent end --done / --blocked` reports the slot's run step. Runner
+  claims carry a session id, renewed every 20 minutes while the forwarded process runs.
+- Needs a backend with the task-sync endpoints; against an older one the hooks stay silent and `agent start / end`
+  work as before.
+
+### PRD review and approvals (#156, #158, #159)
+- Submitting a PRD for review no longer runs the AI analysis by default: `prd request-approval` and
+  `prd proposal submit` charge nothing unless `--analyze-first` is given. The result line says what the backend
+  actually did: an older backend that still judges on submit is reported as having charged.
+- `prd analyze` skips a version that already has a valid judgment. New `prd supplement-analyze <approval-id>` adds
+  the analysis to a review in progress (asks before charging; `--yes`, `--dry-run`).
+- A reused judgment of the same version says 「已有本版本的 AI 分析，没有重复扣费」 instead of 「已扣 Credits」.
+- `approval approve --ack-blockers <gate report id>` approves despite blockers. Without it, the blockers are listed
+  with the command to use. A judgment made stale by a later delivery-level change is shown as such.
+
+### Competitor analysis (#157)
+- Permission errors (2000) tell reads from writes: reading needs 「任务与项目读取」 on an AI employee key, writing
+  needs the competitor module enabled.
+
 ## 0.5.0
 
 ### Task progress (`pm task`) (#150)
