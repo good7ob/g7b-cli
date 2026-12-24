@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfigService } from '../ConfigService';
 import {
   API_KEY,
@@ -28,12 +28,18 @@ const PROD = { name: 'prod', apiUrl: PROD_API_URL };
 const KEY = 'g7k_TEST_EMPLOYEE_KEY_000000abcd';
 const MODEL = 'sk-ant-TEST-MODEL-KEY-0000';
 
-/** An in-memory keychain; `failSet` throws on the n-th non-probe set (1-based); `works: false` = module missing. */
-function memoryKeychain(o: { failSet?: number; works?: boolean } = {}) {
+/**
+ * An in-memory keychain; `failSet` throws on the n-th non-probe set (1-based); `works: false` = module missing;
+ * `readsBack` changes what a non-probe entry reads back as.
+ */
+function memoryKeychain(o: { failSet?: number; works?: boolean; readsBack?: (v: string) => string } = {}) {
   const entries = new Map<string, string>();
   let sets = 0;
   const kc: Keychain = {
-    get: async (a) => entries.get(a) ?? null,
+    get: async (a) => {
+      const v = entries.get(a);
+      return v === undefined ? null : o.readsBack && !a.startsWith('probe/') ? o.readsBack(v) : v;
+    },
     set: async (a, v) => {
       if (!a.startsWith('probe/')) sets += 1;
       if (o.failSet && sets === o.failSet && !a.startsWith('probe/')) throw new CredentialError('写入失败（测试）');
@@ -54,7 +60,10 @@ const NO_FORCE = { [STORE_ENV]: '' };
 beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'g7b-cred-'));
 });
-afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
+afterEach(() => {
+  fs.rmSync(home, { recursive: true, force: true });
+  vi.restoreAllMocks();
+});
 
 describe('choosing the store (arc-0015 §2.3)', () => {
   it('auto: the keychain when the probe works; the file in CI, in a container, without the module or a working probe', async () => {
@@ -202,6 +211,41 @@ describe('credentials migrate (arc-0015 §3)', () => {
     expect(kc.entries.size).toBe(0);
     expect(fs.readFileSync(path.join(dirOf(), 'config.json'), 'utf-8')).toBe(before);
     expect(fs.readFileSync(path.join(dirOf(), 'env'), 'utf-8')).toBe(`ANTHROPIC_API_KEY=${MODEL}\n`);
+  });
+
+  it('an entry that reads back different is a failure: what was written is deleted, the data dir as it was', async () => {
+    const kc = memoryKeychain({ readsBack: (v) => `${v}-changed` });
+    const v = new CredentialVault(legacy(), { env: NO_FORCE, keychain: kc.factory });
+    const before = fs.readFileSync(path.join(dirOf(), 'config.json'), 'utf-8');
+    await expect(v.migrate('keychain')).rejects.toThrow('读回不一致');
+    expect(kc.entries.size).toBe(0);
+    expect(fs.readFileSync(path.join(dirOf(), 'config.json'), 'utf-8')).toBe(before);
+    expect(fs.readFileSync(path.join(dirOf(), 'env'), 'utf-8')).toBe(`ANTHROPIC_API_KEY=${MODEL}\n`);
+  });
+
+  it('config.json not written after the copy (saveConfig only warns): the copies are deleted, the plaintext stays', async () => {
+    const kc = memoryKeychain();
+    const cfg = legacy();
+    const v = new CredentialVault(cfg, { env: NO_FORCE, keychain: kc.factory });
+    vi.spyOn(cfg, 'saveConfig').mockImplementation(() => undefined);
+    await expect(v.migrate('keychain')).rejects.toThrow('config.json 没写进去');
+    expect(kc.entries.size).toBe(0);
+    expect(onDisk()).toMatchObject({ apiKey: KEY, agent: { forward: { secret: 'whsec_TEST' } } });
+    expect(onDisk().credentials).toBeUndefined();
+    expect(fs.readFileSync(path.join(dirOf(), 'env'), 'utf-8')).toBe(`ANTHROPIC_API_KEY=${MODEL}\n`);
+  });
+
+  it('keychain → file: config.json not written (read back differs): every keychain entry stays, still recorded as keychain', async () => {
+    const kc = memoryKeychain();
+    const cfg = legacy();
+    const v = new CredentialVault(cfg, { env: NO_FORCE, keychain: kc.factory });
+    await v.migrate('keychain');
+    const entries = new Map(kc.entries);
+    vi.spyOn(cfg, 'saveConfig').mockImplementation(() => undefined);
+    await expect(v.migrate('file')).rejects.toThrow('读回不一致，钥匙串里的条目保留');
+    expect(kc.entries).toEqual(entries); // the file is written and checked before any entry is deleted
+    expect(onDisk().credentials.store).toBe('keychain');
+    expect(onDisk().apiKey).toBeUndefined();
   });
 
   it('no keychain: refused, nothing changed', async () => {

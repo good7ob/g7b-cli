@@ -9,6 +9,7 @@ import * as fs from 'fs';
 import { ConfigService } from '../../services/ConfigService';
 import { CredentialVault, KeychainFactory, credentialState } from '../../services/credentials';
 import { terminalIo } from '../setup/index';
+import { HEARTBEAT_TIMEOUT_MS, heartbeatProblem, waitForHeartbeat } from '../setup/wizard';
 import { profileOption } from '../../services/profile';
 import {
   ServiceStatus,
@@ -45,6 +46,9 @@ export interface ServiceCommandDeps {
   /** A yes / no question on the terminal; `null` = no terminal. */
   ask?: (question: string) => Promise<string | null>;
   keychain?: KeychainFactory;
+  /** Clock and wait while install waits for the first heartbeat (tests); default the real ones. */
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export const defaultServiceDeps: ServiceCommandDeps = {
@@ -77,6 +81,21 @@ export function describeInstall(spec: ServiceSpec, sys: Sys, r: ReturnType<typeo
   return lines.join('\n');
 }
 
+/**
+ * arc-0015 §5.2: 已上线 only after the first heartbeat of the started service. No beat in 60 s, a rejected key or
+ * credentials it cannot read (exit 7): setup's hint, for the command to print and exit 1 (the service stays installed).
+ */
+async function awaitOnline(spec: ServiceSpec, sys: Sys, since: number, deps: ServiceCommandDeps): Promise<string | undefined> {
+  const clock = { now: deps.now ?? Date.now, sleep: deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))) };
+  console.log(`等待第一次心跳（最多 ${HEARTBEAT_TIMEOUT_MS / 1000} 秒）…`);
+  const outcome = await waitForHeartbeat(clock, spec.dataDir, since, HEARTBEAT_TIMEOUT_MS);
+  if (outcome !== 'online') {
+    return heartbeatProblem(outcome, spec, sys.uid, HEARTBEAT_TIMEOUT_MS, `运行 good7ob service install${spec.profile ? ` --profile ${spec.profile}` : ''}`);
+  }
+  console.log(`✓ 已上线：${spec.profile ? `配置档 ${spec.profile}` : '默认数据目录'}`);
+  return undefined;
+}
+
 export function registerServiceCommands(program: Command, deps: ServiceCommandDeps = defaultServiceDeps) {
   const service = program
     .command('service')
@@ -89,6 +108,7 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
     .option('--dry-run', 'Print the files and commands without writing or running anything')
     .option('--yes', 'Move plaintext credentials into the system keychain without asking (the default answer)')
     .action(async (opts) => {
+      let offline: string | undefined;
       try {
         const profile = profileOf(opts.profile);
         const sys = deps.sys();
@@ -97,9 +117,15 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
         if (missing && !opts.dryRun) throw new Error(missing);
         if (missing) console.error(`! ${missing}`);
         if (!opts.dryRun) await keychainStep(spec, sys, { yes: !!opts.yes, ask: deps.ask, keychain: deps.keychain });
+        const since = (deps.now ?? Date.now)();
         console.log(describeInstall(spec, sys, install(spec, sys, { dryRun: !!opts.dryRun })));
+        if (!opts.dryRun) offline = await awaitOnline(spec, sys, since, deps);
       } catch (e) {
         fail('安装后台服务失败', e);
+      }
+      if (offline) {
+        console.error(`✗ ${offline}`);
+        process.exit(1);
       }
     });
 

@@ -5,6 +5,7 @@ import * as path from 'path';
 import { runCli } from '../../../utils/__tests__/cliHarness';
 import { readListenStatus, updateListenStatus } from '../../agent/listenStatus';
 import { writePause } from '../../agent/pause';
+import { KEY_INVALID_MESSAGE } from '../../agent/runner';
 import { ServiceCommandDeps, registerServiceCommands } from '../index';
 import {
   RunResult,
@@ -291,11 +292,24 @@ describe('notReady', () => {
 });
 
 describe('good7ob service (commands)', () => {
-  const deps = (sys: Sys): ServiceCommandDeps => ({
-    sys: () => sys,
-    spec: (profile, s) =>
-      buildSpec({ profile, os: s.os, home, nodePath: '/n/node', cliEntry: '/c/index.js', pathEnv: '', toolPaths: [] }),
-  });
+  /** `beat`: what the started service writes to listen-status.json while install waits (none: it stays silent). */
+  const deps = (sys: Sys, beat?: (dir: string, at: string) => void): ServiceCommandDeps & { slept: number[] } => {
+    let clock = Date.parse('2026-12-24T00:00:00Z');
+    const slept: number[] = [];
+    return {
+      slept,
+      sys: () => sys,
+      spec: (profile, s) =>
+        buildSpec({ profile, os: s.os, home, nodePath: '/n/node', cliEntry: '/c/index.js', pathEnv: '', toolPaths: [] }),
+      now: () => clock,
+      sleep: async (ms) => {
+        slept.push(ms);
+        clock += ms;
+        beat?.(path.join(home, '.good7ob-profiles', 'p1'), new Date(clock).toISOString());
+      },
+    };
+  };
+  const ready = () => writeProfile('p1', { apiKey: 'k', agent: { forward: { command: 'x {taskId}' } } });
 
   it('install --dry-run prints the files and commands, touches nothing, warns about the missing key', async () => {
     const sys = fakeSys('darwin');
@@ -308,6 +322,14 @@ describe('good7ob service (commands)', () => {
     expect(sys.calls).toEqual([]);
   });
 
+  it('install --dry-run does not wait for a heartbeat', async () => {
+    ready();
+    const d = deps(fakeSys('linux'));
+    const r = await runCli((p) => registerServiceCommands(p, d), ['service', 'install', '--profile', 'p1', '--dry-run']);
+    expect(r.exitCode).toBeUndefined();
+    expect(d.slept).toEqual([]);
+  });
+
   it('install refuses a profile without a key', async () => {
     const sys = fakeSys('linux');
     const r = await runCli((p) => registerServiceCommands(p, deps(sys)), ['service', 'install', '--profile', 'p1']);
@@ -316,15 +338,48 @@ describe('good7ob service (commands)', () => {
     expect(sys.calls).toEqual([]);
   });
 
-  it('install of a ready profile prints status / stop / uninstall commands', async () => {
-    writeProfile('p1', { apiKey: 'k', agent: { forward: { command: 'x {taskId}' } } });
+  it('install of a ready profile waits for the first heartbeat, then prints 已上线 and the status / stop / uninstall commands', async () => {
+    const dir = ready();
+    updateListenStatus(dir, { lastBeatAt: '2026-12-23T23:00:00Z' }); // a beat from before the install does not count
     const sys = fakeSys('linux');
-    const r = await runCli((p) => registerServiceCommands(p, deps(sys)), ['service', 'install', '--profile', 'p1']);
+    const d = deps(sys, (dir, at) => updateListenStatus(dir, { lastBeatAt: at }));
+    const r = await runCli((p) => registerServiceCommands(p, d), ['service', 'install', '--profile', 'p1']);
     expect(r.exitCode).toBeUndefined();
     expect(r.stdout).toContain('✓ 已安装后台服务（systemd）');
+    expect(r.stdout).toContain('等待第一次心跳（最多 60 秒）');
+    expect(r.stdout).toContain('✓ 已上线：配置档 p1');
+    expect(r.stdout.indexOf('已上线')).toBeGreaterThan(r.stdout.indexOf('等待第一次心跳'));
     expect(r.stdout).toContain('停用: systemctl --user stop good7ob-runner-p1.service');
     expect(r.stdout).toContain('卸载: good7ob service uninstall --profile p1');
     expect(r.stdout).toContain('loginctl enable-linger');
+    expect(d.slept).toHaveLength(1);
+    expect(sys.calls).toContain('systemctl --user restart good7ob-runner-p1.service');
+  });
+
+  it('install: no heartbeat within 60 s exits 1 with the same hint as setup', async () => {
+    ready();
+    const d = deps(fakeSys('linux'));
+    const r = await runCli((p) => registerServiceCommands(p, d), ['service', 'install', '--profile', 'p1']);
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain('✗ 60 秒内没有收到心跳');
+    expect(r.stderr).toContain('查看: good7ob service status --profile p1');
+    expect(d.slept.reduce((a, b) => a + b, 0)).toBe(60_000);
+    expect(r.stdout).not.toContain('已上线');
+  });
+
+  it('install: listen exits 7 (keychain unreadable) or its key is rejected: exit 1 with the same hint as setup', async () => {
+    ready();
+    const unreadable = deps(fakeSys('darwin'), (dir, at) => updateListenStatus(dir, { credentialErrorAt: at, credentialError: '读取钥匙串条目超时' }));
+    const r = await runCli((p) => registerServiceCommands(p, unreadable), ['service', 'install', '--profile', 'p1']);
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain('✗ Runner 读不到钥匙串里的 Key：运行 good7ob --profile p1 credentials repair，再运行 good7ob service install --profile p1');
+    expect(r.stderr).toContain('查看: good7ob service status --profile p1');
+    expect(unreadable.slept).toHaveLength(1); // ends at once, not after 60 s
+
+    const rejected = deps(fakeSys('darwin'), (dir, at) => updateListenStatus(dir, { keyInvalidAt: at }));
+    const r2 = await runCli((p) => registerServiceCommands(p, rejected), ['service', 'install', '--profile', 'p1']);
+    expect(r2.exitCode).toBe(1);
+    expect(r2.stderr).toContain(`✗ ${KEY_INVALID_MESSAGE}：请在网页上重新生成令牌后运行 good7ob setup <新令牌>`);
   });
 
   it('status --json', async () => {
