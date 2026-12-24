@@ -28,12 +28,16 @@ export interface RoundDeps {
    * A lone `agent next` claims without one, the hook's DD7 takeover owns that session.
    */
   leaseSession?: boolean;
+  /** DF-36 (listen): asked right before a claim; true = reconcile the slot but claim nothing. */
+  paused?: () => boolean;
   now?: () => number;
   log?: (msg: string) => void;
 }
 
 export type RoundResult =
   | { kind: 'busy'; state: AgentState }
+  /** DF-36: the slot is idle and `agent pause` is in force, nothing was pulled or claimed. */
+  | { kind: 'paused' }
   | { kind: 'empty' }
   /** Nothing claimable, and at least one item was refused as assigned to another runner / employee (409). */
   | { kind: 'assigned_elsewhere'; refused: number[] }
@@ -167,6 +171,7 @@ export async function runRound(
   const result = await store.withLock<RoundResult>(async () => {
     const state = await reconcile(deps);
     if (state.status !== 'idle') return { kind: 'busy', state };
+    if (deps.paused?.()) return { kind: 'paused' };
     const { task, refused } = await claimNext(deps);
     if (!task) return refused.length ? { kind: 'assigned_elsewhere', refused } : { kind: 'empty' };
     const busy = busyState(task, now(), cfg.expectedMinutes);

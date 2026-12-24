@@ -18,7 +18,7 @@ import { CredentialError, CredentialVault, FORWARD_SECRET, LISTEN_TIMEOUT_MS, RE
 import { InputError, collect, parseId } from '../../utils/cliHelpers';
 import { tokenArg } from '../../utils/secretInput';
 import { describeRunError, stepLost } from '../run/input';
-import { INTERVAL_MS as HEARTBEAT_INTERVAL_MS, finish as finishHeartbeat, sendBeat } from '../heartbeat';
+import { INTERVAL_MS as HEARTBEAT_INTERVAL_MS, finish as finishHeartbeat } from '../heartbeat';
 import { runLoop } from '../heartbeat/loop';
 import { writeEntry as writeHeartbeatEntry } from '../heartbeat/state';
 import { AgentConfig, requireForward, resolveAgentConfig } from './config';
@@ -58,6 +58,7 @@ import {
   toRegistration,
 } from './runner';
 import { updateListenStatus } from './listenStatus';
+import { describePause, pauseAwareBeat, readPause, registerPauseCommands } from './pause';
 import { AgentState, AgentStateStore, IDLE, RunnerRegistration } from './state';
 import { registerUsageCommands } from './usageCommand';
 import { registerHookCommands } from './hook';
@@ -366,6 +367,8 @@ export function registerAgentCommands(program: Command) {
       };
       const store = new AgentStateStore();
       const { sleep, wakeAll } = makeSleeper();
+      // DF-36: `agent pause` (a flag in this data dir) stops new claims; a running task carries on
+      const isPaused = () => readPause(statusDir) !== null;
 
       let stopping = false;
       let exitCode = 0;
@@ -423,10 +426,19 @@ export function registerAgentCommands(program: Command) {
           return skillClient();
         },
       });
+      const slotIdle = () => {
+        try {
+          return store.read().status === 'idle';
+        } catch {
+          return false; // unreadable slot: keep the runner beat, the round reports the file
+        }
+      };
+      let round: Promise<unknown> = Promise.resolve();
+      const sendPausable = pauseAwareBeat(hbRunner, { paused: isPaused, slotIdle, round: () => round }, log);
       const beat = async () => {
         // not awaited: a slow renewal (≤ 3 s, never two at once) must not hold up the heartbeat
         void renewLease().catch(() => undefined);
-        const r = await sendBeat(hbRunner);
+        const r = await sendPausable();
         beatKeyRejected = !!r.keyRejected;
         if (r.result === 'ok') updateListenStatus(statusDir, { lastBeatAt: new Date().toISOString() });
         if (r.result === 'retry' && r.message !== lastBeatFailure) log(`心跳失败，继续重试: ${r.message}`);
@@ -448,17 +460,21 @@ export function registerAgentCommands(program: Command) {
 
       // 3. poll → claim (assigned first) → forward
       const model = resolveModel(opts.model, cfg);
-      const d = deps(cfg, store, log, reg.runnerId, model, true);
+      const d: RoundDeps = { ...deps(cfg, store, log, reg.runnerId, model, true), paused: isPaused };
       log(`开始监听 AI 任务队列（间隔 ${cfg.intervalSeconds}s，转交: ${url ? `webhook ${url}` : 'command'}${cfg.projectId ? `，项目 ${cfg.projectId}` : ''}，runnerId ${reg.runnerId}，模型 ${model ?? '未上报'}）`);
       let lastKind = '';
       while (!stopping) {
         try {
-          const r = await runRound(d, forward);
+          const pending = runRound(d, forward);
+          round = pending.catch(() => undefined);
+          const r = await pending;
           // busy / empty repeat every round; only say so when it changes.
-          if (r.kind !== lastKind && (r.kind === 'busy' || r.kind === 'empty' || r.kind === 'assigned_elsewhere')) {
+          if (r.kind !== lastKind && (r.kind === 'busy' || r.kind === 'empty' || r.kind === 'assigned_elsewhere' || r.kind === 'paused')) {
             log(
               r.kind === 'busy'
                 ? describeSlot(r.state)
+                : r.kind === 'paused'
+                ? '已暂停接单，不领取新任务（good7ob agent resume 恢复）'
                 : r.kind === 'assigned_elsewhere'
                 ? `队列中的任务 #${r.refused.join(', #')} 已分配给其他 Runner，等待分配给本 Runner 的工作项`
                 : '队列为空，等待新任务'
@@ -699,13 +715,15 @@ export function registerAgentCommands(program: Command) {
         const vault = new CredentialVault(configService);
         const cred = await credentialState(vault);
         const secret = cfg.forward.secret || vault.keychainNames().includes(FORWARD_SECRET);
+        const paused = readPause();
         if (opts.json) {
           const config = { ...cfg, forward: { ...cfg.forward, secret: secret ? '(set)' : undefined } };
-          return console.log(JSON.stringify({ slot, runner, config, ...cred }, null, 2));
+          return console.log(JSON.stringify({ slot, runner, paused, config, ...cred }, null, 2));
         }
         const { url, command } = cfg.forward;
         if (activeProfile()) console.log(`配置档: ${activeProfile()}（${dataDir()}）`);
         console.log(`工作槽: ${describeSlot(slot)}`);
+        console.log(describePause(paused));
         console.log(`Runner: ${describeRunner(runner)}`);
         console.log('配置:');
         console.log(`  intervalSeconds: ${cfg.intervalSeconds}`);
@@ -760,6 +778,7 @@ export function registerAgentCommands(program: Command) {
       }
     });
 
+  registerPauseCommands(agent);
   registerUsageCommands(agent);
   registerHookCommands(agent);
   registerHooksCommands(agent);
