@@ -433,7 +433,8 @@ export function registerAgentCommands(program: Command) {
           return false; // unreadable slot: keep the runner beat, the round reports the file
         }
       };
-      const sendPausable = pauseAwareBeat(hbRunner, () => isPaused() && slotIdle(), log);
+      let round: Promise<unknown> = Promise.resolve();
+      const sendPausable = pauseAwareBeat(hbRunner, { paused: isPaused, slotIdle, round: () => round }, log);
       const beat = async () => {
         // not awaited: a slow renewal (≤ 3 s, never two at once) must not hold up the heartbeat
         void renewLease().catch(() => undefined);
@@ -464,7 +465,9 @@ export function registerAgentCommands(program: Command) {
       let lastKind = '';
       while (!stopping) {
         try {
-          const r = await runRound(d, forward);
+          const pending = runRound(d, forward);
+          round = pending.catch(() => undefined);
+          const r = await pending;
           // busy / empty repeat every round; only say so when it changes.
           if (r.kind !== lastKind && (r.kind === 'busy' || r.kind === 'empty' || r.kind === 'assigned_elsewhere' || r.kind === 'paused')) {
             log(

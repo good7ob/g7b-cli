@@ -4,10 +4,11 @@ import * as os from 'os';
 import * as path from 'path';
 import { registerAgentCommands } from '../index';
 import { noHttpCalls, ok, runCli } from '../../../utils/__tests__/cliHarness';
+import apiClient from '../../../services/ApiClient';
 import configService from '../../../services/ConfigService';
 import { PROFILE_ENV } from '../../../services/profile';
 import { AgentStateStore, busyState } from '../state';
-import { PAUSE_FILE, readPause } from '../pause';
+import { PAUSE_FILE, pauseAwareBeat, readPause } from '../pause';
 
 // Same isolation as agent.cli.test.ts: os.homedir() is mocked so nothing touches the real ~/.good7ob*.
 vi.mock('os', async () => {
@@ -146,5 +147,56 @@ describe('DF-36 agent listen while paused', () => {
     expect(r.http.post).toHaveBeenCalledWith('/api/v1/me/heartbeat', { runnerId: 12, runnerKey: 'mbp' });
     expect(calls(r).some((x) => x.startsWith('post /progress/tasks/21/claim?runnerId=12'))).toBe(true);
     expect(r.http.delete).toHaveBeenCalledTimes(1); // only the exit's
+  });
+});
+
+describe('#164 S1: the paused-heartbeat waits for a round in flight', () => {
+  const runner = { runnerId: 12, runnerKey: 'mbp' };
+  const OFFLINE = '/api/v1/me/heartbeat?runnerKey=mbp&runnerId=12';
+  const deferred = () => {
+    let settle!: () => void;
+    const promise = new Promise<void>((r) => (settle = r));
+    return { promise, settle };
+  };
+  const spies = () => ({
+    post: vi.spyOn(apiClient, 'post').mockResolvedValue({ stopStepIds: [] } as any),
+    del: vi.spyOn(apiClient, 'delete').mockResolvedValue(undefined as any),
+  });
+
+  it('a pause that lands while a claim is in flight does not take the runner offline: the claim filled the slot', async () => {
+    const { post, del } = spies();
+    let idle = true;
+    const round = deferred();
+    const beat = pauseAwareBeat(runner, { paused: () => true, slotIdle: () => idle, round: () => round.promise }, () => undefined);
+    const pending = beat();
+    // the claim answer comes back after the beat started: the slot is busy now
+    idle = false;
+    round.settle();
+    await pending;
+    expect(del).not.toHaveBeenCalled();
+    expect(post).toHaveBeenCalledWith('/api/v1/me/heartbeat', { runnerId: 12, runnerKey: 'mbp' });
+  });
+
+  it('already offline: a paused round in flight does not bring the runner back online for a beat', async () => {
+    const { post, del } = spies();
+    let round: Promise<unknown> = Promise.resolve();
+    const beat = pauseAwareBeat(runner, { paused: () => true, slotIdle: () => true, round: () => round }, () => undefined);
+    await beat();
+    expect(del.mock.calls.map((c) => c[0])).toEqual([OFFLINE]);
+    const inFlight = deferred();
+    round = inFlight.promise;
+    const pending = beat();
+    inFlight.settle();
+    await pending;
+    expect(del).toHaveBeenCalledTimes(1);
+    expect(post).not.toHaveBeenCalledWith('/api/v1/me/heartbeat', expect.objectContaining({ runnerId: 12 }));
+    expect(post.mock.calls.map((c) => c[1])).toEqual([undefined, undefined]);
+  });
+
+  it('not paused: the runner beat goes out at once, without waiting for the round', async () => {
+    const { post } = spies();
+    const beat = pauseAwareBeat(runner, { paused: () => false, slotIdle: () => true, round: () => new Promise(() => undefined) }, () => undefined);
+    await beat();
+    expect(post).toHaveBeenCalledWith('/api/v1/me/heartbeat', { runnerId: 12, runnerKey: 'mbp' });
   });
 });

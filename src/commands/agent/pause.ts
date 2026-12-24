@@ -73,15 +73,29 @@ export function describePause(p: PauseState | null): string {
   return `接单: 已暂停${detail ? `（${detail}）` : ''}，good7ob agent resume 恢复`;
 }
 
+export interface PauseProbe {
+  paused: () => boolean;
+  slotIdle: () => boolean;
+  /** listen's round in flight (resolved when none); awaited only while paused, so a normal beat never waits. */
+  round: () => Promise<unknown>;
+}
+
 /**
  * listen's heartbeat: paused with an idle slot, the runner goes offline once (DELETE: its unclaimed leases go back to
  * the pool) and only the employee beats (keeps the 401 check and lastBeatAt); otherwise the runner beat as before.
  * ponytail: the scheduler may still lease to the runner until that beat (≤ 30 s); the DELETE releases what it leased.
  */
-export function pauseAwareBeat(runner: HeartbeatRunner, pausedIdle: () => boolean, log: (m: string) => void): () => Promise<BeatOutcome> {
+export function pauseAwareBeat(runner: HeartbeatRunner, probe: PauseProbe, log: (m: string) => void): () => Promise<BeatOutcome> {
   let offline = false;
+  const pausedIdle = async () => {
+    if (!probe.paused()) return false;
+    // fix: #164 https://github.com/good7ob/g7b-cli/pull/164 (review S1) — a claim in flight when the pause lands
+    // decides whether the slot is idle: judge after the round, or the DELETE may beat the claim to the backend
+    await probe.round();
+    return probe.paused() && probe.slotIdle();
+  };
   return async () => {
-    if (!pausedIdle()) {
+    if (!(await pausedIdle())) {
       if (offline) log('Runner 心跳恢复，重新上线');
       offline = false;
       return sendBeat(runner);
