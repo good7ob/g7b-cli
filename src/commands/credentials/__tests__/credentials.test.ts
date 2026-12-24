@@ -8,7 +8,7 @@ import { CredentialVault } from '../../../services/credentials';
 import { PROFILE_LOCK_ENV } from '../../../services/profile';
 import { readStdinLine, tokenArg } from '../../../utils/secretInput';
 import { runCli } from '../../../utils/__tests__/cliHarness';
-import { AsyncEntry, fakeEntries, fakeEntry, fakeFaults, fakeOps, resetFakeKeyring } from '../../../__tests__/fakeKeyring';
+import { AsyncEntry, fakeEntries, fakeEntry, fakeFaults, fakeOps, keyOf, resetFakeKeyring } from '../../../__tests__/fakeKeyring';
 import { allTargets, describeMigrate, migrateTargets, registerCredentialsCommands, repair } from '../index';
 
 // the shared ConfigService (via the commands) must never read the real ~/.good7ob*
@@ -151,7 +151,29 @@ describe('credentials repair', () => {
       });
       await new AsyncEntry('good7ob-cli', acct('api-key')).setPassword(KEY);
       await new AsyncEntry('good7ob-cli', acct('forward-secret')).setPassword('whsec_TEST');
+      fs.writeFileSync(path.join(profileDir('org1-emp1'), 'listen-status.json'), JSON.stringify({ credentialErrorAt: '2026-12-24T01:00:00Z' }));
       fakeOps.length = 0;
+    };
+    const listenErrorAt = () => JSON.parse(fs.readFileSync(path.join(profileDir('org1-emp1'), 'listen-status.json'), 'utf-8')).credentialErrorAt;
+    // a prompt nobody answers in time: the 60 s timers fire at once (and are recorded), so the test does not wait
+    const timersFireAtOnce = () => {
+      const realSetTimeout = global.setTimeout;
+      const armed: number[] = [];
+      vi.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => (armed.push(ms ?? 0), realSetTimeout(fn, 0))) as never);
+      return armed;
+    };
+    /** The first api-key delete never answers (its prompt left open); `later` runs when the next delete starts, repair still going. */
+    const deleteTimesOut = (later: () => void) => {
+      const realDelete = AsyncEntry.prototype.deletePassword;
+      let open = true;
+      vi.spyOn(AsyncEntry.prototype, 'deletePassword').mockImplementation(async function (this: AsyncEntry) {
+        if (open && (this as unknown as { account: string }).account === acct('api-key')) {
+          open = false;
+          return new Promise<boolean>(() => undefined);
+        }
+        later();
+        return realDelete.call(this);
+      });
     };
 
     it('a delete that fails leaves that entry in the keychain, writes no plaintext, says so, and the next entry still runs', async () => {
@@ -171,6 +193,53 @@ describe('credentials repair', () => {
       expect(disk.agent.forward.secret).toBeUndefined();
       expect(disk.credentials).toMatchObject({ store: 'keychain', names: ['api-key', 'forward-secret'] });
       expect(fs.existsSync(path.join(profileDir('org1-emp1'), 'env'))).toBe(false);
+      // that entry is not fixed: no "service install" next, the listen error stays
+      expect(text).not.toContain('service install');
+      expect(logs[logs.length - 1]).toContain('重新运行 good7ob credentials repair --profile org1-emp1');
+      expect(listenErrorAt()).toBe('2026-12-24T01:00:00Z');
+    });
+
+    // fix: #165 https://github.com/good7ob/g7b-cli/pull/165#issuecomment-8016351459 (a delete prompt answered after the timeout still deletes)
+    it.each([
+      ['is gone', () => void fakeEntries.delete(keyOf('good7ob-cli', acct('api-key')))],
+      ['cannot be read', () => void fakeFaults.failGet.add(acct('api-key'))],
+    ])('a delete that timed out but went through later (the entry %s when looked at again) loses nothing: the data dir goes to the 0600 files', async (_, later) => {
+      await seed();
+      const armed = timersFireAtOnce();
+      deleteTimesOut(later);
+      const logs: string[] = [];
+      expect(await repair(target(), async () => '', (m) => logs.push(m))).toBe(1);
+      expect(armed).toContain(60_000);
+      const text = logs.join('\n');
+      expect(text).toContain(`删除 ${acct('api-key')} 超时，条目眼下还在钥匙串里`);
+      expect(text).toContain(`✓ 已重写 ${acct('forward-secret')}`);
+      expect(text).toContain(`${acct('api-key')} 删除超时之后已不在钥匙串里或读不到`);
+      expect(text).toContain('0600 文件');
+      expect(text).not.toContain(KEY);
+      expect(onDisk('org1-emp1')).toMatchObject({ apiKey: KEY, agent: { forward: { secret: 'whsec_TEST' } }, credentials: { store: 'file' } });
+      const vault = new CredentialVault(new ConfigService({ profile: 'org1-emp1', homeDir: home }), { env: { GOOD7OB_CREDENTIAL_STORE: '' } });
+      expect(await vault.readAll()).toEqual({ apiKey: KEY, forwardSecret: 'whsec_TEST', env: {} });
+    });
+
+    it('a delete that timed out and stays unanswered leaves the entry in the keychain, writes no plaintext, and says to close the prompt', async () => {
+      await seed();
+      timersFireAtOnce();
+      deleteTimesOut(() => undefined);
+      const logs: string[] = [];
+      expect(await repair(target(), async () => '', (m) => logs.push(m))).toBe(1);
+      const text = logs.join('\n');
+      expect(text).toContain(`删除 ${acct('api-key')} 超时，条目眼下还在钥匙串里`);
+      expect(text).toContain('先点「拒绝」');
+      expect(text).not.toContain('0600');
+      expect(text).not.toContain('service install');
+      expect(logs[logs.length - 1]).toContain('重新运行 good7ob credentials repair --profile org1-emp1');
+      expect(fakeEntry('good7ob-cli', acct('api-key'))).toBe(KEY);
+      expect(fakeEntry('good7ob-cli', acct('forward-secret'))).toBe('whsec_TEST');
+      const disk = onDisk('org1-emp1');
+      expect(disk.apiKey).toBeUndefined();
+      expect(disk.agent.forward.secret).toBeUndefined();
+      expect(disk.credentials).toMatchObject({ store: 'keychain', names: ['api-key', 'forward-secret'] });
+      expect(listenErrorAt()).toBe('2026-12-24T01:00:00Z');
     });
 
     it('a delete that errors but did remove the entry counts as lost: what was read goes to the 0600 files', async () => {
@@ -182,7 +251,11 @@ describe('credentials repair', () => {
       });
       const logs: string[] = [];
       expect(await repair(target(), async () => '', (m) => logs.push(m))).toBe(2);
-      expect(logs.join('\n')).toContain('0600 文件');
+      const text = logs.join('\n');
+      expect(text).toContain('0600 文件');
+      expect(text).toContain('钥匙串里的这些条目不再使用');
+      expect(text).not.toContain('钥匙串写入失败'); // nothing failed to write here
+      expect(listenErrorAt()).toBeUndefined();
       expect(onDisk('org1-emp1')).toMatchObject({ apiKey: KEY, agent: { forward: { secret: 'whsec_TEST' } }, credentials: { store: 'file' } });
     });
 

@@ -21,7 +21,8 @@ export function resetFakeKeyring(): void {
   fakeOps.length = 0;
 }
 
-const keyOf = (service: string, account: string) => `${service}\u0000${account}`;
+/** The fakeEntries key of `service` / `account`. */
+export const keyOf = (service: string, account: string) => `${service}\u0000${account}`;
 
 export class AsyncEntry {
   private readonly key: string;
