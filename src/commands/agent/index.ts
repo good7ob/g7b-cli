@@ -434,7 +434,7 @@ export function registerAgentCommands(program: Command) {
         }
       };
       let round: Promise<unknown> = Promise.resolve();
-      const sendPausable = pauseAwareBeat(hbRunner, { paused: isPaused, slotIdle, round: () => round }, log);
+      const sendPausable = pauseAwareBeat(hbRunner, { pause: () => readPause(statusDir), slotIdle, round: () => round }, log);
       const beat = async () => {
         // not awaited: a slow renewal (≤ 3 s, never two at once) must not hold up the heartbeat
         void renewLease().catch(() => undefined);

@@ -112,17 +112,16 @@ describe('DF-36 agent listen while paused', () => {
   });
   afterEach(() => configService.set('agent', undefined));
 
-  it('idle: no queue pull or claim; the runner goes offline (its unclaimed leases go back) and only the employee beats', async () => {
-    await runCli(registerAgentCommands, ['agent', 'pause']);
+  it('old backend (answer without paused), idle: no queue pull or claim; the runner goes offline (its unclaimed leases go back)', async () => {
+    await runCli(registerAgentCommands, ['agent', 'pause', '--reason', 'memory']);
     const r = await runCli(registerAgentCommands, ['agent', 'listen', '--once', '--host-id', 'mbp'], handler);
     expect(r.exitCode).toBeUndefined();
     const c = calls(r);
     expect(c.some((x) => x.startsWith('get /progress/agent-tasks'))).toBe(false);
     expect(c.some((x) => x.includes('/claim'))).toBe(false);
-    // no runner beat while paused and idle: the scheduler must not see a free slot here and lease work to it
-    expect(r.http.post).not.toHaveBeenCalledWith('/api/v1/me/heartbeat', expect.objectContaining({ runnerId: 12 }));
-    expect(r.http.post).toHaveBeenCalledWith('/api/v1/me/heartbeat', undefined);
-    // once on pausing, once more on exit (finish)
+    // the paused beat tells the backend; its answer has no `paused`, so this backend would keep leasing work here
+    expect(r.http.post).toHaveBeenCalledWith('/api/v1/me/heartbeat', { runnerId: 12, runnerKey: 'mbp', paused: true, pauseReason: 'memory' });
+    // once on pausing (#164 fallback), once more on exit (finish)
     expect(r.http.delete.mock.calls.map((c) => c[0])).toEqual(['/api/v1/me/heartbeat?runnerKey=mbp&runnerId=12', '/api/v1/me/heartbeat?runnerKey=mbp&runnerId=12']);
     expect(r.stdout).toContain('Runner 已下线，未开始的分配退回队列');
     expect(r.stdout).toContain('已暂停接单，不领取新任务');
@@ -132,7 +131,7 @@ describe('DF-36 agent listen while paused', () => {
     new AgentStateStore(root()).write(busyState({ id: 11 } as any, Date.now(), 60));
     await runCli(registerAgentCommands, ['agent', 'pause']);
     const r = await runCli(registerAgentCommands, ['agent', 'listen', '--once', '--host-id', 'mbp'], handler);
-    expect(r.http.post).toHaveBeenCalledWith('/api/v1/me/heartbeat', { runnerId: 12, runnerKey: 'mbp' });
+    expect(r.http.post).toHaveBeenCalledWith('/api/v1/me/heartbeat', { runnerId: 12, runnerKey: 'mbp', paused: true });
     const c = calls(r);
     expect(c.some((x) => x.startsWith('get /progress/agent-tasks'))).toBe(false);
     expect(c).toContain('get /progress/tasks/11');
@@ -148,11 +147,29 @@ describe('DF-36 agent listen while paused', () => {
     expect(calls(r).some((x) => x.startsWith('post /progress/tasks/21/claim?runnerId=12'))).toBe(true);
     expect(r.http.delete).toHaveBeenCalledTimes(1); // only the exit's
   });
+
+  it('new backend (answer paused: true), idle: every beat says paused with the reason, the runner stays online, no DELETE', async () => {
+    const knows = (m: string, url: string) =>
+      m === 'post' && url === '/api/v1/me/heartbeat' ? ok({ stopStepIds: [], reassignHint: false, paused: true }) : handler(m, url);
+    await runCli(registerAgentCommands, ['agent', 'pause', '--reason', 'memory']);
+    const r = await runCli(registerAgentCommands, ['agent', 'listen', '--once', '--host-id', 'mbp'], knows);
+    expect(r.exitCode).toBeUndefined();
+    expect(r.http.post).toHaveBeenCalledWith('/api/v1/me/heartbeat', { runnerId: 12, runnerKey: 'mbp', paused: true, pauseReason: 'memory' });
+    expect(r.http.post).not.toHaveBeenCalledWith('/api/v1/me/heartbeat', undefined);
+    expect(calls(r).some((x) => x.includes('/claim'))).toBe(false);
+    expect(r.http.delete).toHaveBeenCalledTimes(1); // only the exit's: the backend keeps it online as paused
+    expect(r.stdout).toContain('Runner 保持在线');
+    expect(r.stdout).not.toContain('Runner 已下线');
+    // agent status --json keeps its shape (the desktop reads it)
+    expect((await statusJson()).paused).toEqual({ pausedAt: expect.any(String), reason: 'memory' });
+  });
 });
 
 describe('#164 S1: the paused-heartbeat waits for a round in flight', () => {
   const runner = { runnerId: 12, runnerKey: 'mbp' };
   const OFFLINE = '/api/v1/me/heartbeat?runnerKey=mbp&runnerId=12';
+  const PAUSED = { pausedAt: '2026-12-24T09:00:00.000Z', reason: 'memory' };
+  const PAUSED_BEAT = { runnerId: 12, runnerKey: 'mbp', paused: true, pauseReason: 'memory' };
   const deferred = () => {
     let settle!: () => void;
     const promise = new Promise<void>((r) => (settle = r));
@@ -167,20 +184,20 @@ describe('#164 S1: the paused-heartbeat waits for a round in flight', () => {
     const { post, del } = spies();
     let idle = true;
     const round = deferred();
-    const beat = pauseAwareBeat(runner, { paused: () => true, slotIdle: () => idle, round: () => round.promise }, () => undefined);
+    const beat = pauseAwareBeat(runner, { pause: () => PAUSED, slotIdle: () => idle, round: () => round.promise }, () => undefined);
     const pending = beat();
     // the claim answer comes back after the beat started: the slot is busy now
     idle = false;
     round.settle();
     await pending;
     expect(del).not.toHaveBeenCalled();
-    expect(post).toHaveBeenCalledWith('/api/v1/me/heartbeat', { runnerId: 12, runnerKey: 'mbp' });
+    expect(post).toHaveBeenCalledWith('/api/v1/me/heartbeat', PAUSED_BEAT);
   });
 
   it('already offline: a paused round in flight does not bring the runner back online for a beat', async () => {
     const { post, del } = spies();
     let round: Promise<unknown> = Promise.resolve();
-    const beat = pauseAwareBeat(runner, { paused: () => true, slotIdle: () => true, round: () => round }, () => undefined);
+    const beat = pauseAwareBeat(runner, { pause: () => PAUSED, slotIdle: () => true, round: () => round }, () => undefined);
     await beat();
     expect(del.mock.calls.map((c) => c[0])).toEqual([OFFLINE]);
     const inFlight = deferred();
@@ -189,14 +206,67 @@ describe('#164 S1: the paused-heartbeat waits for a round in flight', () => {
     inFlight.settle();
     await pending;
     expect(del).toHaveBeenCalledTimes(1);
-    expect(post).not.toHaveBeenCalledWith('/api/v1/me/heartbeat', expect.objectContaining({ runnerId: 12 }));
-    expect(post.mock.calls.map((c) => c[1])).toEqual([undefined, undefined]);
+    // the first beat told the (old) backend and went offline; the second stays an employee beat
+    expect(post.mock.calls.map((c) => c[1])).toEqual([PAUSED_BEAT, undefined]);
   });
 
   it('not paused: the runner beat goes out at once, without waiting for the round', async () => {
     const { post } = spies();
-    const beat = pauseAwareBeat(runner, { paused: () => false, slotIdle: () => true, round: () => new Promise(() => undefined) }, () => undefined);
+    const beat = pauseAwareBeat(runner, { pause: () => null, slotIdle: () => true, round: () => new Promise(() => undefined) }, () => undefined);
     await beat();
     expect(post).toHaveBeenCalledWith('/api/v1/me/heartbeat', { runnerId: 12, runnerKey: 'mbp' });
+  });
+});
+
+describe('runner paused on the backend (backend #1878)', () => {
+  const runner = { runnerId: 12, runnerKey: 'mbp' };
+  const OFFLINE = '/api/v1/me/heartbeat?runnerKey=mbp&runnerId=12';
+  const answer = (paused?: boolean) => ({ stopStepIds: [], reassignHint: false, ...(paused === undefined ? {} : { paused }) });
+
+  it('the backend answers paused: true: every beat keeps saying paused, idle or not, and the runner is never taken offline', async () => {
+    const post = vi.spyOn(apiClient, 'post').mockResolvedValue(answer(true) as any);
+    const del = vi.spyOn(apiClient, 'delete').mockResolvedValue(undefined as any);
+    const beat = pauseAwareBeat(runner, { pause: () => ({ pausedAt: null }), slotIdle: () => true, round: () => Promise.resolve() }, () => undefined);
+    await beat();
+    await beat();
+    expect(post.mock.calls.map((c) => c[1])).toEqual([
+      { runnerId: 12, runnerKey: 'mbp', paused: true },
+      { runnerId: 12, runnerKey: 'mbp', paused: true },
+    ]);
+    expect(del).not.toHaveBeenCalled();
+  });
+
+  it('a backend that stops answering paused (rolled back) gets the #164 fallback: offline once the slot is idle', async () => {
+    const post = vi.spyOn(apiClient, 'post').mockResolvedValueOnce(answer(true) as any).mockResolvedValue(answer(false) as any);
+    const del = vi.spyOn(apiClient, 'delete').mockResolvedValue(undefined as any);
+    const beat = pauseAwareBeat(runner, { pause: () => ({ pausedAt: null }), slotIdle: () => true, round: () => Promise.resolve() }, () => undefined);
+    await beat();
+    expect(del).not.toHaveBeenCalled();
+    await beat();
+    expect(del.mock.calls.map((c) => c[0])).toEqual([OFFLINE]);
+    await beat();
+    expect(post.mock.calls.map((c) => c[1])).toEqual([
+      { runnerId: 12, runnerKey: 'mbp', paused: true },
+      { runnerId: 12, runnerKey: 'mbp', paused: true },
+      undefined,
+    ]);
+  });
+
+  it('a failed paused beat is no answer about the backend: no DELETE on it', async () => {
+    vi.spyOn(apiClient, 'post').mockRejectedValue(new Error('ECONNREFUSED'));
+    const del = vi.spyOn(apiClient, 'delete').mockResolvedValue(undefined as any);
+    const beat = pauseAwareBeat(runner, { pause: () => ({ pausedAt: null }), slotIdle: () => true, round: () => Promise.resolve() }, () => undefined);
+    expect((await beat()).result).toBe('retry');
+    expect(del).not.toHaveBeenCalled();
+  });
+
+  it('after resume the beat carries no paused field (the backend clears its pause)', async () => {
+    const post = vi.spyOn(apiClient, 'post').mockResolvedValue(answer(true) as any);
+    let pause: { pausedAt: string | null } | null = { pausedAt: null };
+    const beat = pauseAwareBeat(runner, { pause: () => pause, slotIdle: () => true, round: () => Promise.resolve() }, () => undefined);
+    await beat();
+    pause = null;
+    await beat();
+    expect(post.mock.calls[1][1]).toEqual({ runnerId: 12, runnerKey: 'mbp' });
   });
 });

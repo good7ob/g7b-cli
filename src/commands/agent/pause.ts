@@ -2,12 +2,11 @@
  * DF-36 (prd-0194 1.0.5): `good7ob agent pause` / `resume` — stop and restart `agent listen` taking new tasks on this
  * machine (the desktop's resource gate calls them under memory pressure / high load).
  *
- * The backend has no runner pause state (auto_runner, the heartbeat body and RunnerVo.status know online / busy /
- * offline / stale only), so the pause is a local flag, `<data dir>/agent-pause.json`, which listen reads every round
- * and every heartbeat:
+ * The pause is a local flag, `<data dir>/agent-pause.json`, which listen reads every round and every heartbeat:
  *  - no new claim while it exists; a running task is not interrupted (its slot is still reconciled, its lease renewed);
- *  - paused with an idle slot, the runner goes offline (DELETE heartbeat: its unclaimed leases go back to the pool) and
- *    only the employee heartbeat is sent, so the scheduler never leases work to a runner that will not take it.
+ *  - every runner beat carries `paused: true` (+ reason); a backend that knows it (#1878) leases nothing to the runner
+ *    and shows it paused; an older one gets the #164 fallback (see pauseAwareBeat), so the scheduler never leases
+ *    work to a runner that will not take it.
  *
  * Per data dir, so per profile (#161). No request and no credential read (#162): no keychain prompt for the desktop.
  */
@@ -74,42 +73,56 @@ export function describePause(p: PauseState | null): string {
 }
 
 export interface PauseProbe {
-  paused: () => boolean;
+  pause: () => PauseState | null;
   slotIdle: () => boolean;
   /** listen's round in flight (resolved when none); awaited only while paused, so a normal beat never waits. */
   round: () => Promise<unknown>;
 }
 
 /**
- * listen's heartbeat: paused with an idle slot, the runner goes offline once (DELETE: its unclaimed leases go back to
- * the pool) and only the employee beats (keeps the 401 check and lastBeatAt); otherwise the runner beat as before.
- * ponytail: the scheduler may still lease to the runner until that beat (≤ 30 s); the DELETE releases what it leased.
+ * listen's heartbeat. While paused every runner beat says so (`paused: true` + reason, backend #1878): the backend
+ * then leases nothing to this runner, hands its unclaimed assignments back and shows it as paused, so it stays online.
+ * An answer without `paused: true` is an older backend that ignores the field and would keep leasing work here: with an
+ * idle slot the runner goes offline once (DELETE: its unclaimed leases go back to the pool, #164) and only the employee
+ * beats (keeps the 401 check and lastBeatAt) until the slot is busy or the pause ends.
+ * ponytail: once offline it no longer asks, so a backend upgraded mid-pause shows it paused only from the next pause.
  */
 export function pauseAwareBeat(runner: HeartbeatRunner, probe: PauseProbe, log: (m: string) => void): () => Promise<BeatOutcome> {
   let offline = false;
+  let kept = false;
   const pausedIdle = async () => {
-    if (!probe.paused()) return false;
+    if (!probe.pause()) return false;
     // fix: #164 https://github.com/good7ob/g7b-cli/pull/164 (review S1) — a claim in flight when the pause lands
     // decides whether the slot is idle: judge after the round, or the DELETE may beat the claim to the backend
     await probe.round();
-    return probe.paused() && probe.slotIdle();
+    return probe.pause() !== null && probe.slotIdle();
   };
   return async () => {
-    if (!(await pausedIdle())) {
-      if (offline) log('Runner 心跳恢复，重新上线');
-      offline = false;
+    if (offline && (await pausedIdle())) return sendBeat();
+    if (offline) log('Runner 心跳恢复，重新上线');
+    offline = false;
+    const pause = probe.pause();
+    if (!pause) {
+      kept = false;
       return sendBeat(runner);
     }
-    if (!offline) {
-      try {
-        await apiClient.delete(offlinePath(runner));
-        offline = true;
-        log('已暂停接单且工作槽空闲：Runner 已下线，未开始的分配退回队列，只保留 AI 员工心跳');
-      } catch (e) {
-        log(`暂停后让 Runner 下线失败，下次心跳重试: ${e instanceof Error ? e.message : String(e)}`);
-      }
+    const r = await sendBeat({ ...runner, paused: true, ...(pause.reason ? { pauseReason: pause.reason } : {}) });
+    if (r.result !== 'ok') return r;
+    if (r.paused) {
+      if (!kept) log('已暂停接单：后端已记下暂停，Runner 保持在线（平台显示「已暂停」），未认领的分配由后端退回');
+      kept = true;
+      return r;
     }
-    return sendBeat();
+    kept = false;
+    if (!(await pausedIdle())) return r;
+    try {
+      await apiClient.delete(offlinePath(runner));
+      offline = true;
+      log('已暂停接单且工作槽空闲，后端不认得暂停状态：Runner 已下线，未开始的分配退回队列，只保留 AI 员工心跳');
+    } catch (e) {
+      log(`暂停后让 Runner 下线失败，下次心跳重试: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return r;
   };
 }
 
@@ -121,7 +134,7 @@ function fail(prefix: string, e: unknown): never {
 export function registerPauseCommands(agent: Command): void {
   agent
     .command('pause')
-    .description('Stop `agent listen` taking new tasks on this machine (local; a running task carries on). Paused with an idle slot, the runner shows offline and its unclaimed assignments go back to the pool')
+    .description('Stop `agent listen` taking new tasks on this machine (local; a running task carries on). The platform shows the runner paused and its unclaimed assignments go back to the pool (an older backend: offline once the slot is idle)')
     .option('--reason <text>', `Why, shown by agent status / service status (≤ ${MAX_REASON} chars), e.g. memory`)
     .option('--json', 'Output as JSON')
     .action((opts) => {

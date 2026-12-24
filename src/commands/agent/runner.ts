@@ -96,6 +96,9 @@ export interface HeartbeatRunner {
   runnerKey?: string;
   slots?: number;
   envTags?: string[];
+  /** backend #1878: a state, not a toggle — on every runner beat while paused; absent = not paused. */
+  paused?: boolean;
+  pauseReason?: string;
 }
 
 /**
@@ -110,6 +113,8 @@ export function heartbeatPayload(r?: HeartbeatRunner): Record<string, unknown> |
   if (r.runnerKey) body.runnerKey = r.runnerKey;
   if (r.slots != null) body.slots = r.slots;
   if (r.envTags) body.envTags = r.envTags;
+  if (r.paused) body.paused = true;
+  if (r.paused && r.pauseReason) body.pauseReason = r.pauseReason;
   return body;
 }
 
