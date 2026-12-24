@@ -45,6 +45,9 @@ export const REPAIR_HINT = '运行 good7ob credentials repair';
 /** A credential that should be there cannot be read: keychain locked, a prompt nobody answers, an entry gone. */
 export class CredentialError extends Error {}
 
+/** A `rewrite` that failed after the old entry left the keychain (or may have): the value read before is the only copy. */
+export class EntryLost extends CredentialError {}
+
 const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // ---------------------------------------------------------------- keychain backend
@@ -362,22 +365,32 @@ export class CredentialVault {
 
   /**
    * `credentials repair` (§5.2): deletes and writes the entry again, so the keychain trusts the node running now
-   * (an entry made by another node build asks for permission on every read).
+   * (an entry made by another node build asks for permission on every read). `EntryLost` once the old entry is (or
+   * may be) gone; any other failure left the entry in the keychain as it was.
    */
   async rewrite(name: string, value: string): Promise<void> {
     const kc = await this.keychain();
-    await kc.delete(this.account(name));
+    const account = this.account(name);
+    try {
+      await kc.delete(account);
+    } catch (e) {
+      // fix: #163 https://github.com/good7ob/g7b-cli/pull/163 (R1: a failed delete changed nothing; read back to be sure)
+      if ((await kc.get(account).catch(() => undefined)) === value) {
+        throw new CredentialError(`删除 ${account} 失败，条目仍在钥匙串里，没有改动（${msgOf(e)}）`);
+      }
+      throw new EntryLost(`删除 ${account} 报错，读回时已不在钥匙串里或读不到（${msgOf(e)}）`);
+    }
     try {
       await this.copyToKeychain([[name, value]], false);
     } catch (e) {
       // fix: #162 https://github.com/good7ob/g7b-cli/pull/162#issuecomment-8010684452 (S1: say the old entry is gone)
-      throw new CredentialError(`旧条目 ${this.account(name)} 已删，新条目没写进去：${msgOf(e)}`);
+      throw new EntryLost(`旧条目 ${account} 已删，新条目没写进去：${msgOf(e)}`);
     }
     this.recordKeychain([name], name === API_KEY ? value : undefined);
   }
 
   /**
-   * `credentials repair` after a rewrite failed (its old entry may be gone): the credentials it read go to the 0600
+   * `credentials repair` after a rewrite lost an entry (`EntryLost`): the credentials it read go to the 0600
    * files as `migrate --to file` does (written and read back first), and only those entries leave the keychain.
    */
   async fallBackToFile(read: Array<[string, string]>): Promise<void> {

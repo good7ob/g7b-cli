@@ -502,7 +502,7 @@ printf %s "$TOKEN" | good7ob setup --token-stdin …   # same, the token kept ou
 6. **Service**: first the test prompt again **in the service's environment** (its PATH and HOME plus `<profile>/env`, nothing from your shell). If Claude's login is not visible there (e.g. the macOS keychain), a `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` of your shell is copied into `<profile>/env`, else setup asks you to run `claude setup-token` and paste the token. Then `service install`, a wait of at most 60 s for the first accepted heartbeat, and `已上线` with the status / stop / uninstall commands. `--no-service` stops before this step (run `good7ob --profile <name> agent listen` yourself, e.g. in a container).
 
 ```bash
-good7ob service install   [--profile <name>] [--dry-run]   # write + start; --dry-run prints the files and commands only
+good7ob service install   [--profile <name>] [--dry-run]   # write + start, then wait ≤ 60 s for the first heartbeat; --dry-run prints the files and commands only
 good7ob service status    [--profile <name>] [--lines 10] [--json]
 good7ob service uninstall [--profile <name>] [--dry-run]   # stop + remove; the profile and its key stay
 ```
@@ -513,6 +513,7 @@ good7ob service uninstall [--profile <name>] [--dry-run]   # stop + remove; the 
 | Linux | `~/.config/systemd/user/good7ob-runner-<profile>.service` | `Restart=on-failure`, 30 s | `RestartPreventExitStatus=6` |
 | Windows (trial) | scheduled task `good7ob-runner-<profile>` at logon → `<profile>\service\run.cmd` | the script loops, 30 s apart | the script stops |
 
+- `install` waits at most 60 s for the service's first accepted heartbeat and prints `已上线`. No heartbeat in time, a rejected key (listen exit 6) or credentials it cannot read (exit 7): it says why and how to go on, and exits **1** — the service stays installed (it may still come up a little later; `service status` shows it, `service uninstall` removes it).
 - The service runs `node <this install>/dist/index.js --profile <name> agent listen` with the real `HOME`, `GOOD7OB_PROFILE` and a fixed `PATH`: node's dir, the dirs of `claude` / `gemini` / `codex` / `git` / `gh` found at install time, `~/.local/bin`, then the system dirs. Secrets are not in these files; listen reads `<profile>/env` itself. Output goes to `<profile>/service.log`. Reinstall after moving node (e.g. an nvm version change).
 - Linux: `loginctl enable-linger $USER` keeps a user service running while you are logged out.
 - `status` shows whether it runs (pid / last exit code), the last accepted heartbeat (`<profile>/listen-status.json`, written by listen), `这台设备的 Key 已失效，请重新接入` once listen got a 401, and the last log lines. After re-enrolling (`good7ob setup <new token>`) the service is reinstalled and the mark cleared.

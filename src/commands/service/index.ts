@@ -103,7 +103,10 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
 
   service
     .command('install')
-    .description('Write and start the background service; restarts after a crash, stays stopped once the key is rejected (exit 6) or cannot be read (exit 7)')
+    .description(
+      `Write and start the background service, then wait up to ${HEARTBEAT_TIMEOUT_MS / 1000} s for its first heartbeat (none in time, a rejected key or unreadable credentials: exit 1, the service stays installed); ` +
+        'restarts after a crash, stays stopped once the key is rejected (exit 6) or cannot be read (exit 7)'
+    )
     .option('--profile <name>', 'Profile to run (default: the global --profile / GOOD7OB_PROFILE, else the default data dir)')
     .option('--dry-run', 'Print the files and commands without writing or running anything')
     .option('--yes', 'Move plaintext credentials into the system keychain without asking (the default answer)')

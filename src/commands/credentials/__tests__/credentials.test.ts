@@ -140,6 +140,65 @@ describe('credentials repair', () => {
     expect(await vault.readAll()).toEqual({ apiKey: KEY, forwardSecret: 'whsec_TEST', env: { ANTHROPIC_API_KEY: 'sk-ant-TEST' } });
   });
 
+  // fix: #163 https://github.com/good7ob/g7b-cli/pull/163 (R1: a failed delete changed nothing, so nothing goes to the files)
+  describe('when a delete or a read fails', () => {
+    const acct = (n: string) => `profile:org1-emp1/${n}`;
+    const target = () => ({ profile: 'org1-emp1', cfg: new ConfigService({ profile: 'org1-emp1', homeDir: home }) });
+    const seed = async () => {
+      writeProfile('org1-emp1', {
+        agent: { forward: { url: 'https://hook.test' } },
+        credentials: { store: 'keychain', apiKeyHint: '…abcd', names: ['api-key', 'forward-secret'] },
+      });
+      await new AsyncEntry('good7ob-cli', acct('api-key')).setPassword(KEY);
+      await new AsyncEntry('good7ob-cli', acct('forward-secret')).setPassword('whsec_TEST');
+      fakeOps.length = 0;
+    };
+
+    it('a delete that fails leaves that entry in the keychain, writes no plaintext, says so, and the next entry still runs', async () => {
+      await seed();
+      fakeFaults.failDelete.add(acct('api-key'));
+      const logs: string[] = [];
+      expect(await repair(target(), async () => '', (m) => logs.push(m))).toBe(1);
+      const text = logs.join('\n');
+      expect(text).toContain(`删除 ${acct('api-key')} 失败，条目仍在钥匙串里`);
+      expect(text).toContain(`✓ 已重写 ${acct('forward-secret')}`);
+      expect(text).not.toContain('0600');
+      expect(text).not.toContain('已删');
+      expect(fakeEntry('good7ob-cli', acct('api-key'))).toBe(KEY);
+      expect(fakeEntry('good7ob-cli', acct('forward-secret'))).toBe('whsec_TEST');
+      const disk = onDisk('org1-emp1');
+      expect(disk.apiKey).toBeUndefined();
+      expect(disk.agent.forward.secret).toBeUndefined();
+      expect(disk.credentials).toMatchObject({ store: 'keychain', names: ['api-key', 'forward-secret'] });
+      expect(fs.existsSync(path.join(profileDir('org1-emp1'), 'env'))).toBe(false);
+    });
+
+    it('a delete that errors but did remove the entry counts as lost: what was read goes to the 0600 files', async () => {
+      await seed();
+      const realDelete = AsyncEntry.prototype.deletePassword;
+      vi.spyOn(AsyncEntry.prototype, 'deletePassword').mockImplementation(async function (this: AsyncEntry) {
+        await realDelete.call(this);
+        throw new Error('timed out (test)');
+      });
+      const logs: string[] = [];
+      expect(await repair(target(), async () => '', (m) => logs.push(m))).toBe(2);
+      expect(logs.join('\n')).toContain('0600 文件');
+      expect(onDisk('org1-emp1')).toMatchObject({ apiKey: KEY, agent: { forward: { secret: 'whsec_TEST' } }, credentials: { store: 'file' } });
+    });
+
+    it('an entry it cannot read stays in the keychain when the rest goes to the 0600 files', async () => {
+      await seed();
+      fakeFaults.failGet.add(acct('api-key'));
+      fakeFaults.failSet.add(acct('forward-secret')); // deleted, then not written: the dir moves to the files
+      const logs: string[] = [];
+      expect(await repair(target(), async () => '', (m) => logs.push(m))).toBe(2);
+      expect(onDisk('org1-emp1')).toMatchObject({ agent: { forward: { secret: 'whsec_TEST' } }, credentials: { store: 'file' } });
+      expect(fakeEntry('good7ob-cli', acct('api-key'))).toBe(KEY);
+      expect(fakeOps).not.toContain(`delete ${acct('api-key')}`);
+      expect(fakeEntry('good7ob-cli', acct('forward-secret'))).toBeUndefined();
+    });
+  });
+
   it('a data dir on the file needs nothing', async () => {
     writeProfile('org1-emp1', { apiKey: KEY });
     const logs: string[] = [];

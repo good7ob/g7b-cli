@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import configService, { ConfigService } from '../../services/ConfigService';
-import { API_KEY, CredentialState, CredentialVault, REPAIR_HINT, STORE_ENV, StoreKind, credentialState } from '../../services/credentials';
+import { API_KEY, CredentialState, CredentialVault, EntryLost, REPAIR_HINT, STORE_ENV, StoreKind, credentialState } from '../../services/credentials';
 import { PROFILES_DIR, PROFILE_LOCK_ENV, activeProfile, normalizeProfile, profileOption } from '../../services/profile';
 import { updateListenStatus } from '../agent/listenStatus';
 import { readSecret } from '../setup/index';
@@ -145,7 +145,8 @@ export function describeMigrate(rows: MigrateRow[], to: StoreKind, dryRun: boole
 /**
  * Re-writes every keychain entry of the data dir with the node running now; a key that cannot be read is asked for.
  * Everything is read first, so a write that fails after its delete still has the value: what was read then goes to
- * the 0600 files (the data dir moves to the file), after the other entries have been tried. Returns the failures.
+ * the 0600 files (the data dir moves to the file), after the other entries have been tried. Any other failure (a
+ * delete refused, say) left that entry in the keychain: nothing goes to the files for it. Returns the failures.
  */
 export async function repair(t: Target, ask: (q: string) => Promise<string>, log: (m: string) => void): Promise<number> {
   // the entries config.json records, whatever GOOD7OB_CREDENTIAL_STORE says
@@ -178,8 +179,14 @@ export async function repair(t: Target, ask: (q: string) => Promise<string>, log
       await v.rewrite(name, value);
       log(`✓ 已重写 ${v.account(name)}`);
     } catch (e) {
-      broken.push(name);
-      log(`✗ ${msgOf(e)}`);
+      // fix: #163 https://github.com/good7ob/g7b-cli/pull/163 (R1: only an entry that left the keychain needs the files)
+      if (e instanceof EntryLost) {
+        broken.push(name);
+        log(`✗ ${msgOf(e)}`);
+      } else {
+        failed += 1;
+        log(`✗ ${msgOf(e)}；处理好后重新运行 good7ob credentials repair${profileFlag(t)}`);
+      }
     }
   }
   if (broken.length) return failed + broken.length + (await fallBack(t, v, read, broken, log));
@@ -188,7 +195,7 @@ export async function repair(t: Target, ask: (q: string) => Promise<string>, log
   return failed;
 }
 
-/** After a failed rewrite: the credentials read go to the 0600 files; 1 when even that fails (said, not thrown). */
+/** After a rewrite lost an entry: the credentials read go to the 0600 files; 1 when even that fails (said, not thrown). */
 async function fallBack(t: Target, v: CredentialVault, read: Array<[string, string]>, broken: string[], log: (m: string) => void): Promise<number> {
   const names = read.map(([n]) => n).join(', ');
   try {
@@ -201,7 +208,7 @@ async function fallBack(t: Target, v: CredentialVault, read: Array<[string, stri
   updateListenStatus(t.cfg.directory(), { credentialErrorAt: undefined, credentialError: undefined });
   log(
     [
-      `! 钥匙串写入失败，为了不丢凭据，已把读到的 ${names} 写回 0600 文件（${t.cfg.directory()}），${label(t)}改用文件，钥匙串里的这些条目已删`,
+      `! 钥匙串写入失败，为了不丢凭据，已把读到的 ${names} 写回 0600 文件（${t.cfg.directory()}），${label(t)} 改用文件，钥匙串里的这些条目不再使用`,
       `下一步: good7ob service install${profileFlag(t)}（让服务重新启动并读一次）；钥匙串好了以后可以运行 good7ob credentials migrate${profileFlag(t)} 再搬回去`,
     ].join('\n')
   );
