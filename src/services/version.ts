@@ -41,3 +41,31 @@ export function upgradeNotice(response: { status?: number; data?: any } | undefi
     `  升级：${upgradeSteps(root)}`,
   ].join('\n');
 }
+
+/** Pending soft-upgrade notice to be printed to stderr after the command finishes. */
+let _pendingSoftUpgrade: string | null = null;
+
+/** Compare two semver strings; returns >0 if a > b, <0 if a < b, 0 if equal. Invalid strings sort as 0.0.0. */
+function compareSemVer(a: string, b: string): number {
+  const parse = (v: string) => v.trim().split('.').map((n) => parseInt(n, 10) || 0);
+  const [aMaj, aMin, aPat] = parse(a);
+  const [bMaj, bMin, bPat] = parse(b);
+  return aMaj !== bMaj ? aMaj - bMaj : aMin !== bMin ? aMin - bMin : aPat - bPat;
+}
+
+/**
+ * Called by the ApiClient response interceptor when the server sends X-Latest-CLI-Version.
+ * Records a soft-upgrade notice when the running CLI is behind, to be printed after the command.
+ */
+export function recordLatestVersion(latestVersion: string, root: string = INSTALL_ROOT): void {
+  if (!latestVersion || typeof latestVersion !== 'string') return;
+  if (compareSemVer(latestVersion, CLI_VERSION) <= 0) return;
+  _pendingSoftUpgrade = `  有新版本 ${latestVersion} 可用（当前 ${CLI_VERSION}），升级：${upgradeSteps(root)}`;
+}
+
+/** Returns the pending soft-upgrade notice (once), or null when already printed or not set. */
+export function takeSoftUpgradeNotice(): string | null {
+  const notice = _pendingSoftUpgrade;
+  _pendingSoftUpgrade = null;
+  return notice;
+}

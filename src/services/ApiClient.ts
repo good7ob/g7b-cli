@@ -9,7 +9,7 @@ import * as path from 'path';
 import configService, { ConfigService } from './ConfigService';
 import { API_KEY, CredentialVault } from './credentials';
 import { PROFILE_LOCK_ENV } from './profile';
-import { USER_AGENT, upgradeNotice } from './version';
+import { USER_AGENT, upgradeNotice, recordLatestVersion } from './version';
 import { SESSION_HEADER, sessionHeaderValue } from './session';
 import { longSafeTransformResponse } from '../utils/longSafeJson';
 
@@ -114,7 +114,11 @@ export class ApiClient {
 
     // Add response interceptor for error handling
     this.instance.interceptors.response.use(
-      (response) => response,
+      (response) => {
+        const latest = response.headers?.['x-latest-cli-version'];
+        if (latest) recordLatestVersion(latest);
+        return response;
+      },
       (error) => {
         const notice = upgradeNotice(error.response);
         if (notice) {

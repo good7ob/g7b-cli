@@ -59,7 +59,7 @@ import { registerDeliverableCommands } from './commands/deliverable';
 import { registerAutomationCommands } from './commands/automation';
 import { registerUcCommands } from './commands/uc';
 import { registerCompetitorCommands } from './commands/competitor';
-import { CLI_VERSION } from './services/version';
+import { CLI_VERSION, takeSoftUpgradeNotice } from './services/version';
 
 const program = new Command();
 
@@ -127,6 +127,13 @@ program.enablePositionalOptions();
 
 // arc-0015 §3: nothing moves to the keychain by itself; a person at a terminal hears about it once a day
 if (!isHookRun(process.argv) && !process.argv.includes('credentials') && plaintextHintDue(configService)) console.error(PLAINTEXT_HINT);
+
+// task #8: print soft upgrade notice to stderr after the command finishes (never on hook runs to avoid polluting pipe output)
+process.on('exit', () => {
+  if (isHookRun(process.argv)) return;
+  const notice = takeSoftUpgradeNotice();
+  if (notice) process.stderr.write(notice + '\n');
+});
 
 // Parse command line arguments
 program.parse(process.argv);
