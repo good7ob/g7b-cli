@@ -48,6 +48,9 @@ export class CredentialError extends Error {}
 /** A `rewrite` that failed after the old entry left the keychain (or may have): the value read before is the only copy. */
 export class EntryLost extends CredentialError {}
 
+/** A keychain call that did not answer in time. It may still go through: a prompt answered late, while this process runs. */
+export class KeychainTimeout extends CredentialError {}
+
 const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // ---------------------------------------------------------------- keychain backend
@@ -78,7 +81,7 @@ export async function withTimeout<T>(ms: number, what: string, run: (signal: Abo
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       ac.abort();
-      reject(new CredentialError(`${what}超时（${ms / 1000} 秒）：钥匙串可能锁着，或在等一个没人点的授权框`));
+      reject(new KeychainTimeout(`${what}超时（${ms / 1000} 秒）：钥匙串可能锁着，或在等一个没人点的授权框`));
     }, ms);
   });
   try {
@@ -366,7 +369,8 @@ export class CredentialVault {
   /**
    * `credentials repair` (§5.2): deletes and writes the entry again, so the keychain trusts the node running now
    * (an entry made by another node build asks for permission on every read). `EntryLost` once the old entry is (or
-   * may be) gone; any other failure left the entry in the keychain as it was.
+   * may be) gone; any other failure left the entry in the keychain as it was. `KeychainTimeout`: the delete timed
+   * out with the entry still there, for now (its prompt may be answered later: look again before leaving).
    */
   async rewrite(name: string, value: string): Promise<void> {
     const kc = await this.keychain();
@@ -376,6 +380,8 @@ export class CredentialVault {
     } catch (e) {
       // fix: #163 https://github.com/good7ob/g7b-cli/pull/163 (R1: a failed delete changed nothing; read back to be sure)
       if ((await kc.get(account).catch(() => undefined)) === value) {
+        // fix: #165 https://github.com/good7ob/g7b-cli/pull/165#issuecomment-8016351459 (a delete that timed out may still go through later)
+        if (e instanceof KeychainTimeout) throw new KeychainTimeout(`删除 ${account} 超时，条目眼下还在钥匙串里（${msgOf(e)}）`);
         throw new CredentialError(`删除 ${account} 失败，条目仍在钥匙串里，没有改动（${msgOf(e)}）`);
       }
       throw new EntryLost(`删除 ${account} 报错，读回时已不在钥匙串里或读不到（${msgOf(e)}）`);

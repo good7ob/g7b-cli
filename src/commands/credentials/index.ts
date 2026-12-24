@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import configService, { ConfigService } from '../../services/ConfigService';
-import { API_KEY, CredentialState, CredentialVault, EntryLost, REPAIR_HINT, STORE_ENV, StoreKind, credentialState } from '../../services/credentials';
+import { API_KEY, CredentialState, CredentialVault, EntryLost, KeychainTimeout, REPAIR_HINT, STORE_ENV, StoreKind, credentialState } from '../../services/credentials';
 import { PROFILES_DIR, PROFILE_LOCK_ENV, activeProfile, normalizeProfile, profileOption } from '../../services/profile';
 import { updateListenStatus } from '../agent/listenStatus';
 import { readSecret } from '../setup/index';
@@ -146,7 +146,8 @@ export function describeMigrate(rows: MigrateRow[], to: StoreKind, dryRun: boole
  * Re-writes every keychain entry of the data dir with the node running now; a key that cannot be read is asked for.
  * Everything is read first, so a write that fails after its delete still has the value: what was read then goes to
  * the 0600 files (the data dir moves to the file), after the other entries have been tried. Any other failure (a
- * delete refused, say) left that entry in the keychain: nothing goes to the files for it. Returns the failures.
+ * delete refused, say) left that entry in the keychain: nothing goes to the files for it, except a delete that timed
+ * out and, looked at again at the end, went through after all (its prompt answered late). Returns the failures.
  */
 export async function repair(t: Target, ask: (q: string) => Promise<string>, log: (m: string) => void): Promise<number> {
   // the entries config.json records, whatever GOOD7OB_CREDENTIAL_STORE says
@@ -174,6 +175,7 @@ export async function repair(t: Target, ask: (q: string) => Promise<string>, log
     read.push([name, value]);
   }
   const broken: string[] = [];
+  const timedOut: Array<[string, string]> = [];
   for (const [name, value] of read) {
     try {
       await v.rewrite(name, value);
@@ -185,14 +187,39 @@ export async function repair(t: Target, ask: (q: string) => Promise<string>, log
         log(`✗ ${msgOf(e)}`);
       } else {
         failed += 1;
-        log(`✗ ${msgOf(e)}；处理好后重新运行 good7ob credentials repair${profileFlag(t)}`);
+        if (e instanceof KeychainTimeout) {
+          timedOut.push([name, value]);
+          log(`✗ ${msgOf(e)}；授权框要是还开着，先点「拒绝」关掉`);
+        } else {
+          log(`✗ ${msgOf(e)}；处理好后重新运行 good7ob credentials repair${profileFlag(t)}`);
+        }
       }
     }
   }
+  // fix: #165 https://github.com/good7ob/g7b-cli/pull/165#issuecomment-8016351459 (a timed-out delete answered late still deletes: look again)
+  const late = await goneSince(v, timedOut, log);
+  failed -= late.length;
+  broken.push(...late);
   if (broken.length) return failed + broken.length + (await fallBack(t, v, read, broken, log));
+  // fix: #165 https://github.com/good7ob/g7b-cli/pull/165#issuecomment-8016351459 (an entry not fixed: no "service install" next, the error kept)
+  if (failed) {
+    log(`还有 ${failed} 条没修好，Runner 重启后多半还是读不到：处理好上面的 ✗ 再重新运行 good7ob credentials repair${profileFlag(t)}`);
+    return failed;
+  }
   updateListenStatus(t.cfg.directory(), { credentialErrorAt: undefined, credentialError: undefined });
   log(`下一步: good7ob service install${profileFlag(t)}（让服务重新启动并读一次）`);
-  return failed;
+  return 0;
+}
+
+/** The entries whose delete timed out, looked at again before leaving: those gone (or unreadable) since. */
+async function goneSince(v: CredentialVault, timedOut: Array<[string, string]>, log: (m: string) => void): Promise<string[]> {
+  const gone: string[] = [];
+  for (const [name, value] of timedOut) {
+    if ((await v.get(name).catch(() => undefined)) === value) continue;
+    gone.push(name);
+    log(`✗ ${v.account(name)} 删除超时之后已不在钥匙串里或读不到（授权框可能后来被点了「允许」）`);
+  }
+  return gone;
 }
 
 /** After a rewrite lost an entry: the credentials read go to the 0600 files; 1 when even that fails (said, not thrown). */
@@ -208,7 +235,7 @@ async function fallBack(t: Target, v: CredentialVault, read: Array<[string, stri
   updateListenStatus(t.cfg.directory(), { credentialErrorAt: undefined, credentialError: undefined });
   log(
     [
-      `! 钥匙串写入失败，为了不丢凭据，已把读到的 ${names} 写回 0600 文件（${t.cfg.directory()}），${label(t)} 改用文件，钥匙串里的这些条目不再使用`,
+      `! 为了不丢凭据，已把读到的 ${names} 写回 0600 文件（${t.cfg.directory()}），${label(t)} 改用文件，钥匙串里的这些条目不再使用`,
       `下一步: good7ob service install${profileFlag(t)}（让服务重新启动并读一次）；钥匙串好了以后可以运行 good7ob credentials migrate${profileFlag(t)} 再搬回去`,
     ].join('\n')
   );
