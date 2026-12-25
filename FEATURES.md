@@ -618,6 +618,12 @@ good7ob pm task list 4 --tag AI员工二期
 跳过验收直接完成（写任务动态与审计）；AI 员工不能跳过（2000）。`pm task submit-acceptance <id> [--summary <说明>]`
 显式提交验收（仅进行中的任务，否则 1007）。
 
+**AI 执行改为人工执行（backend #1960，prd-0071 `rp-pm-task-0110`）：** 任务离开过「未开始」以后，把执行人从 AI 改成人工
+（如 `--executor-type HUMAN`），服务端要求理由：`pm task update <id> --executor-type HUMAN --executor-id <用户 ID>
+--executor-change-reason <理由>`（1–500 字，请求字段 `executorChangeReason`）。只有任务创建人、负责人、属主、项目属主或项目创建人、
+组织 owner / 管理员能改（靠认领得来的属主、负责人不算，2000）；不带理由时服务端回 1000「把 AI 执行改为人工执行须填写理由」，
+命令行原样打出来、退出码 1。`--executor-change-reason` 要和 `--executor-type` 一起用，空或超过 500 字在本地先拒绝。
+
 **`pm task move` 选项：**
 
 任务 ID 支持空格或逗号分隔：`pm task move 871 872 --to-project 4` 或 `pm task move 871,872 --to-project 4`。

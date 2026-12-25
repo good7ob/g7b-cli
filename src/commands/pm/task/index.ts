@@ -116,6 +116,24 @@ export function executorFields(options: {
   return { executorType, executorId: raw };
 }
 
+/**
+ * backend #1960 (prd-0071 rp-pm-task-0110): turning a task that has left 未开始 from an AI over to a person needs a
+ * reason (1-500 chars); the server decides when (1000 without it, 2000 for whoever may not), so the CLI only checks it.
+ */
+export function executorChangeReasonFields(options: {
+  executorChangeReason?: string;
+  executorType?: string;
+}): Record<string, string> {
+  if (options.executorChangeReason === undefined) return {};
+  if (options.executorType === undefined) {
+    throw new InputError('--executor-change-reason 只能与 --executor-type 一起使用');
+  }
+  const reason = options.executorChangeReason.trim();
+  if (!reason) throw new InputError('--executor-change-reason 不能为空');
+  if (reason.length > MAX_REASON) throw new InputError(`--executor-change-reason 不能超过 ${MAX_REASON} 字`);
+  return { executorChangeReason: reason };
+}
+
 export function registerTaskCommands(pmCommand: Command) {
   const taskCommand = pmCommand
     .command('task')
@@ -364,6 +382,10 @@ export function registerTaskCommands(pmCommand: Command) {
     .option('--ai-employee <id>', 'Hand the task to this AI employee (executor AGENT, emp:<id>)')
     .option('--executor-type <type>', 'Executor type (HUMAN|AGENT)')
     .option('--executor-id <id>', 'Executor: user ID for HUMAN; AI employee ID / emp:<id> or agent id for AGENT')
+    .option(
+      '--executor-change-reason <text>',
+      'With --executor-type: why a started AI task is turned over to a person (1-500 chars; the server requires it then)'
+    )
     .option('--tag <name>', 'Replace ALL tags with these names (repeatable or comma-separated; missing ones are created)', collectTagList, [])
     .option('--tag-id <id>', 'Replace ALL tags with these tag IDs (repeatable or comma-separated)', collectTagList, [])
     .option('--add-tag <name>', 'Add a tag, keeping the others (repeatable or comma-separated; created if missing)', collectTagList, [])
@@ -375,6 +397,7 @@ export function registerTaskCommands(pmCommand: Command) {
         const body: any = {
           ...plannedDates(options),
           ...executorFields(options),
+          ...executorChangeReasonFields(options),
           ...skipAcceptanceFields(options),
           ...progressFields(options, true),
         };
