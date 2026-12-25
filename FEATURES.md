@@ -501,12 +501,12 @@ API 端点前缀：`/progress/projects`
 | 命令 | 说明 |
 |------|------|
 | `pm project list` | 列出项目，支持状态/关键词过滤、分页 |
-| `pm project get <id>` | 查看项目详情（进度、任务数、剩余天数等） |
+| `pm project get <id>` | 查看项目详情（进度及其口径和明细：已完成 / 计入、待验收、按状态估算、人工填写、缺工时；全部任务数、剩余天数等） |
 | `pm project create` | 创建项目（名称必填） |
 | `pm project update <id>` | 更新项目信息 |
 | `pm project delete <id>` | 软删除项目（需 `-f` 确认） |
 | `pm project archive <id>` | 归档项目（`--unarchive` 取消归档） |
-| `pm project recalculate <id>` | 根据任务完成度重新计算项目进度 |
+| `pm project recalculate <id>` | 按任务的有效进度重新计算项目进度，输出「重算前 → 重算后（按任务数 / 按预估工时）」 |
 | `pm project gantt <id>` | 获取 Gantt 图表数据 |
 | `pm project participants <id>` | 列出项目参与者 |
 | `pm project add-participant <project-id>` | 添加参与者（需 `--user-id`） |
