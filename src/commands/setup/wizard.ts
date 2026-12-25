@@ -422,7 +422,7 @@ export async function servicePreflight(d: SetupDeps, o: SetupOptions, tool: AiTo
       [
         `后台服务读不到 Claude Code 的登录状态（${r.detail}）。`,
         '请在另一个终端运行 claude setup-token，把生成的令牌（sk-ant-oat…）粘贴到这里；也可以粘贴 ANTHROPIC_API_KEY。',
-        `令牌写入配置档的凭据存储（系统钥匙串，没有钥匙串时是 ${path.join(e.profileDir, 'env')}；CLAUDE_CODE_OAUTH_TOKEN），只有后台服务使用。`,
+        `令牌写入${storeName(vaultOf(d, e).store(), e.profileDir)}（CLAUDE_CODE_OAUTH_TOKEN），只有后台服务使用。`,
       ].join('\n')
     );
     if (o.yes || !d.io.interactive) {
@@ -514,8 +514,8 @@ export async function runSetup(o: SetupOptions, d: SetupDeps): Promise<SetupResu
   }
 
   const spec = d.buildSpec({ profile: e.profile, os: d.sys.os, home: d.home });
-  // arc-0015 §3 / §5.2: a profile still in plaintext is offered the keychain; the service env must read it
-  await keychainStep(spec, d.sys, { yes: o.yes, ask: d.io.interactive ? (q) => d.io.ask(q) : undefined, log: d.io.log, warn: d.io.warn });
+  // arc-0015 §5.2: a profile in the keychain (asked for) must be readable in the service env; nothing is offered
+  await keychainStep(spec, d.sys, { log: d.io.log });
   await servicePreflight(d, o, tool, e, spec);
   const since = d.now();
   d.installService(spec, d.sys);

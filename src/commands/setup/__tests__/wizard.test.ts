@@ -31,6 +31,7 @@ import {
 import { registerSetupCommands } from '../index';
 import { HooksOptions, PartResult } from '../../agent/hooks/install';
 import { runCli } from '../../../utils/__tests__/cliHarness';
+import { fakeEntries, resetFakeKeyring } from '../../../__tests__/fakeKeyring';
 
 vi.mock('os', async () => {
   const actual = (await vi.importActual('os')) as typeof import('os');
@@ -459,6 +460,31 @@ describe('runSetup', () => {
     expect(out).not.toContain(EMPLOYEE_KEY);
     // tool check, login test, MCP, service preflight
     expect(h.calls.map((c) => c.cmd)).toEqual(['/bin/claude', '/bin/claude', 'npx', '/bin/claude']);
+  });
+
+  it('0.6.0: the key goes to the 0600 config.json, nothing asks about the keychain, even with one that works', async () => {
+    process.env.GOOD7OB_CREDENTIAL_STORE = ''; // the default store, not the tests' forced file (setup.ts)
+    resetFakeKeyring();
+    const h = harness();
+    const asked: string[] = [];
+    h.io = { ...h.io, ask: async (q) => (asked.push(q), null) };
+    h.installService = () => {
+      h.installed++;
+      updateListenStatus(profileDir(), { lastBeatAt: new Date(h.now() + 1).toISOString() });
+    };
+    try {
+      expect((await runSetup(opts(), h)).online).toBe(true);
+    } finally {
+      process.env.GOOD7OB_CREDENTIAL_STORE = 'file';
+    }
+    const file = path.join(profileDir(), 'config.json');
+    const disk = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    expect(disk.apiKey).toBe(EMPLOYEE_KEY);
+    expect(disk.credentials).toBeUndefined();
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(fakeEntries.size).toBe(0);
+    expect(asked).toEqual([]);
+    expect([...h.out, ...h.err].join('\n')).not.toContain('钥匙串');
   });
 
   it('--no-service --no-mcp stops after the forward command', async () => {

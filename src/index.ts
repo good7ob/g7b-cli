@@ -15,9 +15,6 @@ import { registerContentCommands } from './commands/content';
 import { registerQcCommands } from './commands/qc';
 import { registerConfigCommands } from './commands/config';
 import { registerCredentialsCommands } from './commands/credentials';
-import configService from './services/ConfigService';
-import { PLAINTEXT_HINT, plaintextHintDue } from './services/credentials';
-import { isHookRun } from './services/hookQuiet';
 import { registerPrdCommands } from './commands/prd';
 import { registerKbCommands } from './commands/kb';
 import { registerReqCommands } from './commands/req';
@@ -124,9 +121,6 @@ registerCompetitorCommands(program);
 // swallows a `--version` given after a subcommand (`release create --version 1.2.0` would
 // print the CLI version and exit). `good7ob --version` / `-V` still work.
 program.enablePositionalOptions();
-
-// arc-0015 §3: nothing moves to the keychain by itself; a person at a terminal hears about it once a day
-if (!isHookRun(process.argv) && !process.argv.includes('credentials') && plaintextHintDue(configService)) console.error(PLAINTEXT_HINT);
 
 // Parse command line arguments
 program.parse(process.argv);

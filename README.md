@@ -91,38 +91,37 @@ good7ob config reset
 
 > Note: the supported config keys are `api-url`, `api-key`, `user-id`, and `theme`.
 
-### Where credentials are stored (system keychain)
+### Where credentials are stored (0600 files, or the system keychain)
 
 The key (`api-key`), the webhook secret (`agent.forward.secret`) and a profile's model keys (`ANTHROPIC_API_KEY`,
 `CLAUDE_CODE_OAUTH_TOKEN`, …) live in one of these stores (arc-0015):
 
-- **System keychain**: macOS Keychain, Windows Credential Manager, Linux Secret Service (via `@napi-rs/keyring`). Service
-  `good7ob-cli`, one entry per credential, account `<scope>/<name>` (scope `default`, `flavor:<name>` or
-  `profile:<name>`). `config.json` then keeps only `credentials: { store, apiKeyHint, names }`, never the key.
-- **0600 files**: `config.json` and the profile's `env` file, as before. Used by data dirs from before, in CI, in
-  containers (the Docker runner) and wherever no keychain works (most Linux servers); a write there says
-  `本机没有可用的钥匙串，凭据存在 0600 文件里` once.
+- **0600 files** (the default): `config.json` and the profile's `env` file.
+- **System keychain** (only when asked for): macOS Keychain, Windows Credential Manager, Linux Secret Service (via
+  `@napi-rs/keyring`). Service `good7ob-cli`, one entry per credential, account `<scope>/<name>` (scope `default`,
+  `flavor:<name>` or `profile:<name>`). `config.json` then keeps only `credentials: { store, apiKeyHint, names }`,
+  never the key.
 - **Environment (read only)**: `GOOD7OB_API_KEY` (CI: nothing touches the keychain or the disk), and in a Runner child
   `GOOD7OB_MCP_KEY` (see the profile lock below).
 
-New credentials (`config set api-key`, `agent enroll`, `setup`) go to the keychain when it works. Nothing moves by itself:
-data dirs from before keep working from the files, and a terminal says once a day how to move them. Force a store with
-`GOOD7OB_CREDENTIAL_STORE=keychain|file` (keychain without a keychain is an error, never a silent file).
+New credentials (`config set api-key`, `agent enroll`, `setup`) go to the 0600 files; the keychain is not touched. To use
+the keychain, move a data dir with `credentials migrate --to keychain`, or set `GOOD7OB_CREDENTIAL_STORE=keychain` before
+a new data dir gets its first credential (keychain without a keychain is an error, never a silent file). A data dir
+already in the keychain (e.g. from 0.5.1) keeps reading and writing there. Nothing moves by itself.
 
 ```bash
 good7ob credentials status [--json]                 # each data dir: store, readable now, …abcd
-good7ob credentials migrate [--profile <n> | --all] [--dry-run]   # into the keychain: written + read back, then the plaintext goes
+good7ob credentials migrate [--profile <n> | --all] --to keychain [--dry-run]   # opt in: written + read back, then the plaintext goes
 good7ob credentials migrate --to file               # back to the files — do this before downgrading to an older CLI
 good7ob credentials repair [--profile <n>]          # in a terminal: re-write entries the Runner cannot read (exit 7)
 ```
 
-`service install` and `setup` offer to move a profile still in plaintext (default yes, `--yes` takes it) and check that
-the service's own environment can read the key; a fresh move it cannot read goes back to the files. A Runner (`agent
-listen`) reads its credentials once at start, within 10 s; if the keychain is locked, an entry is gone or a permission
-prompt nobody answers blocks it, it exits **7**, the service does not restart (like exit 6), and `service status` says
-to run `credentials repair`. macOS: a node from another build (e.g. after an nvm upgrade) may be asked for permission on
+`service install` and `setup` do not offer the keychain; for a profile in the keychain they check that the service's own
+environment can read the key, and stop if it cannot. A Runner (`agent listen`) reads its credentials once at start,
+within 10 s; if the keychain is locked, an entry is gone or a permission prompt nobody answers blocks it, it exits
+**7**, the service does not restart (like exit 6), and `service status` says to run `credentials repair`. macOS: a node from another build (e.g. after an nvm upgrade) may be asked for permission on
 read, which is what `repair` fixes; a Mac reached only over SSH (keychain locked) should use the files.
-This keeps keys out of `cat`, an agent's Read / Grep, backups and synced folders; it does not stop a program written to
+The keychain keeps keys out of `cat`, an agent's Read / Grep, backups and synced folders; it does not stop a program written to
 read the keychain as the same OS user.
 
 ## Version and forced upgrade

@@ -9,7 +9,7 @@ import { PROFILE_LOCK_ENV } from '../../../services/profile';
 import { readStdinLine, tokenArg } from '../../../utils/secretInput';
 import { runCli } from '../../../utils/__tests__/cliHarness';
 import { AsyncEntry, fakeEntries, fakeEntry, fakeFaults, fakeOps, keyOf, resetFakeKeyring } from '../../../__tests__/fakeKeyring';
-import { allTargets, describeMigrate, migrateTargets, registerCredentialsCommands, repair } from '../index';
+import { allTargets, describeMigrate, describeRow, migrateTargets, registerCredentialsCommands, repair, statusRows } from '../index';
 
 // the shared ConfigService (via the commands) must never read the real ~/.good7ob*
 vi.mock('os', async () => {
@@ -35,6 +35,18 @@ afterEach(() => {
   fs.rmSync(home, { recursive: true, force: true });
   resetFakeKeyring();
   vi.restoreAllMocks();
+});
+
+describe('credentials status (0.6.0)', () => {
+  it('a data dir on the 0600 files is fine as it is: no warning, no hint to move into the keychain', async () => {
+    writeProfile('org1-emp1', { apiKey: KEY });
+    const [row] = await statusRows(allTargets(home, {}).filter((t) => t.profile));
+    expect(row).toMatchObject({ profile: 'org1-emp1', credentialStore: 'file', credentialReadable: true, plaintext: true });
+    const text = describeRow(row);
+    expect(text).toContain('存在: 文件 …abcd，能读到');
+    expect(text).not.toContain('!');
+    expect(text).not.toContain('钥匙串');
+  });
 });
 
 describe('credentials migrate --all', () => {

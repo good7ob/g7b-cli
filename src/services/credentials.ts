@@ -2,22 +2,21 @@
  * Credential storage (arc-0015): the key (`apiKey`, a person's or an AI employee's), the webhook secret
  * (`agent.forward.secret`) and a profile's model keys (its `env` file) live in one of three stores:
  *
- *   keychain  macOS Keychain / Windows Credential Manager / Linux Secret Service, via @napi-rs/keyring. Service
- *             `good7ob-cli`, one entry per credential, account `<scope>/<name>` (scope: see flavor.ts
- *             credentialScope; name: `api-key`, `forward-secret`, `env/<NAME>`). config.json keeps only
+ *   file      the 0600 config.json / env file: the default (0.6.0).
+ *   keychain  macOS Keychain / Windows Credential Manager / Linux Secret Service, via @napi-rs/keyring, only when
+ *             asked for. Service `good7ob-cli`, one entry per credential, account `<scope>/<name>` (scope: see
+ *             flavor.ts credentialScope; name: `api-key`, `forward-secret`, `env/<NAME>`). config.json keeps only
  *             `credentials: { store, apiKeyHint, names, updatedAt }`, and the env file only what was added by hand.
- *   file      the 0600 config.json / env file, as before: data dirs from before, CI, containers, no keychain.
  *   env       read-only GOOD7OB_API_KEY / GOOD7OB_MCP_KEY, see ApiClient resolveApiKey.
  *
- * Which one (§2.3): GOOD7OB_CREDENTIAL_STORE=keychain|file, else what config.json records, else (a data dir with
- * plaintext from before) the file. A new credential in a data dir with neither goes to the keychain when it
- * works (`auto`), else to the file with one line of notice. Nothing moves by itself: `credentials migrate`.
+ * Which one: GOOD7OB_CREDENTIAL_STORE=keychain|file, else what config.json records (a data dir moved by
+ * `credentials migrate --to keychain`, or one 0.5.x put there), else the file. Nothing moves by itself.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { ConfigService, CredentialsRecord } from './ConfigService';
-import { ENV_FILE, PROFILE_LOCK_ENV, readEnvFile, writeEnvFile } from './profile';
+import { ENV_FILE, readEnvFile, writeEnvFile } from './profile';
 
 export type StoreKind = 'keychain' | 'file';
 
@@ -39,7 +38,6 @@ export const LISTEN_TIMEOUT_MS = 10_000;
 export const DEFAULT_TIMEOUT_MS = 60_000;
 
 export const NO_KEYCHAIN = '本机没有可用的钥匙串';
-export const NO_KEYCHAIN_NOTICE = `${NO_KEYCHAIN}，凭据存在 0600 文件里`;
 export const REPAIR_HINT = '运行 good7ob credentials repair';
 
 /** A credential that should be there cannot be read: keychain locked, a prompt nobody answers, an entry gone. */
@@ -106,13 +104,6 @@ export const nativeKeychain: KeychainFactory = async (timeoutMs, env) => {
   };
 };
 
-const truthy = (v: string | undefined) => !!v && !/^(0|false|no)$/i.test(v.trim());
-
-/** Docker / Podman: no keychain there, the file it is (the runner image reads it, docker/runner/entrypoint.sh). */
-export function inContainer(exists: (p: string) => boolean = fs.existsSync): boolean {
-  return exists('/.dockerenv') || exists('/run/.containerenv');
-}
-
 /** GOOD7OB_CREDENTIAL_STORE; a value other than keychain / file is an error, never ignored. */
 export function forcedStore(env: NodeJS.ProcessEnv): StoreKind | undefined {
   const v = env[STORE_ENV]?.trim().toLowerCase();
@@ -121,7 +112,7 @@ export function forcedStore(env: NodeJS.ProcessEnv): StoreKind | undefined {
   throw new Error(`${STORE_ENV} 只能是 keychain 或 file，收到: ${env[STORE_ENV]}`);
 }
 
-/** Writes, reads back and deletes a probe entry, each step within PROBE_TIMEOUT_MS. */
+/** Writes, reads back and deletes a probe entry, each step within PROBE_TIMEOUT_MS (before the keychain is used). */
 export async function keychainWorks(factory: KeychainFactory, env: NodeJS.ProcessEnv): Promise<boolean> {
   try {
     const kc = await factory(PROBE_TIMEOUT_MS, env);
@@ -134,12 +125,6 @@ export async function keychainWorks(factory: KeychainFactory, env: NodeJS.Proces
   } catch {
     return false;
   }
-}
-
-/** `auto` (§2.3 rows 3–4): not in CI, not in a container, the module loads and the probe passes. */
-export async function autoStore(factory: KeychainFactory, env: NodeJS.ProcessEnv, container = inContainer()): Promise<StoreKind> {
-  if (truthy(env.CI) || container) return 'file';
-  return (await keychainWorks(factory, env)) ? 'keychain' : 'file';
 }
 
 // ---------------------------------------------------------------- one data dir
@@ -155,10 +140,6 @@ export interface VaultOptions {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   keychain?: KeychainFactory;
-  /** Where the one-line notice goes when `auto` picks the file; default stderr. */
-  notice?: (line: string) => void;
-  /** Container check for `auto` (tests). */
-  container?: boolean;
 }
 
 export const hintOf = (key: string | undefined) => (key ? `…${key.slice(-4)}` : '');
@@ -265,19 +246,12 @@ export class CredentialVault {
     return toSecrets(entries, readEnvFile(this.cfg.directory()));
   }
 
-  /** The store a new credential goes to (§2.3), and whether to record that choice. */
-  private async targetStore(): Promise<{ store: StoreKind; pin: boolean }> {
-    const forced = forcedStore(this.env);
-    if (forced === 'keychain' && !(await keychainWorks(this.factory, this.env))) {
+  /** The store a new credential goes to: where they are read from; a forced keychain must work, never a silent file. */
+  private async targetStore(): Promise<StoreKind> {
+    if (forcedStore(this.env) === 'keychain' && !(await keychainWorks(this.factory, this.env))) {
       throw new CredentialError(`${STORE_ENV}=keychain，但${NO_KEYCHAIN}（或探测失败），不退回文件`);
     }
-    if (forced) return { store: forced, pin: !this.record() && !this.hasPlaintext() };
-    const recorded = this.record()?.store;
-    if (recorded) return { store: recorded, pin: false };
-    if (this.hasPlaintext()) return { store: 'file', pin: false };
-    const store = await autoStore(this.factory, this.env, this.o.container);
-    if (store === 'file') (this.o.notice ?? ((l) => console.error(l)))(NO_KEYCHAIN_NOTICE);
-    return { store, pin: true };
+    return this.store();
   }
 
   /**
@@ -285,9 +259,8 @@ export class CredentialVault {
    * config.json records it; a failure leaves config.json as it was.
    */
   async write(patch: Partial<Secrets>): Promise<StoreKind> {
-    const { store, pin } = await this.targetStore();
-    if (store === 'file') {
-      this.writeFile(patch, pin);
+    if ((await this.targetStore()) === 'file') {
+      this.writeFile(patch);
       return 'file';
     }
     const entries = toEntries(patch);
@@ -297,12 +270,11 @@ export class CredentialVault {
     return 'keychain';
   }
 
-  private writeFile(patch: Partial<Secrets>, pin: boolean): void {
+  private writeFile(patch: Partial<Secrets>): void {
     const agent = this.cfg.get('agent') ?? {};
     this.cfg.update({
       ...(patch.apiKey !== undefined ? { apiKey: patch.apiKey } : {}),
       ...(patch.forwardSecret !== undefined ? { agent: { ...agent, forward: { ...(agent.forward ?? {}), secret: patch.forwardSecret } } } : {}),
-      ...(pin ? { credentials: { store: 'file' as const, updatedAt: new Date().toISOString() } } : {}),
     });
     if (patch.env && Object.keys(patch.env).length) writeEnvFile(this.cfg.directory(), patch.env);
   }
@@ -478,35 +450,3 @@ export async function credentialState(v: CredentialVault, timeoutMs = LISTEN_TIM
 export function recordHasApiKey(raw: Record<string, any>): boolean {
   return !!raw.apiKey || (raw.credentials?.store === 'keychain' && Array.isArray(raw.credentials.names) && raw.credentials.names.includes(API_KEY));
 }
-
-// ---------------------------------------------------------------- the daily hint (§3)
-
-export const PLAINTEXT_HINT = '[good7ob] 凭据还是明文，运行 good7ob credentials migrate 改存钥匙串';
-export const HINT_FILE = 'credentials-hint-at';
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-/**
- * Whether to say PLAINTEXT_HINT now: a person at a terminal (not CI, not a container, not a Runner child), on a
- * machine that can have a keychain, a data dir from before with plaintext, and not said in the last day. Records
- * the time when it says yes. Best effort: never throws.
- */
-export function plaintextHintDue(
-  cfg: ConfigService,
-  o: { env?: NodeJS.ProcessEnv; isTTY?: boolean; now?: number; platform?: NodeJS.Platform } = {}
-): boolean {
-  const env = o.env ?? process.env;
-  const now = o.now ?? Date.now();
-  try {
-    if (!(o.isTTY ?? process.stderr.isTTY) || truthy(env.CI) || env[PROFILE_LOCK_ENV]?.trim() || inContainer()) return false;
-    if ((o.platform ?? process.platform) === 'linux' && !env.DBUS_SESSION_BUS_ADDRESS) return false; // no Secret Service
-    if (cfg.get('credentials') || !new CredentialVault(cfg, { env }).hasPlaintext()) return false;
-    const file = path.join(cfg.directory(), HINT_FILE);
-    const last = fs.existsSync(file) ? Date.parse(fs.readFileSync(file, 'utf-8').trim()) : NaN;
-    if (now - last < DAY_MS) return false;
-    fs.writeFileSync(file, `${new Date(now).toISOString()}\n`, { mode: 0o600 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-

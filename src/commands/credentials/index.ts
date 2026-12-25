@@ -86,11 +86,10 @@ export async function statusRows(targets: Target[]): Promise<StatusRow[]> {
   return rows;
 }
 
-function describeRow(r: StatusRow): string {
+/** 0.6.0: the 0600 files are the default, so plaintext there is no warning (the keychain is opt-in). */
+export function describeRow(r: StatusRow): string {
   const readable = r.credentialReadable ? '能读到' : `读不到（${r.credentialError}）`;
-  const lines = [`${label(r)}（${r.dataDir}）`, `  存在: ${storeLabel(r.credentialStore)}${r.apiKeyHint ? ` ${r.apiKeyHint}` : ''}，${readable}`];
-  if (r.credentialStore === 'file' && r.plaintext) lines.push(`  ! 明文：运行 good7ob credentials migrate${profileFlag(r)} 改存钥匙串`);
-  return lines.join('\n');
+  return [`${label(r)}（${r.dataDir}）`, `  存在: ${storeLabel(r.credentialStore)}${r.apiKeyHint ? ` ${r.apiKeyHint}` : ''}，${readable}`].join('\n');
 }
 
 // ---------------------------------------------------------------- migrate
