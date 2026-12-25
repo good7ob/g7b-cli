@@ -621,8 +621,11 @@ The file is sent exactly as it is on disk (UTF-8, no trimming, no newline conver
 # List projects
 good7ob pm project list
 
-# Show one project
+# Show one project: progress with its basis and breakdown (completed / counted, awaiting acceptance, estimated, manual, missing hours)
 good7ob pm project get 123
+
+# Recalculate a project's progress from its tasks' effective progress: prints before → after and the basis
+good7ob pm project recalculate 123
 
 # List tasks in a project
 good7ob pm task list 123
