@@ -8,7 +8,6 @@ import { Command } from 'commander';
 import * as fs from 'fs';
 import { ConfigService } from '../../services/ConfigService';
 import { CredentialVault, KeychainFactory, credentialState } from '../../services/credentials';
-import { terminalIo } from '../setup/index';
 import { HEARTBEAT_TIMEOUT_MS, heartbeatProblem, waitForHeartbeat } from '../setup/wizard';
 import { profileOption } from '../../services/profile';
 import {
@@ -43,8 +42,6 @@ function profileOf(flag: string | undefined): string | undefined {
 export interface ServiceCommandDeps {
   sys: () => Sys;
   spec: (profile: string | undefined, sys: Sys) => ServiceSpec;
-  /** A yes / no question on the terminal; `null` = no terminal. */
-  ask?: (question: string) => Promise<string | null>;
   keychain?: KeychainFactory;
   /** Clock and wait while install waits for the first heartbeat (tests); default the real ones. */
   now?: () => number;
@@ -54,14 +51,6 @@ export interface ServiceCommandDeps {
 export const defaultServiceDeps: ServiceCommandDeps = {
   sys: realSys,
   spec: (profile, sys) => buildSpec({ profile, os: sys.os }),
-  ask: async (q) => {
-    const io = terminalIo();
-    try {
-      return await io.ask(q);
-    } finally {
-      io.close?.();
-    }
-  },
 };
 
 export function describeInstall(spec: ServiceSpec, sys: Sys, r: ReturnType<typeof install>): string {
@@ -109,7 +98,7 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
     )
     .option('--profile <name>', 'Profile to run (default: the global --profile / GOOD7OB_PROFILE, else the default data dir)')
     .option('--dry-run', 'Print the files and commands without writing or running anything')
-    .option('--yes', 'Move plaintext credentials into the system keychain without asking (the default answer)')
+    .option('--yes', 'No effect since 0.6.0 (install no longer offers the keychain); still accepted for scripts')
     .action(async (opts) => {
       let offline: string | undefined;
       try {
@@ -119,7 +108,7 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
         const missing = notReady(spec);
         if (missing && !opts.dryRun) throw new Error(missing);
         if (missing) console.error(`! ${missing}`);
-        if (!opts.dryRun) await keychainStep(spec, sys, { yes: !!opts.yes, ask: deps.ask, keychain: deps.keychain });
+        if (!opts.dryRun) await keychainStep(spec, sys, { keychain: deps.keychain });
         const since = (deps.now ?? Date.now)();
         console.log(describeInstall(spec, sys, install(spec, sys, { dryRun: !!opts.dryRun })));
         if (!opts.dryRun) offline = await awaitOnline(spec, sys, since, deps);

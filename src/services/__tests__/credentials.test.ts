@@ -8,16 +8,11 @@ import {
   CredentialError,
   CredentialVault,
   FORWARD_SECRET,
-  HINT_FILE,
   Keychain,
   KeychainFactory,
-  NO_KEYCHAIN_NOTICE,
   STORE_ENV,
-  autoStore,
   envCredential,
-  inContainer,
   nativeKeychain,
-  plaintextHintDue,
   recordHasApiKey,
   withTimeout,
 } from '../credentials';
@@ -65,60 +60,91 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('choosing the store (arc-0015 §2.3)', () => {
-  it('auto: the keychain when the probe works; the file in CI, in a container, without the module or a working probe', async () => {
-    const ok = memoryKeychain();
-    expect(await autoStore(ok.factory, {}, false)).toBe('keychain');
-    expect(ok.entries.size).toBe(0); // the probe entry is deleted again
-    expect(await autoStore(ok.factory, { CI: 'true' }, false)).toBe('file');
-    expect(await autoStore(ok.factory, { CI: 'false' }, false)).toBe('keychain');
-    expect(await autoStore(ok.factory, {}, true)).toBe('file');
-    expect(await autoStore(memoryKeychain({ works: false }).factory, {}, false)).toBe('file');
-    const broken: KeychainFactory = async () => ({ get: async () => 'other', set: async () => undefined, delete: async () => true });
-    expect(await autoStore(broken, {}, false)).toBe('file');
-  });
-
-  it('a container is /.dockerenv or /run/.containerenv', () => {
-    expect(inContainer((p) => p === '/.dockerenv')).toBe(true);
-    expect(inContainer((p) => p === '/run/.containerenv')).toBe(true);
-    expect(inContainer(() => false)).toBe(false);
-  });
-
-  it('a new data dir: auto picks the keychain and records it; no keychain = the file, one line of notice, recorded too', async () => {
+describe('choosing the store (0.6.0: the 0600 files by default, the keychain only when asked for)', () => {
+  /** A keychain that records whether it was touched at all. */
+  const watched = () => {
     const kc = memoryKeychain();
-    expect(await new CredentialVault(cfgOf(), { env: NO_FORCE, keychain: kc.factory, container: false }).write({ apiKey: KEY })).toBe('keychain');
-    expect(onDisk().credentials.store).toBe('keychain');
+    const seen = { touched: false };
+    const factory: KeychainFactory = async (...a) => ((seen.touched = true), kc.factory(...a));
+    return { ...kc, factory, seen };
+  };
+  const mode = (file: string) => fs.statSync(file).mode & 0o777;
 
-    const notices: string[] = [];
-    const none = new CredentialVault(cfgOf('p2'), { env: NO_FORCE, keychain: memoryKeychain({ works: false }).factory, container: false, notice: (l) => notices.push(l) });
-    expect(await none.write({ apiKey: KEY })).toBe('file');
-    expect(notices).toEqual([NO_KEYCHAIN_NOTICE]);
-    expect(onDisk('p2')).toMatchObject({ apiKey: KEY, credentials: { store: 'file' } });
+  it('a new data dir: the 0600 files, without probing or touching the keychain, and no notice', async () => {
+    const kc = watched();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const v = new CredentialVault(cfgOf(), { env: NO_FORCE, keychain: kc.factory });
+    expect(await v.write({ apiKey: KEY, forwardSecret: 'whsec_TEST', env: { ANTHROPIC_API_KEY: MODEL } })).toBe('file');
+    expect(kc.seen.touched).toBe(false);
+    expect(kc.entries.size).toBe(0);
+    expect(errors).not.toHaveBeenCalled();
+    expect(onDisk()).toMatchObject({ apiKey: KEY, agent: { forward: { secret: 'whsec_TEST' } } });
+    expect(onDisk().credentials).toBeUndefined();
+    expect(fs.readFileSync(path.join(dirOf(), 'env'), 'utf-8')).toContain(MODEL);
+    expect(mode(path.join(dirOf(), 'config.json'))).toBe(0o600);
+    expect(mode(path.join(dirOf(), 'env'))).toBe(0o600);
+    expect(v.store()).toBe('file');
+    expect(await v.readAll()).toEqual({ apiKey: KEY, forwardSecret: 'whsec_TEST', env: { ANTHROPIC_API_KEY: MODEL } });
   });
 
-  it('a data dir from before (plaintext, nothing recorded) stays on the file, without probing', async () => {
+  it('the default data dir too (no profile): the 0600 config.json', async () => {
+    const kc = watched();
+    const cfg = cfgOf(null);
+    expect(await new CredentialVault(cfg, { env: NO_FORCE, keychain: kc.factory }).write({ apiKey: KEY })).toBe('file');
+    expect(kc.seen.touched).toBe(false);
+    expect(mode(path.join(cfg.directory(), 'config.json'))).toBe(0o600);
+  });
+
+  it('a data dir from before (plaintext, nothing recorded) stays on the file, without touching the keychain', async () => {
     const legacy = cfgOf();
     legacy.update({ apiKey: 'g7k_OLD_KEY_1111' });
-    let probed = false;
-    const spy: KeychainFactory = async (...a) => ((probed = true), memoryKeychain().factory(...a));
-    const v = new CredentialVault(legacy, { env: NO_FORCE, keychain: spy, container: false });
+    const kc = watched();
+    const v = new CredentialVault(legacy, { env: NO_FORCE, keychain: kc.factory });
     expect(await v.write({ apiKey: KEY })).toBe('file');
-    expect(probed).toBe(false);
+    expect(kc.seen.touched).toBe(false);
     expect(onDisk().apiKey).toBe(KEY);
-    expect(onDisk().credentials).toBeUndefined(); // still a data dir from before: `migrate` / the daily hint apply
+    expect(onDisk().credentials).toBeUndefined();
   });
 
-  it('GOOD7OB_CREDENTIAL_STORE wins; keychain without a keychain is an error, not a silent file; other values are refused', async () => {
-    const v = (env: NodeJS.ProcessEnv, f = memoryKeychain().factory) => new CredentialVault(cfgOf(), { env, keychain: f, container: false });
+  it('the keychain only when asked for: GOOD7OB_CREDENTIAL_STORE=keychain; without a keychain that is an error, not a silent file', async () => {
+    const kc = memoryKeychain();
+    expect(await new CredentialVault(cfgOf(), { env: { [STORE_ENV]: 'keychain' }, keychain: kc.factory }).write({ apiKey: KEY })).toBe('keychain');
+    expect(kc.entries.get('profile:org1-emp42/api-key')).toBe(KEY);
+    expect(onDisk().credentials.store).toBe('keychain');
+    expect(onDisk().apiKey).toBeUndefined();
+    const none = new CredentialVault(cfgOf('p2'), { env: { [STORE_ENV]: 'keychain' }, keychain: memoryKeychain({ works: false }).factory });
+    await expect(none.write({ apiKey: KEY })).rejects.toThrow('不退回文件');
+    expect(new CredentialVault(cfgOf('p2'), { env: NO_FORCE }).hasApiKey()).toBe(false);
+  });
+
+  it('GOOD7OB_CREDENTIAL_STORE=file is the file; other values are refused', async () => {
+    const v = (env: NodeJS.ProcessEnv) => new CredentialVault(cfgOf(), { env, keychain: memoryKeychain().factory });
     expect(await v({ [STORE_ENV]: 'file' }).write({ apiKey: KEY })).toBe('file');
-    await expect(v({ [STORE_ENV]: 'keychain' }, memoryKeychain({ works: false }).factory).write({ apiKey: KEY })).rejects.toThrow('不退回文件');
     expect(() => v({ [STORE_ENV]: 'vault' }).store()).toThrow(STORE_ENV);
   });
 
-  it('a recorded store wins over auto', async () => {
+  it('a data dir already in the keychain (0.5.x) is still read from it, and its new credentials go there too', async () => {
+    const kc = memoryKeychain();
     const cfg = cfgOf();
-    cfg.update({ credentials: { store: 'file' } });
-    expect(await new CredentialVault(cfg, { env: NO_FORCE, keychain: memoryKeychain().factory, container: false }).write({ apiKey: KEY })).toBe('file');
+    cfg.update({ credentials: { store: 'keychain', apiKeyHint: '…abcd', names: [API_KEY, envCredential('ANTHROPIC_API_KEY')] } });
+    kc.entries.set('profile:org1-emp42/api-key', KEY);
+    kc.entries.set('profile:org1-emp42/env/ANTHROPIC_API_KEY', MODEL);
+    const v = new CredentialVault(cfg, { env: NO_FORCE, keychain: kc.factory });
+    expect(v.store()).toBe('keychain');
+    expect(v.hasApiKey()).toBe(true);
+    expect(v.apiKeyHint()).toBe('…abcd');
+    expect(await v.get(API_KEY)).toBe(KEY);
+    expect(await v.readAll()).toEqual({ apiKey: KEY, env: { ANTHROPIC_API_KEY: MODEL } });
+    expect(await v.write({ forwardSecret: 'whsec_TEST' })).toBe('keychain');
+    expect(kc.entries.get('profile:org1-emp42/forward-secret')).toBe('whsec_TEST');
+    expect(fs.readFileSync(path.join(dirOf(), 'config.json'), 'utf-8')).not.toContain('whsec_TEST');
+  });
+});
+
+describe('no hint to move into the keychain (0.6.0)', () => {
+  it('the daily plaintext hint is gone from the module', async () => {
+    const mod = await import('../credentials');
+    for (const gone of ['plaintextHintDue', 'PLAINTEXT_HINT', 'HINT_FILE', 'autoStore']) expect(mod).not.toHaveProperty(gone);
   });
 });
 
@@ -274,30 +300,5 @@ describe('timeouts (arc-0015 §5.2)', () => {
 
   it('any other failure of the native call becomes a CredentialError too', async () => {
     await expect(withTimeout(1000, '读取钥匙串', async () => Promise.reject(new Error('Platform secure storage failure')))).rejects.toBeInstanceOf(CredentialError);
-  });
-});
-
-describe('the daily plaintext hint (arc-0015 §3)', () => {
-  const at = Date.parse('2026-12-24T00:00:00Z');
-  const tty = { env: {}, isTTY: true, platform: 'darwin' as NodeJS.Platform };
-
-  it('once a day, in a terminal, for a data dir from before with plaintext', () => {
-    const cfg = cfgOf();
-    cfg.update({ apiKey: KEY });
-    expect(plaintextHintDue(cfg, { ...tty, now: at })).toBe(true);
-    expect(fs.readFileSync(path.join(dirOf(), HINT_FILE), 'utf-8')).toContain('2026-12-24');
-    expect(plaintextHintDue(cfg, { ...tty, now: at + 60_000 })).toBe(false);
-    expect(plaintextHintDue(cfg, { ...tty, now: at + 25 * 3600_000 })).toBe(true);
-  });
-
-  it('never in CI, a Runner child, without a terminal, on Linux without a session bus, or once a store is recorded', () => {
-    const cfg = cfgOf();
-    cfg.update({ apiKey: KEY });
-    expect(plaintextHintDue(cfg, { ...tty, now: at, env: { CI: 'true' } })).toBe(false);
-    expect(plaintextHintDue(cfg, { ...tty, now: at, env: { GOOD7OB_PROFILE_LOCK: 'org1-emp42' } })).toBe(false);
-    expect(plaintextHintDue(cfg, { ...tty, now: at, isTTY: false })).toBe(false);
-    expect(plaintextHintDue(cfg, { ...tty, now: at, platform: 'linux' })).toBe(false);
-    cfg.update({ credentials: { store: 'file' } });
-    expect(plaintextHintDue(cfg, { ...tty, now: at })).toBe(false);
   });
 });

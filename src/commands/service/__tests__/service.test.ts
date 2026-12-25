@@ -418,7 +418,7 @@ describe('credentials in the keychain (arc-0015 §5.2)', () => {
     expect(notReady(spec('darwin'))).toBeUndefined();
   });
 
-  describe('install offers the keychain and checks the service can read it', () => {
+  describe('install no longer offers the keychain (0.6.0); a profile already in it must be readable by the service', () => {
     const kc = () => {
       const entries = new Map<string, string>();
       return { entries, factory: async () => ({ get: async (a: string) => entries.get(a) ?? null, set: async (a: string, v: string) => void entries.set(a, v), delete: async (a: string) => entries.delete(a) }) };
@@ -433,34 +433,60 @@ describe('credentials in the keychain (arc-0015 §5.2)', () => {
       },
     });
 
-    it('yes: moved, and the service environment reads it', async () => {
+    it('a profile in plaintext, a keychain that works, even with yes: nothing moved, nothing asked, no keychain check', async () => {
       const dir = plaintext();
       const k = kc();
+      const asked: string[] = [];
       const sys = fakeSys('darwin', reads(true));
-      await keychainStep(spec('darwin'), sys, { yes: true, keychain: k.factory, env, log: () => undefined });
-      expect(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf-8')).credentials.store).toBe('keychain');
-      expect(k.entries.get('profile:org115-emp41/api-key')).toBe('g7k_TEST_KEY_0000');
-      expect(sys.calls.some((c) => c.endsWith('agent status --json'))).toBe(true);
-    });
-
-    it('moved but unreadable in the service environment: back to the file', async () => {
-      const dir = plaintext();
-      const k = kc();
-      const warnings: string[] = [];
-      await keychainStep(spec('darwin'), fakeSys('darwin', reads(false)), { yes: true, keychain: k.factory, env, log: () => undefined, warn: (m) => warnings.push(m) });
-      expect(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf-8'))).toMatchObject({ apiKey: 'g7k_TEST_KEY_0000', credentials: { store: 'file' } });
+      const opts = { yes: true, ask: async (q: string) => (asked.push(q), 'y'), keychain: k.factory, env, log: () => undefined };
+      await keychainStep(spec('darwin'), sys, opts as Parameters<typeof keychainStep>[2]);
+      const disk = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf-8'));
+      expect(disk.apiKey).toBe('g7k_TEST_KEY_0000');
+      expect(disk.credentials).toBeUndefined();
       expect(k.entries.size).toBe(0);
-      expect(warnings.join('\n')).toContain('已改回文件');
+      expect(asked).toEqual([]);
+      expect(sys.calls).toEqual([]);
     });
 
-    it('no terminal and no --yes: nothing moves; an older keychain store the service cannot read stops the install', async () => {
-      const dir = plaintext();
-      await keychainStep(spec('darwin'), fakeSys('darwin'), { keychain: kc().factory, env });
-      expect(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf-8')).apiKey).toBe('g7k_TEST_KEY_0000');
-
+    it('a profile already in the keychain: the service environment reads it, or the install stops with repair', async () => {
       writeProfile('org115-emp41', { credentials: { store: 'keychain', names: ['api-key'] }, agent: { forward: { command: 'true' } } });
+      const logs: string[] = [];
+      const sys = fakeSys('darwin', reads(true));
+      await keychainStep(spec('darwin'), sys, { keychain: kc().factory, env, log: (m) => logs.push(m) });
+      expect(sys.calls.some((c) => c.endsWith('agent status --json'))).toBe(true);
+      expect(logs.join('\n')).toContain('后台服务环境下能读到钥匙串里的 Key');
       await expect(keychainStep(spec('darwin'), fakeSys('darwin', reads(false)), { keychain: kc().factory, env })).rejects.toThrow('credentials repair');
     });
+  });
+
+  it('service install --yes is still accepted, and asks nothing about the keychain', async () => {
+    const dir = writeProfile('p1', { apiKey: 'g7k_TEST_KEY_0000', agent: { forward: { command: 'x {taskId}' } } });
+    process.env.GOOD7OB_CREDENTIAL_STORE = ''; // the default store, not the tests' forced file (setup.ts)
+    let clock = Date.parse('2026-12-24T00:00:00Z');
+    const asked: string[] = [];
+    const k = { entries: new Map<string, string>() };
+    const d: ServiceCommandDeps & { ask: (q: string) => Promise<string> } = {
+      sys: () => fakeSys('linux'),
+      spec: (profile, s) => buildSpec({ profile, os: s.os, home, nodePath: '/n/node', cliEntry: '/c/index.js', pathEnv: '', toolPaths: [] }),
+      ask: async (q) => (asked.push(q), 'y'),
+      keychain: async () => ({ get: async (a) => k.entries.get(a) ?? null, set: async (a, v) => void k.entries.set(a, v), delete: async (a) => k.entries.delete(a) }),
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+        updateListenStatus(dir, { lastBeatAt: new Date(clock).toISOString() });
+      },
+    };
+    try {
+      const r = await runCli((p) => registerServiceCommands(p, d), ['service', 'install', '--profile', 'p1', '--yes']);
+      expect(r.exitCode).toBeUndefined();
+      expect(r.stdout).toContain('✓ 已上线：配置档 p1');
+      expect(`${r.stdout}${r.stderr}`).not.toContain('钥匙串');
+    } finally {
+      process.env.GOOD7OB_CREDENTIAL_STORE = 'file';
+    }
+    expect(asked).toEqual([]);
+    expect(k.entries.size).toBe(0);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf-8')).apiKey).toBe('g7k_TEST_KEY_0000');
   });
 });
 

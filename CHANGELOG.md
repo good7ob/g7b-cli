@@ -3,6 +3,25 @@
 Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is pushed; the tarball is
 `good7ob-cli.tgz` on the GitHub release (see [README](README.md#install)). The version lives in `package.json`.
 
+## 0.6.0
+
+### Credentials: the 0600 files by default, the keychain only when asked for
+- New credentials (`config set api-key`, `agent enroll`, `setup`) go to the 0600 `config.json` / profile `env` file
+  again, on every machine. The keychain is not probed or touched unless it is asked for: run
+  `good7ob credentials migrate [--profile <n> | --all] --to keychain`, or set `GOOD7OB_CREDENTIAL_STORE=keychain`
+  (for a new data dir; an existing one is moved with `migrate`). `GOOD7OB_CREDENTIAL_STORE=keychain` without a working
+  keychain is still an error, never a silent file.
+- Data dirs already in the keychain (moved there, or a fresh data dir under 0.5.1) keep working from it, and their new
+  credentials keep going there. `credentials migrate --to file` brings them back to the files.
+- `setup` and `service install` no longer offer to move plaintext into the keychain. They still check that the
+  service's own environment can read a key in the keychain. `service install --yes` is still accepted and does
+  nothing. The once-a-day hint in a terminal, and the `! 明文` line of `credentials status`, are gone.
+
+### Task executor change reason (#171; backend #1960)
+- `pm task update <id> --executor-type HUMAN --executor-id <user> --executor-change-reason <text>`: turning a task that
+  has left 未开始 from an AI over to a person needs a reason (1–500 characters; the server answers 1000 without it).
+  The option only goes with `--executor-type`; empty or longer than 500 characters is refused locally.
+
 ## 0.5.1
 
 **Downgrading** to 0.5.0 or older: run `good7ob credentials migrate --to file` (with `--profile <name>` for each

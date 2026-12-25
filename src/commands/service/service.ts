@@ -9,7 +9,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { currentFlavor, dataDir } from '../../services/flavor';
 import { ConfigService } from '../../services/ConfigService';
-import { CredentialVault, KeychainFactory, REPAIR_HINT, autoStore, forcedStore, nativeKeychain, recordHasApiKey } from '../../services/credentials';
+import { CredentialVault, KeychainFactory, REPAIR_HINT, nativeKeychain, recordHasApiKey } from '../../services/credentials';
 import { RUNNER_LOG } from '../../services/profile';
 import { onPath } from '../agent/enroll';
 import { ListenStatus, readListenStatus, updateListenStatus } from '../agent/listenStatus';
@@ -39,8 +39,6 @@ export interface RunResult {
   stdout: string;
   stderr: string;
 }
-
-const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export interface Sys {
   os: ServiceOs;
@@ -434,49 +432,20 @@ export function serviceReadsKey(s: ServiceSpec, sys: Sys): { ok: boolean; why?: 
 }
 
 /**
- * arc-0015 §3 / §5.2, before the service starts: a data dir still in plaintext is offered the keychain (default
- * yes); then, with the keychain, the service's own environment must read the key. A fresh move that the service
- * cannot read goes back to the file; an older keychain store that it cannot read stops the install.
+ * arc-0015 §5.2, before the service starts: a data dir in the keychain (asked for: `credentials migrate --to
+ * keychain`, GOOD7OB_CREDENTIAL_STORE=keychain, or 0.5.x) must be readable in the service's own environment, else
+ * the install stops. Nothing is offered or moved (0.6.0: the 0600 files are the default).
  */
 export async function keychainStep(
   spec: ServiceSpec,
   sys: Sys,
-  o: {
-    yes?: boolean;
-    /** A yes / no question on the terminal; `null` = no terminal (then nothing is moved). */
-    ask?: (question: string) => Promise<string | null>;
-    keychain?: KeychainFactory;
-    env?: NodeJS.ProcessEnv;
-    log?: (m: string) => void;
-    warn?: (m: string) => void;
-  } = {}
+  o: { keychain?: KeychainFactory; env?: NodeJS.ProcessEnv; log?: (m: string) => void } = {}
 ): Promise<void> {
-  const env = o.env ?? process.env;
-  const keychain = o.keychain ?? nativeKeychain;
   const log = o.log ?? ((m: string) => console.log(m));
-  const warn = o.warn ?? ((m: string) => console.error(m));
-  const v = new CredentialVault(new ConfigService({ profile: spec.profile ?? null, homeDir: spec.home }), { keychain, env });
-  let moved: string[] = [];
-  const offer = !v.cfg.get('credentials') && v.hasPlaintext() && !forcedStore(env) && (await autoStore(keychain, env)) === 'keychain';
-  if (offer) {
-    const answer = o.yes ? 'y' : (await o.ask?.('凭据还是明文，改存系统钥匙串？[Y/n] ')) ?? null;
-    if (answer !== null && !/^n/i.test(answer.trim())) {
-      try {
-        moved = await v.migrate('keychain');
-        log(`✓ 已改存系统钥匙串: ${moved.join(', ')}`);
-      } catch (e) {
-        warn(`! 没有改存钥匙串，仍用文件: ${msgOf(e)}`);
-      }
-    }
-  }
+  const v = new CredentialVault(new ConfigService({ profile: spec.profile ?? null, homeDir: spec.home }), { keychain: o.keychain ?? nativeKeychain, env: o.env ?? process.env });
   if (v.store() !== 'keychain') return;
   const r = serviceReadsKey(spec, sys);
   if (r.ok) return log('✓ 后台服务环境下能读到钥匙串里的 Key');
-  if (moved.length) {
-    await v.migrate('file');
-    warn(`! 后台服务环境下读不到钥匙串里的 Key（${r.why}），已改回文件`);
-    return;
-  }
   throw new Error(
     `后台服务环境下读不到钥匙串里的 Key（${r.why}）：${REPAIR_HINT}；只用 SSH 登录、没有图形登录的机器可以运行 good7ob credentials migrate${spec.profile ? ` --profile ${spec.profile}` : ''} --to file`
   );

@@ -389,8 +389,8 @@ async function save(
       hostProvidesModel: r.hostProvidesModel,
     },
   });
-  // arc-0015 §3: the key and the model keys go straight to the credential store (keychain when it works), no
-  // plaintext first. ConfigService.saveConfig only warns on a failed write: read it back so a lost key is never
+  // arc-0015 §3: the key and the model keys go straight to the credential store (the 0600 files unless the keychain
+  // was asked for). ConfigService.saveConfig only warns on a failed write: read it back so a lost key is never
   // reported as success.
   const { values, skipped } = modelKeyEnv(r.modelKeys);
   const credentialStore = await new CredentialVault(target).write({ apiKey: r.key, env: values });
