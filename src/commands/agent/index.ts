@@ -567,7 +567,7 @@ export function registerAgentCommands(program: Command) {
     .description('Finish the task and free the local slot. A slot holding a run step reports `run step done` (the run engine moves the task); otherwise the task status is set directly')
     .option('--status <status>', 'Target status (e.g. awaiting_completion_approval for gated tasks); for a run step only `blocked` is used: the step fails as BLOCKED (waiting on a person)', 'completed')
     .option('--summary <text>', 'Run step: completion summary (≤ 500 chars)')
-    .option('--pr <url>', 'Run step: PR link (repeatable)', collect, [])
+    .option('--pr <url>', 'Run step: PR link, https:// only (repeatable)', collect, [])
     .option('--no-step', 'Even when the slot holds a run step, set the task status directly (old path; the run engine follows the task status)')
     .action(async (taskId, opts, cmd: Command) => {
       let id: number;
