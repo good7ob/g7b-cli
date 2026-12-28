@@ -1,6 +1,29 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { registerWhoamiCommands } from '../index';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { HOOKS_HINT, registerWhoamiCommands } from '../index';
 import { bizError, ok, runCli } from '../../../utils/__tests__/cliHarness';
+import { withManagedHooks } from '../../agent/hooks/settingsHooks';
+
+// whoami reads ~/.claude/settings.json and ./.claude/settings.json: keep both in temp dirs
+vi.mock('os', async () => {
+  const actual = (await vi.importActual('os')) as typeof import('os');
+  const homedir = () => (globalThis as { __agentTestHome?: string }).__agentTestHome ?? '/nonexistent-test-home';
+  return { ...actual, default: { ...actual, homedir }, homedir };
+});
+let tmpHome: string;
+let tmpCwd: string;
+beforeEach(() => {
+  tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'whoami-home-'));
+  tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'whoami-cwd-'));
+  (globalThis as { __agentTestHome?: string }).__agentTestHome = tmpHome;
+  vi.spyOn(process, 'cwd').mockReturnValue(tmpCwd);
+});
+afterEach(() => {
+  fs.rmSync(tmpHome, { recursive: true, force: true });
+  fs.rmSync(tmpCwd, { recursive: true, force: true });
+});
 
 const whoami = (args: string[] = [], response = ok(EMPLOYEE)) => runCli(registerWhoamiCommands, ['whoami', ...args], response);
 
@@ -45,4 +68,19 @@ describe('whoami', () => {
     expect(r.exitCode).toBe(1);
     expect(r.stderr).toContain('未登录或凭证已失效');
   });
+
+  it('未安装任务同步时末尾提示一行；--json 不提示', async () => {
+    const r = await runCli(registerWhoamiCommands, ['whoami'], ok({ actorType: 'USER', userId: 5 }));
+    expect(r.stdout.split('\n').pop()).toBe('提示：运行 good7ob agent hooks install 让任务状态自动同步');
+    expect(HOOKS_HINT).toBe('提示：运行 good7ob agent hooks install 让任务状态自动同步');
+    expect((await runCli(registerWhoamiCommands, ['whoami', '--json'], ok({ actorType: 'USER' }))).stdout).not.toContain('提示');
+  });
+
+  it('已安装（user 或 project 级 settings 里有我们的 SessionStart）不提示', async () => {
+    fs.mkdirSync(path.join(tmpCwd, '.claude'));
+    fs.writeFileSync(path.join(tmpCwd, '.claude/settings.json'), JSON.stringify(withManagedHooks({}, 'good7ob', undefined, 'project').settings));
+    const r = await runCli(registerWhoamiCommands, ['whoami'], ok({ actorType: 'USER', userId: 5 }));
+    expect(r.stdout).not.toContain('提示');
+  });
 });
+

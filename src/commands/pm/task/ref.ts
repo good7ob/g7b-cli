@@ -1,3 +1,4 @@
+import { spawnSync } from 'child_process';
 import apiClient from '../../../services/ApiClient';
 import configService from '../../../services/ConfigService';
 import { InputError, parseId } from '../../../utils/cliHelpers';
@@ -63,4 +64,51 @@ export function describeResolved(ref: string, resolved: ResolvedTask): string | 
   const t = resolved.task;
   if (!t) return undefined;
   return `ℹ ${ref} → 任务 ${t.id}「${t.name}」（项目 ${t.projectId}）`;
+}
+
+/**
+ * prd-0192 (arc-0008 §8.2): the platform project this repository is linked to, from the repository's own config
+ * (`git config --local good7ob.projectId`, written by `agent hooks install --project`). A global / system value does
+ * not count. Not a repository, no git, a timeout or a non-number → undefined.
+ */
+export function gitProjectId(cwd: string, timeoutMs = 1000): number | undefined {
+  try {
+    const r = spawnSync('git', ['config', '--local', '--get', 'good7ob.projectId'], { cwd, timeout: timeoutMs, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
+    if (r.status !== 0 || r.error) return undefined;
+    const v = String(r.stdout ?? '').trim();
+    return /^\d{1,18}$/.test(v) && Number(v) > 0 ? Number(v) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Display-number scope for task sync: the repository's project, then pickScope's chain; none → null. */
+export function syncScope(
+  gitProject: number | undefined,
+  configured: { projectId?: number; orgId?: number },
+  env: NodeJS.ProcessEnv = process.env
+): RefScope | null {
+  if (gitProject !== undefined) return { projectId: gitProject };
+  try {
+    return pickScope({}, configured, env);
+  } catch (e) {
+    if (e instanceof InputError) return null;
+    throw e;
+  }
+}
+
+export const NO_SCOPE_HINT = '无法确定项目，请运行 good7ob pm project use <id>';
+
+/**
+ * `agent start / end` (and `--task`): a bare number is the internal id; `41-5` / `#41-5` goes through by-no with the
+ * repository's project first (syncScope). No scope → InputError(NO_SCOPE_HINT), no request.
+ */
+export async function resolveTaskRefForSync(ref: string, cwd: string = process.cwd()): Promise<ResolvedTask> {
+  const raw = String(ref ?? '').trim();
+  const match = DISPLAY_NO_REF.exec(raw);
+  if (!match) return { id: raw };
+  const scope = syncScope(gitProjectId(cwd), { projectId: configService.get('projectId'), orgId: configService.get('orgId') });
+  if (!scope) throw new InputError(NO_SCOPE_HINT);
+  const task = await apiClient.get('/progress/tasks/by-no', { no: match[1], ...scope });
+  return { id: String(task.id), task };
 }

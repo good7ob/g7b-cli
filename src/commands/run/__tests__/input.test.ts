@@ -6,11 +6,12 @@ import * as path from 'path';
 import { InputError } from '../../../utils/cliHelpers';
 import { AgentState, IDLE } from '../../agent/state';
 import {
-  SEGMENT_MAX, artifactItem, chunkLog, describeRunError, diffSummary, doneBody, failBody, maskSecrets, operationBody,
-  parseArtifactSpec, parseFilesJson, parseNameStatusZ, parseNumstatZ, parseTokens, parseToolCallsJsonl, resolveTarget,
+  SEGMENT_MAX, artifactItem, chunkLog, describeRunError, diffSummary, doneBody, failBody, httpsLink, maskSecrets, operationBody,
+  parseArtifactSpec, parseFilesJson, parseNameStatusZ, parseNumstatZ, parseTokens, parseToolCallsJsonl, prLinks, resolveTarget,
   stepLost, workRecordRunLink, batches,
 } from '../input';
 import { gitDiffSummary, realGit } from '../steps';
+import { GhPr, mapPr } from '../../github/logic';
 
 const busy = (extra: Partial<AgentState & Record<string, unknown>> = {}): AgentState =>
   ({ status: 'busy', taskId: 11, taskNo: 'T11', name: 'dev', projectId: 5, claimedAt: 'a', deadline: 'b', runId: 3, stepId: 45, nodeCode: 'DEV', ...extra } as AgentState);
@@ -205,6 +206,44 @@ describe('artifacts', () => {
     expect(() => artifactItem('WIKI', '1')).toThrow(/--type 取值无效/);
     expect(() => artifactItem('PR', 'not-a-url')).toThrow(/--ref/);
     expect(() => parseArtifactSpec('TEST_RUN')).toThrow(/<type>:<id\|url>/);
+  });
+});
+
+// #174: the server (backend #2109, RunDataService.httpsLink) trims and then accepts only a lowercase `https://` start.
+describe('https-only links (#174)', () => {
+  const REFUSED = ['http://github.com/o/r/pull/1', 'HTTPS://github.com/o/r/pull/1', 'Https://x.example/a', 'ftp://x.example/a', 'github.com/o/r/pull/1', 'javascript:alert(1)', 'https://', 'https://a b'];
+
+  it('httpsLink: trims, blank = none, any host, no length cap; refuses the rest in zh / en / ja', () => {
+    expect(httpsLink(' https://github.com/o/r/pull/1 ', '--pr')).toBe('https://github.com/o/r/pull/1');
+    expect(httpsLink('https://gitlab.example.com/g/p/-/merge_requests/3', '--pr')).toBe('https://gitlab.example.com/g/p/-/merge_requests/3');
+    const long = `https://ci.example.com/${'a'.repeat(1500)}`;
+    expect(httpsLink(long, '--pr')).toBe(long);
+    for (const blank of [undefined, null, '', '  ']) expect(httpsLink(blank, '--pr')).toBeUndefined();
+    for (const bad of REFUSED) expect(() => httpsLink(bad, '--pr'), bad).toThrow(InputError);
+    expect(() => httpsLink('HTTPS://x.example/a', '--pr')).toThrow('--pr 只接受 https:// 开头的链接（https 须小写），收到: HTTPS://x.example/a');
+    expect(() => httpsLink('http://x.example/a', '--pr')).toThrow('--pr accepts https:// links only (lowercase https)');
+    expect(() => httpsLink('http://x.example/a', '--pr')).toThrow('--pr は https://（小文字）で始まるリンクのみ受け付けます');
+  });
+
+  it('done --pr / --artifact, fail --artifact, artifacts add --ref and --files prUrl all refuse them', () => {
+    for (const bad of REFUSED) {
+      expect(() => doneBody({ pr: [bad] }), bad).toThrow(/^--pr 只接受/);
+      expect(() => doneBody({ artifact: [`EXTERNAL:${bad}`] }), bad).toThrow(/^--artifact 只接受对象 id（正整数）或 https:\/\//);
+      expect(() => failBody({ reason: 'x', artifact: [`PR:${bad}`] }), bad).toThrow(/^--artifact /);
+      expect(() => artifactItem('PR', bad), bad).toThrow(/^--ref 只接受对象 id（正整数）或 https:\/\//);
+      expect(() => parseFilesJson(JSON.stringify([{ path: 'a', prUrl: bad }])), bad).toThrow(/^--files\[0\]\.prUrl 只接受/);
+    }
+    expect(doneBody({ pr: [' https://github.com/o/r/pull/1 ', ' '] }).prUrls).toEqual(['https://github.com/o/r/pull/1']);
+    expect(parseFilesJson('[{"path":"a","prUrl":" https://github.com/o/r/pull/1 "}]')[0].prUrl).toBe('https://github.com/o/r/pull/1');
+    expect(parseFilesJson('[{"path":"a","prUrl":""}]')[0]).not.toHaveProperty('prUrl');
+    expect(prLinks([' ', 'https://github.com/o/r/pull/2'])).toEqual(['https://github.com/o/r/pull/2']);
+  });
+
+  it('a PR link the CLI took from gh (gh pr list --json url) passes unchanged', () => {
+    const gh = mapPr('good7ob/backend', { number: 2109, title: 't', url: 'https://github.com/good7ob/backend/pull/2109', state: 'MERGED', author: { login: 'bob' }, additions: 1, deletions: 0, changedFiles: 1, baseRefName: 'dev', headRefName: 'f', createdAt: '2026-12-28T00:00:00Z', updatedAt: '2026-12-28T00:00:00Z' } as GhPr).htmlUrl;
+    expect(doneBody({ pr: [gh], artifact: [`PR:${gh}`] })).toEqual({ prUrls: [gh], artifacts: [{ type: 'PULL_REQUEST', url: gh }] });
+    expect(artifactItem('PR', gh).url).toBe(gh);
+    expect(diffSummary('1\t0\ta.ts\0', 'M\0a.ts\0', httpsLink(gh, '--pr'))[0].prUrl).toBe(gh);
   });
 });
 

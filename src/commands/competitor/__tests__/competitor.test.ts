@@ -387,6 +387,44 @@ describe('ai-fill', () => {
   });
 });
 
+// backend #1783 / #1801: an AI employee Key reads (every GET) on task_read, writes (POST / PUT / DELETE) need competitor
+describe('2000 hint: reads ask for task_read, writes for the competitor switch', () => {
+  const READS = [['list'], ['show', 'Acme'], ['capability', 'list'], ['matrix'], ['source', 'list', '--competitor', 'Acme'], ['opportunity', 'list']];
+  const WRITES = [
+    ['add', '--name', 'X'], ['update', 'Acme', '--note', 'n'], ['delete', 'Acme'],
+    ['capability', 'add', '--name', 'SSO'], ['capability', 'update', '导出报表', '--note', 'n'], ['capability', 'delete', '导出报表'],
+    ['cell', 'set', '导出报表', '--value', 'YES'], ['cell', 'confirm', '导出报表', '--competitor', 'Acme'],
+    ['source', 'add', '--competitor', 'Acme', '--title', 't', '--credibility', 'PRIMARY'], ['source', 'update', '55', '--title', 't'], ['source', 'delete', '55'],
+    ['opportunity', 'create', '--kind', 'GAP', '--title', 't'], ['opportunity', 'update', '7', '--title', 't'], ['opportunity', 'delete', '7'],
+    ['opportunity', 'generate'], ['opportunity', 'convert', '7'],
+  ];
+
+  const named = (cmds: string[][]) => cmds.map((args) => [args.join(' '), args] as const);
+
+  it.each(named(READS))('read `%s`: needs 任务与项目读取, not the competitor switch', async (_name, args) => {
+    const r = await cp(args, bizError(2000, '无权'));
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain('任务与项目读取');
+    expect(r.stderr).toContain('组织成员');
+    expect(r.stderr).not.toContain('允许访问竞品分析模块');
+  });
+
+  it.each(named(WRITES))('write `%s`: needs the competitor switch (owner/admin for a person)', async (_name, args) => {
+    const r = await cp(args, bizError(2000, '无权'));
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain('允许访问竞品分析模块');
+    expect(r.stderr).toContain('owner/admin');
+  });
+
+  it('only convert mentions the idea capability; ai-fill says a person must trigger it', async () => {
+    expect((await cp(['opportunity', 'convert', '7'], bizError(2000))).stderr).toContain('「想法」能力');
+    expect((await cp(['opportunity', 'delete', '7'], bizError(2000))).stderr).not.toContain('想法');
+    const fill = await cp(['ai-fill'], bizError(2000));
+    expect(fill.stderr).toContain('AI 填写只能由用户本人触发');
+    expect(fill.stderr).not.toContain('允许访问竞品分析模块');
+  });
+});
+
 describe('error codes', () => {
   it('every competitor code 15101-15115 and the shared 1000 / 1001 / 1002 / 2000 / 4015 have a readable message', () => {
     for (let code = 15101; code <= 15115; code++) expect(CODES[code], String(code)).toBeTruthy();

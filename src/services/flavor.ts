@@ -55,6 +55,15 @@ export function dataDir(flavor: Flavor = currentFlavor, home: string = os.homedi
   return path.join(home, flavor.name === PROD ? '.good7ob' : `.good7ob-${flavor.name}`);
 }
 
+/**
+ * The data dir's name in the system keychain (arc-0015 §2.2): `profile:<name>`, `default` for ~/.good7ob,
+ * `flavor:<name>` for a dev clone's ~/.good7ob-<name>. Entries are `<scope>/<credential>`.
+ */
+export function credentialScope(flavor: Flavor = currentFlavor, profile: string | null = activeProfile() ?? null): string {
+  if (profile) return `profile:${profile}`;
+  return flavor.name === PROD ? 'default' : `flavor:${flavor.name}`;
+}
+
 /** Where `agent listen` with a profile appends its log lines. */
 export function runnerLogFile(): string {
   return path.join(dataDir(), RUNNER_LOG);

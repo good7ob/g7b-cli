@@ -4,7 +4,7 @@
  * so a file is the natural import unit. Pure — no network — so it can be unit tested.
  */
 
-import { clip, fpStatusFor, mapFpType, mapRpType, NAME_MAX, ParsedStructure, rpImplStatusFor, Verified } from './structure';
+import { clip, fpStatusFor, mapFpType, mapRpType, NAME_MAX, ParsedStructure, rpImplStatusFor, skippedWarnings, Verified } from './structure';
 
 export interface ImportRp { code: string; statement: string; rpType: string; implStatus?: string; section?: string; line: number }
 export interface ImportFp { code: string; name: string; fpType?: string; description?: string; status: string; section?: string; line: number; rps: ImportRp[] }
@@ -23,7 +23,7 @@ export function buildImportPayloads(
   parsed: ParsedStructure, opts: { tenantId?: number; productId?: number; tool: string; dryRun: boolean; confirm?: boolean; verified?: Verified },
 ): { payloads: FilePayload[]; warnings: string[] } {
   const rowByFun = new Map(parsed.rows.map((r) => [r.funId, r]));
-  const warnings: string[] = [];
+  const warnings: string[] = skippedWarnings(parsed);
   const byFile = new Map<string, ImportFe[]>();
 
   for (const prdFp of parsed.prdFps) {
@@ -56,8 +56,11 @@ export function buildImportPayloads(
   for (const [file, features] of byFile) {
     const prdNo = file.match(PRD_NO)?.[1];
     const prdVersion = parsed.versions[file];
+    if (prdVersion && parsed.versionFallbacks?.includes(file)) {
+      warnings.push(`${file}: 「文档信息」里没有「版本」行，prdVersion 用修订历史最高版本 ${prdVersion}（可能和平台文档版本不一致）`);
+    }
     if (!prdNo) throw new Error(`${file}: 文件名里没有 PRD 编号（应以 prd-NNNN- 开头），无法推导来源`);
-    if (!prdVersion) throw new Error(`${file}: 没有找到文档版本（版本记录表里需要 | x.y.z | YYYY-MM-DD | 行），无法推导来源`);
+    if (!prdVersion) throw new Error(`${file}: 没有找到文档版本（「文档信息」里的「| 版本 | x.y.z |」或修订历史的 | x.y.z | YYYY-MM-DD | 行），无法推导来源`);
     payloads.push({
       file,
       payload: { tenantId: opts.tenantId, productId: opts.productId, prdNo, prdVersion, tool: opts.tool, dryRun: opts.dryRun, ...(opts.confirm ? { confirm: true } : {}), features },
