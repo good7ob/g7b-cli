@@ -25,11 +25,12 @@ export function slotHoldsStep(slot: AgentState, taskId: number): slot is BusySta
 /** Reports the slot's step done / failed (BLOCKED) and returns the line to print; throws what the run API throws. */
 export async function reportSlotStep(store: AgentStateStore, slot: BusyState & { runId: number; stepId: number }, r: StepReport): Promise<string> {
   const target = { runId: slot.runId, stepId: slot.stepId, fromSlot: true };
-  const orgId = await resolveOrg(apiClient, undefined, slot.orgId ?? undefined);
   const kind = r.blocked ? 'fail' : 'done';
+  // fix: #174 https://github.com/good7ob/g7b-cli/issues/174 (the body is checked before any request, the org lookup included)
   const body = r.blocked
     ? failBody({ reason: 'BLOCKED', message: r.summary?.trim() || BLOCKED_DEFAULT_MESSAGE })
     : doneBody({ summary: r.summary, pr: r.pr });
+  const orgId = await resolveOrg(apiClient, undefined, slot.orgId ?? undefined);
   const res = await finishStep(apiClient, store, orgId, target, kind, body);
   return describeFinish(kind, target, res);
 }

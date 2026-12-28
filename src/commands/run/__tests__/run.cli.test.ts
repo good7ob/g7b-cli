@@ -220,6 +220,36 @@ describe('run tool-calls / files / artifacts', () => {
     expect(noHttpCalls(r)).toBe(true);
   });
 
+  // #174: backend #2109 answers the whole report 1001 for these; the CLI refuses them before any request.
+  it('http:// or HTTPS:// links are refused locally in zh / en / ja and nothing is sent', async () => {
+    store().write(slot());
+    const git = vi.spyOn(io, 'git');
+    const cases = [
+      ['run', 'step', 'done', '--summary', 'x', '--pr', 'http://github.com/o/r/pull/1'],
+      ['run', 'step', 'done', '--from-git', 'origin/dev', '--pr', 'HTTPS://github.com/o/r/pull/1'],
+      ['run', 'step', 'done', '--artifact', 'EXTERNAL:http://ci.example.com/b/1'],
+      ['run', 'step', 'fail', '--reason', 'x', '--artifact', 'PR:HTTPS://github.com/o/r/pull/1'],
+      ['run', 'artifacts', 'add', '--type', 'EXTERNAL', '--ref', 'http://ci.example.com/b/1'],
+      ['run', 'files', 'report', '--from-git', 'main', '--pr', 'http://github.com/o/r/pull/7'],
+      ['run', 'files', 'report', '--files', '[{"path":"a.ts","prUrl":"http://github.com/o/r/pull/7"}]'],
+      ['agent', 'done', '11', '--pr', 'HTTPS://github.com/o/r/pull/42'],
+    ];
+    for (const args of cases) {
+      const r = await runCli(cli, args, ok({ status: 'succeeded' }));
+      expect(r.exitCode, args.join(' ')).toBe(1);
+      expect(r.stderr, args.join(' ')).toMatch(/只接受.*https:\/\/ 开头的链接（https 须小写）[\s\S]*accepts .*https:\/\/ links only[\s\S]*https:\/\/（小文字）で始まるリンクのみ/);
+      expect(noHttpCalls(r), args.join(' ')).toBe(true);
+    }
+    expect(git).not.toHaveBeenCalled();
+    expect(store().read()).toMatchObject({ status: 'busy', stepId: 45 });
+  });
+
+  it('files report --pr is trimmed and sent as the step and file link', async () => {
+    store().write(slot());
+    const r = await runCli(cli, ['run', 'files', 'report', '--files', '[{"path":"a.ts"}]', '--pr', ' https://github.com/o/r/pull/7 '], ok({ stored: 1 }));
+    expect(posts(r)).toEqual([[`${STEP}/files`, { files: [{ path: 'a.ts', changeType: 'M', linesAdded: 0, linesDeleted: 0, prUrl: 'https://github.com/o/r/pull/7' }], prUrl: 'https://github.com/o/r/pull/7' }]]);
+  });
+
   it('artifacts add: PR maps to PULL_REQUEST, 2727 explained', async () => {
     store().write(slot());
     const r = await runCli(cli, ['run', 'artifacts', 'add', '--type', 'PR', '--ref', 'https://github.com/o/r/pull/42', '--title', 'feat'], ok({ id: 5, objectType: 'PULL_REQUEST', objectId: 900 }));

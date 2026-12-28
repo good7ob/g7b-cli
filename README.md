@@ -530,11 +530,11 @@ Automation runs and their steps (prd-0137, idea #188; backend `/api/v1/orgs/{org
 ```bash
 # runner side (AI employee key)
 good7ob run log append (--file out.log | --stdin | --text "…") [--seq N]   # masked locally, ≤ 1 MB segments, seq idempotent
-good7ob run step done --summary "…" [--result completed|partial] [--pr <url>]... [--tokens N|json] [--artifact TEST_RUN:7]... [--from-git origin/dev]
+good7ob run step done --summary "…" [--result completed|partial] [--pr <https url>]... [--tokens N|json] [--artifact TEST_RUN:7]... [--from-git origin/dev]
 good7ob run step fail --reason "…" [--retryable] [--code TEST_FAILED|REVIEW_FAILED|AGENT_ERROR|BLOCKED|OTHER] [--message …]
 good7ob run tool-calls append --file calls.jsonl        # {tool, startedAt, durationMs, ok, note} per line
-good7ob run files report --from-git origin/dev [--pr <url>]   # git diff --numstat base...HEAD: paths + counts, never contents
-good7ob run artifacts add --type PR|REVIEW_REPORT|TEST_RUN|EXTERNAL --ref <url|id> [--title …]
+good7ob run files report --from-git origin/dev [--pr <https url>]   # git diff --numstat base...HEAD: paths + counts, never contents
+good7ob run artifacts add --type PR|REVIEW_REPORT|TEST_RUN|EXTERNAL --ref <https url|id> [--title …]
 good7ob log save … [--run-id --step-id --node-code | --no-run-link]   # defaults from the slot's step
 
 # human side
@@ -544,6 +544,8 @@ good7ob run logs <runId> [--step <id>] [--follow]        # --follow polls /strea
 good7ob run pause|resume <runId>;  good7ob run halt|cancel|abandon <runId> --reason "…"   # version read first
 good7ob run step retry <runId> <stepId>;  good7ob run step reassign <runId> <stepId> [--employee <id>]
 ```
+
+Links (`--pr`, the url of `--artifact <type>:<url>` / `artifacts add --ref`, `prUrl` in `--files`) must start with a lowercase `https://` (any host; trimmed; the server keeps the first 1000 characters). `http://`, `HTTPS://` and the like are refused locally with a zh / en / ja message and nothing is sent (backend #2109 answers the whole report `1001` for them, #174). PR links from `gh` are `https://github.com/…` and pass.
 
 `step done / fail` on the slot's step frees the slot; `agent done <taskId>` on a slot that carries a step reports `run step done` instead of setting the task status (the run engine moves the task; `--no-step` keeps the old path); with `--status blocked` it reports `run step fail` with code `BLOCKED` and the `--summary` as the message instead (waiting on a person, e.g. an open Question; retry the step after answering). Errors: `2718` human key on a runner report, `2000 STEP_NOT_HELD` step not held by this employee, `2719` step ended > 10 min ago, `2722` step log over 50 MB, `2703` AI key on a human operation, `2723` version conflict (re-run the command).
 
