@@ -34,7 +34,7 @@ beforeAll(async () => {
     path.join(tmp, 'install', 'dev-env.json'),
     JSON.stringify({ name: 'fake', apiUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` })
   );
-  fs.mkdirSync(path.join(tmp, 'install', '.git')); // a git-clone install: the reminder carries the git upgrade steps
+  fs.mkdirSync(path.join(tmp, 'install', '.git')); // a git-clone install: the reminder points at `good7ob update`
   fs.mkdirSync(path.join(tmp, 'home'));
 });
 afterAll(async () => {
@@ -73,7 +73,7 @@ describe('soft upgrade reminder (built CLI vs a fake backend)', () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('9.9.9');
     expect(lines[0]).toContain(OLD);
-    expect(lines[0]).toContain('git pull && npm install && npm run build');
+    expect(lines[0]).toContain('good7ob update');
   });
 
   it('keeps stdout identical with and without the reminder', async () => {
