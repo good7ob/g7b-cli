@@ -25,6 +25,10 @@ export function envSessionId(env: NodeJS.ProcessEnv = process.env): string | und
 export function sessionHeaderValue(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const id = envSessionId(env);
   if (!id || !SESSION_SHAPE.test(id)) return undefined;
-  const compact = id.replace(/-/g, '');
-  return compact ? compact.slice(0, SESSION_HEADER_LEN) : undefined;
+  return session10Of(id) || undefined;
+}
+
+/** The backend's ExecIdentity.session10Of: dashes removed first, then the first SESSION_HEADER_LEN characters. */
+export function session10Of(sessionId: string): string {
+  return String(sessionId ?? '').replace(/-/g, '').slice(0, SESSION_HEADER_LEN);
 }

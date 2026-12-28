@@ -3,8 +3,32 @@ import apiClient from '../../../services/ApiClient';
 import { extractRecords } from '../../../utils/extractRecords';
 import { currentProjectId } from '../../../utils/resolveProjectId';
 import configService from '../../../services/ConfigService';
-import { fmtDate, fmtDateTime } from '../../../utils/cliHelpers';
+import { DASH, fmtDate, fmtDateTime } from '../../../utils/cliHelpers';
 import { registerTimeDeviationCommand } from '../task/time';
+
+/** api-0071 §6.2: `progressBreakdown.basis`, the 口径 of the project progress. Unknown values show as sent. */
+const BASIS_LABEL: Record<string, string> = { TASK_COUNT: '按任务数', ESTIMATED_HOURS: '按预估工时' };
+const basisLabel = (basis: unknown) => (typeof basis === 'string' && basis ? BASIS_LABEL[basis] ?? basis : '');
+
+/** A project progress; null (no counted task, rp-pm-project-0023) is 「—」, never 0%. */
+const fmtPct = (value: unknown) => (value === null || value === undefined || value === '' ? DASH : `${value}%`);
+
+const BREAKDOWN_COUNTS: [string, string][] = [
+  ['awaitingAcceptanceTaskCount', '待验收'],
+  ['estimatedTaskCount', '按状态估算'],
+  ['manualTaskCount', '人工填写'],
+  ['missingEstimateTaskCount', '缺工时'],
+];
+
+/** 进度口径 / 进度明细 under the progress of `pm project get`; nothing without a breakdown, counts not sent are left out. */
+function breakdownLines(breakdown: any): string[] {
+  if (!breakdown || typeof breakdown !== 'object') return [];
+  const count = (key: string, label: string) => (typeof breakdown[key] === 'number' ? `${label} ${breakdown[key]}` : '');
+  const done = [count('completedTaskCount', '已完成'), count('countedTaskCount', '计入')].filter(Boolean).join(' / ');
+  const detail = [done, ...BREAKDOWN_COUNTS.map(([key, label]) => count(key, label))].filter(Boolean).join('，');
+  const basis = basisLabel(breakdown.basis);
+  return [basis && `进度口径: ${basis}`, detail && `进度明细: ${detail}`].filter(Boolean);
+}
 
 export function registerProjectCommands(pmCommand: Command) {
   const projectCommand = pmCommand
@@ -98,13 +122,15 @@ export function registerProjectCommands(pmCommand: Command) {
         console.log(`ID:       ${project.id}`);
         console.log(`名称:     ${project.name}`);
         console.log(`状态:     ${project.status}`);
-        console.log(`进度:     ${project.progress || 0}%`);
+        console.log(`进度:     ${fmtPct(project.progress)}`);
+        breakdownLines(project.progressBreakdown).forEach((line) => console.log(line));
         console.log(`描述:     ${project.description || '-'}`);
         console.log(`负责人:   ${project.ownerName || project.ownerId || '-'}`);
         console.log(`开始日期: ${fmtDate(project.startDate, '-')}`);
         console.log(`结束日期: ${fmtDate(project.endDate, '-')}`);
-        console.log(`任务总数: ${project.taskCount || 0}`);
-        console.log(`已完成:   ${project.completedTaskCount || 0}`);
+        // api-0071 §6.2: the old counts, not the n / x of the progress (those are in 进度明细)
+        console.log(`全部任务（含已取消、已保留、父任务）: ${project.taskCount || 0}`);
+        console.log(`已完成（含父任务）: ${project.completedTaskCount || 0}`);
         console.log(`剩余天数: ${project.daysRemaining ?? '-'}`);
         console.log(`已归档:   ${project.isArchived ? '是' : '否'}`);
         console.log(`创建时间: ${fmtDateTime(project.createdAt, '-')}`);
@@ -234,13 +260,16 @@ export function registerProjectCommands(pmCommand: Command) {
 
   projectCommand
     .command('recalculate <id>')
-    .description('Recalculate project progress from task completion')
+    .description("Recalculate project progress from the tasks' effective progress")
     .action(async (id) => {
       try {
         const result = await apiClient.post(`/progress/projects/${id}/recalculate`);
         console.log(`✓ 项目进度已重新计算: ${id}`);
+        // api-0071 §6.3: a% → b%（口径）; a backend without previousProgress / breakdown gets the current progress alone
         if (result?.progress !== undefined) {
-          console.log(`  当前进度: ${result.progress}%`);
+          const before = result.previousProgress !== undefined ? `${fmtPct(result.previousProgress)} → ` : '';
+          const basis = basisLabel(result.progressBreakdown?.basis);
+          console.log(`  进度: ${before}${fmtPct(result.progress)}${basis ? `（${basis}）` : ''}`);
         }
       } catch (error) {
         console.error('✗ 重新计算失败:', error instanceof Error ? error.message : String(error));

@@ -5,6 +5,7 @@
 !package-lock.json
 !tsconfig.json
 !README.md
+!assets
 !src
 src/**/__tests__
 src/**/*.test.ts

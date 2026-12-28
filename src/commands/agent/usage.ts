@@ -155,14 +155,3 @@ export function toEffortOptions(u: SessionUsage, taskId: number, sessionKey: str
 }
 
 export const HOOK_COMMAND = 'good7ob agent report-usage --hook';
-
-/** Add the Stop hook to a Claude Code settings object; idempotent. */
-export function withStopHook(settings: any, command: string = HOOK_COMMAND): { settings: any; changed: boolean } {
-  const next = { ...settings, hooks: { ...(settings?.hooks ?? {}) } };
-  const stop: any[] = Array.isArray(next.hooks.Stop) ? [...next.hooks.Stop] : [];
-  const has = stop.some((g) => Array.isArray(g?.hooks) && g.hooks.some((h: any) => h?.command === command));
-  if (has) return { settings, changed: false };
-  stop.push({ hooks: [{ type: 'command', command, timeout: 30 }] });
-  next.hooks.Stop = stop;
-  return { settings: next, changed: true };
-}

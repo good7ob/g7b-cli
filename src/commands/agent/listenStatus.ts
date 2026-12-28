@@ -18,6 +18,9 @@ export interface ListenStatus {
   lastBeatAt?: string;
   /** ISO time the key was rejected (401); cleared by the next successful registration. */
   keyInvalidAt?: string;
+  /** ISO time listen could not read its credentials (exit 7, arc-0015 §5.2), and why; cleared by the next read. */
+  credentialErrorAt?: string;
+  credentialError?: string;
 }
 
 export function listenStatusFile(dir: string): string {

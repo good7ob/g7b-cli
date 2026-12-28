@@ -9,7 +9,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { currentFlavor, dataDir, Flavor, PROD } from './flavor';
+import { credentialScope, currentFlavor, dataDir, Flavor, PROD } from './flavor';
 import { activeProfile, normalizeProfile } from './profile';
 
 export { PROD_API_URL } from './flavor';
@@ -26,6 +26,17 @@ interface Config {
   agent?: Record<string, any>;
   /** What `agent enroll` redeemed into this profile (names only, never a key). */
   enrollment?: Record<string, any>;
+  /** Where the secrets are (arc-0015 §2.2, see credentials.ts); absent = a data dir from before, plaintext here. */
+  credentials?: CredentialsRecord;
+}
+
+export interface CredentialsRecord {
+  store: 'keychain' | 'file';
+  /** `…abcd` of the key in the keychain, for `config get` / `credentials status` without reading it. */
+  apiKeyHint?: string;
+  /** Credentials held in the keychain (`api-key`, `forward-secret`, `env/<NAME>`): names only. */
+  names?: string[];
+  updatedAt?: string;
 }
 
 export interface ConfigOptions {
@@ -84,6 +95,11 @@ export class ConfigService {
     return this.configDir;
   }
 
+  /** This data dir's account prefix in the system keychain, see flavor.ts credentialScope. */
+  credentialScope(): string {
+    return credentialScope(this.flavor, this.profile ?? null);
+  }
+
   private apiUrl(): string {
     if (!this.profile) return this.flavor.apiUrl;
     const stored = typeof this.config.apiUrl === 'string' ? this.config.apiUrl.trim().replace(/\/+$/, '') : '';
@@ -124,7 +140,11 @@ export class ConfigService {
       // fix: #109 https://github.com/good7ob/g7b-cli/issues/109
       // the file holds the API key and the webhook secret: owner-only, also for a directory / file made by an older version
       fs.mkdirSync(this.configDir, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(this.configFile, JSON.stringify(this.config, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      // arc-0015 §3: written to a temp file first, so a crash mid-migration never leaves half a config
+      const tmp = `${this.configFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.config, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      fs.chmodSync(tmp, 0o600);
+      fs.renameSync(tmp, this.configFile);
       fs.chmodSync(this.configDir, 0o700);
       fs.chmodSync(this.configFile, 0o600);
     } catch (error) {

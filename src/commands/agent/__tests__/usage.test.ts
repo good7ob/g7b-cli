@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { buildEffortBody } from '../../pm/task/time';
 import {
-  findLatestTranscript, parseTranscript, traceTasks, projectDirName, toEffortOptions, UsageMemo, usageSessionKey, withStopHook,
+  findLatestTranscript, parseTranscript, traceTasks, projectDirName, toEffortOptions, UsageMemo, usageSessionKey,
 } from '../usage';
 
 const line = (id: string, ts: string, usage: object, model = 'claude-sonnet-5-5') =>
@@ -81,19 +81,6 @@ describe('UsageMemo', () => {
     expect(memo.read('s1')).toEqual({ taskId: 7, sinceMs: 123 });
     fs.writeFileSync(path.join(dir, 's2.json'), 'garbage');
     expect(memo.read('s2')).toBeUndefined();
-  });
-});
-
-describe('withStopHook', () => {
-  it('adds the hook once and keeps other settings', () => {
-    const first = withStopHook({ model: 'sonnet', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo hi' }] }] } });
-    expect(first.changed).toBe(true);
-    expect(first.settings.model).toBe('sonnet');
-    expect(first.settings.hooks.Stop).toHaveLength(2);
-    expect(withStopHook(first.settings).changed).toBe(false);
-  });
-  it('works on empty settings', () => {
-    expect(withStopHook({}).settings.hooks.Stop[0].hooks[0].command).toBe('good7ob agent report-usage --hook');
   });
 });
 

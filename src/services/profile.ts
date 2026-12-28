@@ -14,6 +14,15 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 export const PROFILE_ENV = 'GOOD7OB_PROFILE';
+/**
+ * Set by `agent listen` for the forward command (arc-0015 1.0.2 §6.3): the locked profile's name, or
+ * {@link NO_PROFILE_LOCK} for a listen on the install's own data dir. The child and every `good7ob` it runs stay
+ * there; a `--profile` or GOOD7OB_PROFILE naming anything else is refused. Known limit: a process that clears or
+ * rewrites this variable itself is not stopped (isolation is a separate system user, arc-0015 D4).
+ */
+export const PROFILE_LOCK_ENV = 'GOOD7OB_PROFILE_LOCK';
+/** Lock value of a listen without a profile; never a profile name (those start with a letter or digit). */
+export const NO_PROFILE_LOCK = '-';
 export const PROFILES_DIR = '.good7ob-profiles';
 /** Model keys and other secrets for the agent process, `KEY=value` per line, mode 600. */
 export const ENV_FILE = 'env';
@@ -58,11 +67,51 @@ export function profileFromArgv(argv: string[]): string | undefined {
   return undefined;
 }
 
-/** `--profile` on the command line wins over an inherited GOOD7OB_PROFILE; the result is written back to `env`. */
+// fix: #160 https://github.com/good7ob/g7b-cli/issues/160
+/** The lock `agent listen` hands its forward command: the profile's name, {@link NO_PROFILE_LOCK} without one. */
+export function profileLockValue(profile: string | undefined): string {
+  return profile ?? NO_PROFILE_LOCK;
+}
+
+/** The lock in `env`, `undefined` when none; a malformed one throws (fails closed). */
+function profileLock(env: NodeJS.ProcessEnv): string | undefined {
+  const raw = env[PROFILE_LOCK_ENV]?.trim();
+  if (!raw) return undefined;
+  return raw === NO_PROFILE_LOCK ? raw : normalizeProfile(raw, PROFILE_LOCK_ENV);
+}
+
+/** Under the lock, throws unless `name` is the locked profile. Names profiles only, never a key. */
+function assertProfileUnlocked(name: string, env: NodeJS.ProcessEnv): void {
+  const lock = profileLock(env);
+  if (lock === undefined || lock === name) return;
+  const locked = lock === NO_PROFILE_LOCK ? '默认数据目录（不用配置档）' : `配置档 ${lock}`;
+  throw new Error(`这个进程由 agent listen 启动，锁定在${locked}（${PROFILE_LOCK_ENV}），不能用配置档 ${name}`);
+}
+
+/**
+ * `--profile` on the command line wins over an inherited GOOD7OB_PROFILE; the result is written back to `env`.
+ * Under {@link PROFILE_LOCK_ENV} both must name the locked profile, and with neither the locked profile is used:
+ * a cleared GOOD7OB_PROFILE never falls back to the default data dir (it may hold the owner's own key).
+ */
 export function applyProfileArgv(argv: string[], env: NodeJS.ProcessEnv = process.env): string | undefined {
   const flag = profileFromArgv(argv);
-  if (flag !== undefined) env[PROFILE_ENV] = normalizeProfile(flag);
+  const inherited = activeProfile(env);
+  const lock = profileLock(env);
+  if (inherited !== undefined) assertProfileUnlocked(inherited, env);
+  else if (lock !== undefined && lock !== NO_PROFILE_LOCK) env[PROFILE_ENV] = lock;
+  if (flag !== undefined) env[PROFILE_ENV] = profileOption(flag, env);
   return activeProfile(env);
+}
+
+/**
+ * A subcommand's own `--profile` (`agent enroll`, `setup`, `service …`), else the active one; under
+ * {@link PROFILE_LOCK_ENV} only the locked profile may be named.
+ */
+export function profileOption(flag: unknown, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (flag === undefined) return activeProfile(env);
+  const name = normalizeProfile(flag);
+  assertProfileUnlocked(name, env);
+  return name;
 }
 
 /** `KEY=value` lines; blank lines and `#` comments skipped, surrounding quotes on the value removed. */

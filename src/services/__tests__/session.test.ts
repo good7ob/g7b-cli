@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ApiClient } from '../ApiClient';
-import { sessionHeaderValue } from '../session';
+import { session10Of, sessionHeaderValue } from '../session';
 
 const SID = 'aaaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
 const ENV_KEYS = ['G7B_SESSION_ID', 'CLAUDE_CODE_SESSION_ID'] as const;
@@ -20,6 +20,11 @@ describe('sessionHeaderValue', () => {
     expect(sessionHeaderValue({ CLAUDE_CODE_SESSION_ID: '7ebc2aab-5894-4f19-9a3e-2b7d0c1e8f44' })).toBe('7ebc2aab58');
     expect(sessionHeaderValue({ G7B_SESSION_ID: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890' })).toBe('a1b2c3d4e5');
     expect(sessionHeaderValue({ G7B_SESSION_ID: '---' })).toBeUndefined();
+  });
+  it('session10Of 与 ExecIdentity.session10Of 同一规则', () => {
+    expect(session10Of('aaaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')).toBe('aaaaaaaaaa');
+    expect(session10Of('ab-cd')).toBe('abcd');
+    expect(sessionHeaderValue({ G7B_SESSION_ID: 'ab-cd-ef01234567' })).toBe(session10Of('ab-cd-ef01234567'));
   });
   it('is undefined without an id or with an illegal shape', () => {
     expect(sessionHeaderValue({})).toBeUndefined();

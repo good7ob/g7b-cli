@@ -63,6 +63,8 @@ describe('ApiClient records X-Latest-CLI-Version', () => {
   });
 
   it('does not change the 426 forced-upgrade behaviour', async () => {
+    // a version noted from an earlier response of the same run must not come back as a second notice on exit
+    noteLatestVersion('9.9.9');
     respond = (_req, res) => {
       res.writeHead(426, { 'Content-Type': 'application/json', 'X-Latest-CLI-Version': '9.9.9' });
       res.end(JSON.stringify({ code: 426, data: { currentVersion: '0.0.1', minVersion: '9.0.0' } }));

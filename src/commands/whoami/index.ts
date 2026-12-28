@@ -1,6 +1,11 @@
 import { Command } from 'commander';
+import * as os from 'os';
 import apiClient from '../../services/ApiClient';
 import { dash, emit, guarded } from '../../utils/cliHelpers';
+import { isTaskSyncInstalled } from '../agent/hooks/install';
+
+/** prd-0192: shown after the identity when neither ~/.claude nor ./.claude has our hooks (local files only). */
+export const HOOKS_HINT = '提示：运行 good7ob agent hooks install 让任务状态自动同步';
 
 /** GET /api/v1/me/actor (prd-0092 rp-org-ai-emp-0069): who the configured key acts as — a person or an AI employee. */
 
@@ -49,5 +54,6 @@ export function registerWhoamiCommands(program: Command) {
       guarded('获取当前身份失败', {}, async () => {
         const actor: Actor = await apiClient.get('/api/v1/me/actor');
         emit(o.json, actor, () => renderActor(actor ?? {}));
+        if (!o.json && !isTaskSyncInstalled(os.homedir(), process.cwd())) console.log(HOOKS_HINT);
       }));
 }

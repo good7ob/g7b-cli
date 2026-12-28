@@ -3,18 +3,21 @@ import axios from 'axios';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { EXIT_KEY_INVALID, registerAgentCommands } from '../index';
+import { EXIT_CREDENTIAL_UNREADABLE, EXIT_KEY_INVALID, registerAgentCommands } from '../index';
 import { bizError, httpError, ok, runCli } from '../../../utils/__tests__/cliHarness';
 import configService from '../../../services/ConfigService';
 import { ConfigService } from '../../../services/ConfigService';
 import { dataDir } from '../../../services/flavor';
-import { PROFILE_ENV, writeEnvFile } from '../../../services/profile';
+import { PROFILE_ENV, PROFILE_LOCK_ENV, writeEnvFile } from '../../../services/profile';
 import { AgentStateStore } from '../state';
 import { readListenStatus } from '../listenStatus';
 import { runRound } from '../round';
 import { KEY_INVALID_MESSAGE } from '../runner';
 import { CLAUDE_MISSING, DEFAULT_PROMPT, INVALID_TOKEN, REDEEM_PATH, describeEnroll, enroll } from '../enroll';
 import { forwardCommand, validateCommandTemplate } from '../forward';
+import { STORE_ENV } from '../../../services/credentials';
+import { AsyncEntry, fakeFaults, resetFakeKeyring } from '../../../__tests__/fakeKeyring';
+import { Readable } from 'stream';
 
 // Same isolation as agent.cli.test.ts: os.homedir() is mocked so nothing touches the real ~/.good7ob*.
 vi.mock('os', async () => {
@@ -126,6 +129,8 @@ describe('two profiles on one machine run agent listen side by side', () => {
 describe('agent listen with a profile', () => {
   beforeEach(() => {
     vi.spyOn(configService, 'saveConfig').mockImplementation(() => undefined);
+    // in the CLI the shared config is built after --profile is applied, so its directory is the profile's
+    vi.spyOn(configService, 'directory').mockImplementation(() => dataDir());
   });
   afterEach(() => configService.set('agent', undefined));
 
@@ -147,6 +152,47 @@ describe('agent listen with a profile', () => {
     expect(r.stdout).toContain('转交命令附带环境变量: ANTHROPIC_API_KEY');
     expect(r.stdout + r.stderr).not.toContain(MODEL_KEY);
     expect(fs.readFileSync(path.join(profileRoot('org115-emp41'), 'runner.log'), 'utf-8')).not.toContain(MODEL_KEY);
+  });
+
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
+  it.each([['with a profile', 'org115-emp41'], ['without a profile', undefined]])(
+    'locks the forward command to its profile (%s): GOOD7OB_PROFILE_LOCK=<name>, - without one',
+    async (_label, profile) => {
+      if (profile) process.env[PROFILE_ENV] = profile;
+      const out = path.join(tmpHome, 'lock-env.txt');
+      configService.set('agent', { forward: { command: `printf '%s|%s' "$${PROFILE_LOCK_ENV}" "$${PROFILE_ENV}" > '${out}'` } });
+      const r = await runCli(registerAgentCommands, ['agent', 'listen', '--once'], (m, url) => {
+        if (m === 'post' && url === '/api/v1/me/runners') return ok({ id: 5 });
+        if (m === 'post' && url === '/api/v1/me/heartbeat') return ok({});
+        if (m === 'get') return ok([{ id: 9 }]);
+        return ok({ id: 9, status: 'in_progress' });
+      });
+      expect(r.exitCode).toBeUndefined();
+      expect(fs.readFileSync(out, 'utf-8')).toBe(`${profile ?? '-'}|${profile ?? ''}`);
+      expect(process.env[PROFILE_LOCK_ENV]).toBeUndefined(); // the lock is for the child, not this process
+    }
+  );
+
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — review N1 of #161
+  it('without a profile the forward command gets listen\'s own key as GOOD7OB_MCP_KEY, not one inherited from the shell', async () => {
+    const out = path.join(tmpHome, 'mcp-default.txt');
+    process.env.GOOD7OB_MCP_KEY = 'g7k_INHERITED_FROM_THE_SHELL';
+    configService.set('apiKey', EMPLOYEE_KEY);
+    configService.set('agent', { forward: { command: `printf '%s' "$GOOD7OB_MCP_KEY" > '${out}'` } });
+    try {
+      const r = await runCli(registerAgentCommands, ['agent', 'listen', '--once'], (m, url) => {
+        if (m === 'post' && url === '/api/v1/me/runners') return ok({ id: 5 });
+        if (m === 'post' && url === '/api/v1/me/heartbeat') return ok({});
+        if (m === 'get') return ok([{ id: 9 }]);
+        return ok({ id: 9, status: 'in_progress' });
+      });
+      expect(r.exitCode).toBeUndefined();
+      expect(fs.readFileSync(out, 'utf-8')).toBe(EMPLOYEE_KEY);
+      expect(r.stdout + r.stderr).not.toContain(EMPLOYEE_KEY);
+    } finally {
+      delete process.env.GOOD7OB_MCP_KEY;
+      configService.set('apiKey', '');
+    }
   });
 
   it('gives the forward command GOOD7OB_MCP_KEY (the MCP entry refers to it) and records the heartbeat for setup / service status', async () => {
@@ -171,6 +217,76 @@ describe('agent listen with a profile', () => {
     } finally {
       configService.set('apiKey', '');
     }
+  });
+
+  describe('credentials in the system keychain (arc-0015)', () => {
+    const seed = (names: string[]) => {
+      process.env[STORE_ENV] = 'keychain';
+      configService.set('credentials', { store: 'keychain', apiKeyHint: '…6789', names });
+    };
+    afterEach(() => {
+      process.env[STORE_ENV] = 'file';
+      configService.set('credentials', undefined);
+      resetFakeKeyring();
+    });
+    const listenOnce = () =>
+      runCli(registerAgentCommands, ['agent', 'listen', '--once'], (m, url) => {
+        if (m === 'post' && url === '/api/v1/me/runners') return ok({ id: 5 });
+        if (m === 'post' && url === '/api/v1/me/heartbeat') return ok({});
+        if (m === 'get') return ok([{ id: 9 }]);
+        return ok({ id: 9, status: 'in_progress' });
+      });
+
+    it('reads the key and the model keys from the keychain once and hands them to the forward command', async () => {
+      process.env[PROFILE_ENV] = 'kc1';
+      seed(['api-key', 'env/ANTHROPIC_API_KEY']);
+      const scope = configService.credentialScope();
+      await new AsyncEntry('good7ob-cli', `${scope}/api-key`).setPassword(EMPLOYEE_KEY);
+      await new AsyncEntry('good7ob-cli', `${scope}/env/ANTHROPIC_API_KEY`).setPassword(MODEL_KEY);
+      const out = path.join(tmpHome, 'kc-env.txt');
+      configService.set('agent', { forward: { command: `printf '%s|%s' "$GOOD7OB_MCP_KEY" "$ANTHROPIC_API_KEY" > '${out}'` } });
+      const r = await listenOnce();
+      expect(r.exitCode).toBeUndefined();
+      expect(fs.readFileSync(out, 'utf-8')).toBe(`${EMPLOYEE_KEY}|${MODEL_KEY}`);
+      expect(r.stdout + r.stderr).not.toContain(EMPLOYEE_KEY);
+      expect(fs.existsSync(path.join(profileRoot('kc1'), 'env'))).toBe(false);
+    });
+
+    it('an entry it cannot read: exit 7 before any request, the reason in listen-status.json for service status', async () => {
+      process.env[PROFILE_ENV] = 'kc2';
+      seed(['api-key']); // recorded, but not in the keychain
+      configService.set('agent', { forward: { command: 'true' } });
+      const r = await listenOnce();
+      expect(r.exitCode).toBe(EXIT_CREDENTIAL_UNREADABLE);
+      expect(r.stderr).toContain('Runner 读不到钥匙串里的 Key');
+      expect(r.stderr).toContain('credentials repair');
+      expect(r.http.post).not.toHaveBeenCalled();
+      const st = readListenStatus(profileRoot('kc2'));
+      expect(st.credentialErrorAt).toBeTruthy();
+      expect(st.credentialError).toContain('找不到');
+      expect(fs.readFileSync(path.join(profileRoot('kc2'), 'runner.log'), 'utf-8')).toContain('读不到钥匙串里的 Key');
+    });
+
+    it('a keychain that never answers: listen gives up after 10 seconds with exit 7, before any request', async () => {
+      process.env[PROFILE_ENV] = 'kc3';
+      seed(['api-key']);
+      fakeFaults.hang.add(`${configService.credentialScope()}/api-key`);
+      configService.set('agent', { forward: { command: 'true' } });
+      // the timers armed are recorded and fire at once, so the test does not wait the 10 s itself
+      const realSetTimeout = global.setTimeout;
+      const armed: number[] = [];
+      vi.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+        armed.push(ms ?? 0);
+        return realSetTimeout(fn, 0);
+      }) as never);
+      const r = await listenOnce();
+      expect(r.exitCode).toBe(EXIT_CREDENTIAL_UNREADABLE);
+      expect(armed).toContain(10_000);
+      expect(Math.max(...armed)).toBe(10_000);
+      expect(r.stderr).toContain('超时（10 秒）');
+      expect(r.http.post).not.toHaveBeenCalled();
+      expect(readListenStatus(profileRoot('kc3')).credentialError).toContain('超时（10 秒）');
+    });
   });
 
   const unauthorized = httpError(401, { code: 401, msg: '未授权' });
@@ -263,6 +379,24 @@ describe('good7ob agent enroll', () => {
     expect(secretsIn(j.stdout + j.stderr)).toEqual([]);
   });
 
+  it('--token-stdin reads the token from stdin (not the arguments) and redeems it', async () => {
+    const post = vi.spyOn(axios, 'post').mockResolvedValue(httpOk(answer()) as never);
+    const stdin = Object.getOwnPropertyDescriptor(process, 'stdin')!;
+    Object.defineProperty(process, 'stdin', { configurable: true, value: Readable.from([`${TOKEN}\n`]) });
+    let r;
+    try {
+      r = await runCli(registerAgentCommands, ['agent', 'enroll', '--token-stdin', '--api-url', 'http://127.0.0.1:9']);
+    } finally {
+      Object.defineProperty(process, 'stdin', stdin);
+    }
+    expect(r.exitCode).toBeUndefined();
+    expect(post).toHaveBeenCalledTimes(1);
+    const [url, body] = post.mock.calls[0] as [string, any];
+    expect(url).toBe(`http://127.0.0.1:9${REDEEM_PATH}`);
+    expect(body.token).toBe(TOKEN);
+    expect(secretsIn(r.stdout + r.stderr)).toEqual([]);
+  });
+
   it('a retry sends the same hostId (re-redeem within 15 minutes), and listen registers under it', async () => {
     const post = vi
       .spyOn(axios, 'post')
@@ -312,6 +446,20 @@ describe('good7ob agent enroll', () => {
     expect(fs.existsSync(profileRoot('org115-emp41'))).toBe(false);
   });
 
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
+  it('inside a Runner child (GOOD7OB_PROFILE_LOCK) refuses another profile before any request', async () => {
+    process.env[PROFILE_ENV] = 'org115-emp41';
+    process.env[PROFILE_LOCK_ENV] = 'org115-emp41';
+    const http = vi.fn(async () => httpOk(answer({ profile: 'org115-emp42' })));
+    try {
+      await expect(enroll({ token: TOKEN, profile: 'org115-emp42', apiUrl: 'https://x.test', http })).rejects.toThrow(PROFILE_LOCK_ENV);
+      expect(http).not.toHaveBeenCalled();
+      expect(fs.existsSync(profileRoot('org115-emp42'))).toBe(false);
+    } finally {
+      delete process.env[PROFILE_LOCK_ENV];
+    }
+  });
+
   it('rejects a malformed token or profile before any request', async () => {
     const post = vi.spyOn(axios, 'post');
     expect((await runCli(registerAgentCommands, ['agent', 'enroll', 'not-a-token'])).stderr).toContain('g7e_');
@@ -356,16 +504,19 @@ describe('agent enroll: default Claude Code forward command', () => {
     expect(command).toContain(`cd '${path.join(profileRoot('org115-emp41'), 'work')}'`);
     expect(command).toContain(`> '${path.join(profileRoot('org115-emp41'), 'runs', 'task-{taskId}.log')}' 2>&1`);
     expect(command).toContain('--allowedTools "Bash(good7ob *)" "Bash(git *)" "Bash(gh *)" "Bash(npm *)" "Bash(npx *)" Read Edit Write Glob Grep');
-    for (const part of ['good7ob pm task get {taskId} --json', 'g7b #{taskId}', '只运行一次 good7ob agent done {taskId}']) {
+    for (const part of ['good7ob pm task get {taskId} --json', 'g7b #{taskId}', '只运行一次 good7ob agent end {taskId} --done --summary']) {
       expect(DEFAULT_PROMPT).toContain(part);
     }
+    expect(DEFAULT_PROMPT).toContain('good7ob agent end {taskId} --blocked');
+    expect(DEFAULT_PROMPT).not.toContain('agent done');
+    expect(DEFAULT_PROMPT).not.toMatch(/["$`\\]/);
     expect(describeEnroll(r)).toContain('已配置默认的 Claude Code 转发命令（可用 good7ob --profile org115-emp41 config set agent.forward.command 修改）');
     expect(describeEnroll(r)).not.toContain('未配置转发命令');
   });
 
   it('the default prompt asks the task owner a Question and stops instead of deciding itself (rp-pm-wf-0058 / 0059, TC-3374)', () => {
     expect(DEFAULT_PROMPT).toContain('good7ob question create --type choice --source ai --task {taskId}');
-    expect(DEFAULT_PROMPT).toContain('good7ob agent done {taskId} --status blocked');
+    expect(DEFAULT_PROMPT).toContain('good7ob agent end {taskId} --blocked');
     expect(DEFAULT_PROMPT).not.toContain('--assignee-employee self');
     expect(DEFAULT_PROMPT).not.toContain('question answer');
     expect(DEFAULT_PROMPT).not.toContain('不要停下来等人');
@@ -386,7 +537,7 @@ describe('agent enroll: default Claude Code forward command', () => {
     expect(home).toBe(process.env.HOME);
     expect(profile).toBe('org115-emp41');
     expect(prompt).toContain('good7ob pm task get 9 --json');
-    expect(prompt).toContain('good7ob agent done 9');
+    expect(prompt).toContain('good7ob agent end 9 --done --summary');
   });
 
   it('warns when claude is not on PATH, but still writes the command', async () => {

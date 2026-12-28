@@ -22,11 +22,17 @@ import {
   renderCapabilities, renderCell, renderCompetitor, renderCompetitors, renderConvert, renderMatrix, renderOpportunities, renderSources,
 } from './render';
 
+/**
+ * Codes of the read commands. An AI employee Key reads on the default task_read (「任务与项目读取」) and needs the
+ * competitor switch only to write (backend #1783 / #1801: every competitor GET → task_read, any other method →
+ * competitor), so each write command passes WRITE_CODES / CONVERT_CODES / AI_FILL_CODES with its own 2000.
+ */
 export const CODES: ErrorCodeMap = {
   1000: '缺少必填参数',
   1001: '参数不合法',
   1002: '竞品 / 能力项 / 来源 / 机会点不存在，或不属于这个产品',
-  2000: '暂无权限（查看需是产品所属组织成员，编辑需是组织 owner/admin；AI 员工 Key 需在 AI 员工编辑中开启「允许访问竞品分析模块」，转为想法另需「想法」能力；AI 填写只能由用户本人触发）',
+  // fix: #1780 https://github.com/good7ob/backend/issues/1780
+  2000: '暂无权限（查看需是产品所属组织成员；AI 员工 Key 查看需有「任务与项目读取」能力）',
   4015: '余额不足，AI 填写没有执行，也没有扣费',
   15101: '这个产品里已有同名竞品',
   15102: '竞品数量已达上限 10',
@@ -44,6 +50,13 @@ export const CODES: ErrorCodeMap = {
   15114: '关联的需求树节点或用例不属于这个产品',
   15115: 'AI 填写还没有开通（计费项尚未登记，服务端随 g7b #2602 上线）。现在请用 competitor cell set 手工填写',
 };
+
+// fix: #1780 https://github.com/good7ob/backend/issues/1780
+// a write command reads first (to resolve names, merge, take the version), and that read still follows task_read
+const WRITE_DENIED = '修改需是组织 owner/admin；AI 员工 Key 需在 AI 员工编辑中开启「允许访问竞品分析模块」，命令中先读取的部分需「任务与项目读取」能力';
+export const WRITE_CODES: ErrorCodeMap = { ...CODES, 2000: `暂无权限（${WRITE_DENIED}）` };
+export const CONVERT_CODES: ErrorCodeMap = { ...CODES, 2000: `暂无权限（${WRITE_DENIED}；转为想法另需「想法」能力）` };
+export const AI_FILL_CODES: ErrorCodeMap = { ...CODES, 2000: '暂无权限（AI 填写只能由用户本人触发，且需是组织 owner/admin；AI 员工 Key 不能触发）' };
 
 const JSON_OPT = ['--json', 'Output as JSON'] as const;
 const PRODUCT_OPT = ['--product <id>', '产品 ID（或环境变量 GOOD7OB_PRODUCT_ID）'] as const;
@@ -91,7 +104,7 @@ function registerCrudCommands(root: Command): void {
 
   fields(root.command('add').alias('create').description('Add a competitor (org owner/admin; at most 10 per product)')
     .option(...PRODUCT_OPT).requiredOption('--name <name>', `Name, unique in the product (max ${MAX_NAME})`)).option(...JSON_OPT)
-    .action((o) => guarded('创建竞品失败', CODES, async () => {
+    .action((o) => guarded('创建竞品失败', WRITE_CODES, async () => {
       const created: CompetitorRow = await apiClient.post(competitorsPath(productOf(o)), buildCompetitorCreate(o));
       emit(o.json, created, () => done('竞品已创建', `#${created.id} ${created.name}`));
     }));
@@ -99,7 +112,7 @@ function registerCrudCommands(root: Command): void {
   fields(root.command('update <competitor>').description('Change a competitor; fields you do not give keep their value (GET, merge, PUT with the version read)')
     .option(...PRODUCT_OPT).option('--name <name>', 'New name'))
     .option('--clear <fields>', 'Empty optional fields: positioning,target-users,pricing,website,note').option(...JSON_OPT)
-    .action((ref, o) => guarded('更新竞品失败', CODES, async () => {
+    .action((ref, o) => guarded('更新竞品失败', WRITE_CODES, async () => {
       if (!hasCompetitorChange(o)) throw new InputError('没有要修改的内容：至少给一个 --name / --positioning / --target-users / --pricing / --website / --threat / --note / --clear');
       const productId = productOf(o);
       const id = await competitorId(ref, productId);
@@ -111,7 +124,7 @@ function registerCrudCommands(root: Command): void {
 
   root.command('delete <competitor>').description('Soft-delete a competitor; its cells and sources are hidden, opportunities that mention it stay')
     .option(...PRODUCT_OPT)
-    .action((ref, o) => guarded('删除竞品失败', CODES, async () => {
+    .action((ref, o) => guarded('删除竞品失败', WRITE_CODES, async () => {
       const productId = productOf(o);
       await apiClient.delete(`${competitorsPath(productId)}/${await competitorId(ref, productId)}`);
       console.log(`✓ 竞品已删除: ${ref}`);
@@ -132,7 +145,7 @@ function registerCapabilityCommands(root: Command): void {
     .option('--use-case <list>', 'Use cases: UC-n or ids, comma separated')
     .option('--name <text>', 'A free-text row; repeat for several', (v: string, prev: string[] = []) => [...prev, v])
     .option('--note <text>', `Note for every added row (max ${MAX_CAPABILITY_NOTE})`).option(...JSON_OPT)
-    .action((o) => guarded('添加能力项失败', CODES, async () => {
+    .action((o) => guarded('添加能力项失败', WRITE_CODES, async () => {
       const productId = productOf(o);
       const result = await apiClient.post(capabilitiesPath(productId), { items: await buildCapabilityItems(o, productId) });
       emit(o.json, result, () => renderAdded(result ?? {}));
@@ -140,7 +153,7 @@ function registerCapabilityCommands(root: Command): void {
 
   cap.command('update <capability>').description('Rename a free-text row and / or change its note (a row that points at an object only takes a note). <capability> = id or name')
     .option(...PRODUCT_OPT).option('--name <name>', 'New name').option('--note <text>', 'New note').option('--clear-note', 'Empty the note').option(...JSON_OPT)
-    .action((ref, o) => guarded('更新能力项失败', CODES, async () => {
+    .action((ref, o) => guarded('更新能力项失败', WRITE_CODES, async () => {
       if (o.name === undefined && o.note === undefined && !o.clearNote) throw new InputError('没有要修改的内容：给 --name、--note 或 --clear-note');
       if (o.note !== undefined && o.clearNote) throw new InputError('--note 与 --clear-note 不能同时使用');
       if (o.name !== undefined) requireText(o.name, MAX_NAME, '--name');
@@ -157,7 +170,7 @@ function registerCapabilityCommands(root: Command): void {
     }));
 
   cap.command('delete <capability>').description('Soft-delete a row; its cells and sources are hidden with it').option(...PRODUCT_OPT)
-    .action((ref, o) => guarded('删除能力项失败', CODES, async () => {
+    .action((ref, o) => guarded('删除能力项失败', WRITE_CODES, async () => {
       const productId = productOf(o);
       await apiClient.delete(`${capabilitiesPath(productId)}/${await capabilityId(ref, productId)}`);
       console.log(`✓ 能力项已删除: ${ref}`);
@@ -176,7 +189,7 @@ function registerMatrixCommands(root: Command): void {
   cell.command('set <capability>').description('Write a cell: value and note (a person\'s write is final for the AI). <capability> = id or name')
     .option(...PRODUCT_OPT).option('--competitor <competitor>', 'Competitor id or name (default: our own product)')
     .requiredOption('--value <v>', CELL_VALUES.join('|')).option('--note <text>', 'Note').option('--clear-note', 'Empty the note').option(...JSON_OPT)
-    .action((ref, o) => guarded('写入对比格失败', CODES, async () => {
+    .action((ref, o) => guarded('写入对比格失败', WRITE_CODES, async () => {
       const value = upper(o.value, CELL_VALUES, '--value');
       if (o.note !== undefined && o.clearNote) throw new InputError('--note 与 --clear-note 不能同时使用');
       const productId = productOf(o);
@@ -192,7 +205,7 @@ function registerMatrixCommands(root: Command): void {
 
   cell.command('confirm <capability>').description('Confirm a cell the AI filled: value and note stay, it now counts as a person\'s')
     .option(...PRODUCT_OPT).option('--competitor <competitor>', 'Competitor id or name (default: our own product)').option(...JSON_OPT)
-    .action((ref, o) => guarded('确认对比格失败', CODES, async () => {
+    .action((ref, o) => guarded('确认对比格失败', WRITE_CODES, async () => {
       const productId = productOf(o);
       const m = await readMatrix(productId);
       const { capability, competitor } = await cellTarget(m, o, ref);
@@ -248,7 +261,7 @@ function registerSourceCommands(root: Command): void {
 
   fields(TARGET_OPTS(source.command('add').description('Add a source to a competitor or to a cell (the cell is created when it has no record)')
     .option(...PRODUCT_OPT).requiredOption('--title <text>', 'What the source is (max 200)'))).option(...JSON_OPT)
-    .action((o) => guarded('新增来源失败', CODES, async () => {
+    .action((o) => guarded('新增来源失败', WRITE_CODES, async () => {
       const productId = productOf(o);
       const targetType = sourceTarget(o);
       const result = await apiClient.post(sourcesPath(productId), {
@@ -261,7 +274,7 @@ function registerSourceCommands(root: Command): void {
 
   fields(source.command('update <sourceId>').description('Change a source; fields you do not give keep their value (found by id, PUT with the version read)')
     .option(...PRODUCT_OPT).option('--title <text>', 'What the source is (max 200)')).option(...JSON_OPT)
-    .action((sourceId, o) => guarded('更新来源失败', CODES, async () => {
+    .action((sourceId, o) => guarded('更新来源失败', WRITE_CODES, async () => {
       const id = parseId(sourceId, '<sourceId>');
       if (o.title === undefined && o.url === undefined && o.credibility === undefined && o.verifiedOn === undefined) throw new InputError('没有要修改的内容：给 --title / --url / --credibility / --verified-on');
       const productId = productOf(o);
@@ -272,7 +285,7 @@ function registerSourceCommands(root: Command): void {
     }));
 
   source.command('delete <sourceId>').description('Soft-delete a source; the object\'s credibility and flags follow').option(...PRODUCT_OPT)
-    .action((sourceId, o) => guarded('删除来源失败', CODES, async () => {
+    .action((sourceId, o) => guarded('删除来源失败', WRITE_CODES, async () => {
       await apiClient.delete(`${sourcesPath(productOf(o))}/${parseId(sourceId, '<sourceId>')}`);
       console.log(`✓ 来源已删除: #${sourceId}`);
     }));
@@ -295,7 +308,7 @@ function registerOpportunityCommands(root: Command): void {
 
   OPP_REFS(opp.command('create').alias('add').description('Add an opportunity or a gap by hand (at most 200 per product)')
     .option(...PRODUCT_OPT).requiredOption('--kind <k>', KINDS.join('|')).requiredOption('--title <text>', `Title (max ${MAX_TITLE})`)).option(...JSON_OPT)
-    .action((o) => guarded('创建机会点失败', CODES, async () => {
+    .action((o) => guarded('创建机会点失败', WRITE_CODES, async () => {
       checkOpportunityFlags(o);
       const productId = productOf(o);
       const created: OpportunityRow = await apiClient.post(opportunitiesPath(productId), {
@@ -309,7 +322,7 @@ function registerOpportunityCommands(root: Command): void {
   OPP_REFS(opp.command('update <opportunityId>').description('Change an opportunity; what you do not give keeps its value (GET, merge, PUT with the version read). Status only PENDING <-> IGNORED')
     .option(...PRODUCT_OPT).option('--kind <k>', KINDS.join('|')).option('--title <text>', 'Title').option('--status <s>', 'PENDING|IGNORED'))
     .option('--clear <fields>', `Empty: ${CLEARABLE_OPPORTUNITY.join(',')}`).option(...JSON_OPT)
-    .action((opportunityId, o) => guarded('更新机会点失败', CODES, async () => {
+    .action((opportunityId, o) => guarded('更新机会点失败', WRITE_CODES, async () => {
       if (!hasOpportunityChange(o)) throw new InputError('没有要修改的内容：至少给一个 --kind / --title / --description / --capability / --competitor / --status / --clear');
       checkOpportunityFlags(o);
       const clear = parseClear(o.clear, CLEARABLE_OPPORTUNITY);
@@ -333,21 +346,21 @@ function registerOpportunityCommands(root: Command): void {
     }));
 
   opp.command('delete <opportunityId>').description('Soft-delete an opportunity (an idea already created from it is not touched)').option(...PRODUCT_OPT)
-    .action((opportunityId, o) => guarded('删除机会点失败', CODES, async () => {
+    .action((opportunityId, o) => guarded('删除机会点失败', WRITE_CODES, async () => {
       await apiClient.delete(`${opportunitiesPath(productOf(o))}/${parseId(opportunityId, '<opportunityId>')}`);
       console.log(`✓ 机会点已删除: #${opportunityId}`);
     }));
 
   opp.command('generate').description('Generate gap / opportunity candidates from the matrix with fixed templates (no AI, no charge); existing ones are not duplicated')
     .option(...PRODUCT_OPT).option(...JSON_OPT)
-    .action((o) => guarded('从矩阵生成失败', CODES, async () => {
+    .action((o) => guarded('从矩阵生成失败', WRITE_CODES, async () => {
       const result = await apiClient.post(`${opportunitiesPath(productOf(o))}/generate`);
       emit(o.json, result, () => `✓ 新增 ${result?.created ?? 0} 条，跳过 ${result?.skipped ?? 0} 条（已存在）${result?.items?.length ? `\n${renderOpportunities(result.items)}` : ''}`);
     }));
 
   opp.command('convert <opportunityId>').description('Turn a pending opportunity into an idea. --mode check (default) only looks for similar ideas; create makes the idea; link attaches an existing one')
     .option(...PRODUCT_OPT).option('--mode <m>', 'check|create|link (default check)').option('--idea <id>', 'Idea id to link (with --mode link)').option(...JSON_OPT)
-    .action((opportunityId, o) => guarded('转为想法失败', CODES, async () => {
+    .action((opportunityId, o) => guarded('转为想法失败', CONVERT_CODES, async () => {
       const mode = o.mode === undefined ? 'CHECK' : upper(o.mode, CONVERT_MODES, '--mode');
       if (mode === 'LINK' && o.idea === undefined) throw new InputError('--mode link 需要 --idea <想法 id>');
       if (mode !== 'LINK' && o.idea !== undefined) throw new InputError('--idea 只能与 --mode link 一起使用');
@@ -363,7 +376,7 @@ const AI_FILL_TIMEOUT_HINT = 'AI 填写可能仍在服务端执行，先用 comp
 function registerAiFillCommand(root: Command): void {
   root.command('ai-fill').description('Have AI fill the "our product" column of the matrix from the requirement tree and use cases (a person only; costs Credits; person-written cells are never touched)')
     .option(...PRODUCT_OPT).option(...JSON_OPT)
-    .action((o) => guarded('AI 填写失败', CODES, async () => {
+    .action((o) => guarded('AI 填写失败', AI_FILL_CODES, async () => {
       const result: AiFillResult = await apiClient.post(`${matrixPath(productOf(o))}/ai-fill`, undefined, AI_REQUEST_CONFIG)
         .catch((err: unknown) => { throw withTimeoutHint(err, AI_FILL_TIMEOUT_HINT); });
       emit(o.json, result, () => renderAiFill(result ?? {}));

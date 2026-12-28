@@ -1,11 +1,13 @@
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
 const repoRoot = path.resolve(__dirname, '../../../../');
-const cliPath = path.join(repoRoot, 'dist', 'index.js');
+// its own build: rebuilding the repository's dist broke the tests that run it at the same moment
+const buildRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'good7ob-cli-build-'));
+const cliPath = path.join(buildRoot, 'dist', 'index.js');
 
 function runCli(args: string[], homeDir: string) {
   return execFileSync('node', [cliPath, ...args], {
@@ -17,11 +19,14 @@ function runCli(args: string[], homeDir: string) {
 
 describe('Config CLI Commands', () => {
   beforeAll(() => {
-    execFileSync('npm', ['run', 'build'], {
+    fs.copyFileSync(path.join(repoRoot, 'package.json'), path.join(buildRoot, 'package.json'));
+    fs.symlinkSync(path.join(repoRoot, 'node_modules'), path.join(buildRoot, 'node_modules'), 'junction');
+    execFileSync(process.execPath, [path.join(repoRoot, 'node_modules/typescript/bin/tsc'), '-p', repoRoot, '--outDir', path.join(buildRoot, 'dist')], {
       cwd: repoRoot,
       encoding: 'utf-8',
     });
   });
+  afterAll(() => fs.rmSync(buildRoot, { recursive: true, force: true }));
 
   afterEach(() => {
     fs.rmSync(path.join(os.tmpdir(), 'good7ob-cli-test-home'), { recursive: true, force: true });

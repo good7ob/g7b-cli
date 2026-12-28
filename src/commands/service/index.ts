@@ -1,11 +1,15 @@
 /**
  * `good7ob service install | uninstall | status [--profile <name>]` (g7b #3633, design B4): run `agent listen` of a
  * profile as a background service that starts at login and comes back after a crash, but stays down once the key
- * is rejected (exit 6, design 7.7-5). See spec.ts for the per-OS definitions.
+ * is rejected (exit 6, design 7.7-5) or its credentials cannot be read (exit 7, arc-0015 §5.2). See spec.ts.
  */
 
 import { Command } from 'commander';
-import { activeProfile, normalizeProfile } from '../../services/profile';
+import * as fs from 'fs';
+import { ConfigService } from '../../services/ConfigService';
+import { CredentialVault, KeychainFactory, credentialState } from '../../services/credentials';
+import { HEARTBEAT_TIMEOUT_MS, heartbeatProblem, waitForHeartbeat } from '../setup/wizard';
+import { profileOption } from '../../services/profile';
 import {
   ServiceStatus,
   Sys,
@@ -15,6 +19,7 @@ import {
   describeStatus,
   install,
   notReady,
+  keychainStep,
   realSys,
   status,
   uninstall,
@@ -30,12 +35,17 @@ function fail(prefix: string, e: unknown): never {
 
 /** `--profile` of the subcommand, else the global one / GOOD7OB_PROFILE, else none (the install's own data dir). */
 function profileOf(flag: string | undefined): string | undefined {
-  return flag !== undefined ? normalizeProfile(flag) : activeProfile();
+  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
+  return profileOption(flag);
 }
 
 export interface ServiceCommandDeps {
   sys: () => Sys;
   spec: (profile: string | undefined, sys: Sys) => ServiceSpec;
+  keychain?: KeychainFactory;
+  /** Clock and wait while install waits for the first heartbeat (tests); default the real ones. */
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export const defaultServiceDeps: ServiceCommandDeps = {
@@ -60,6 +70,21 @@ export function describeInstall(spec: ServiceSpec, sys: Sys, r: ReturnType<typeo
   return lines.join('\n');
 }
 
+/**
+ * arc-0015 §5.2: 已上线 only after the first heartbeat of the started service. No beat in 60 s, a rejected key or
+ * credentials it cannot read (exit 7): setup's hint, for the command to print and exit 1 (the service stays installed).
+ */
+async function awaitOnline(spec: ServiceSpec, sys: Sys, since: number, deps: ServiceCommandDeps): Promise<string | undefined> {
+  const clock = { now: deps.now ?? Date.now, sleep: deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))) };
+  console.log(`等待第一次心跳（最多 ${HEARTBEAT_TIMEOUT_MS / 1000} 秒）…`);
+  const outcome = await waitForHeartbeat(clock, spec.dataDir, since, HEARTBEAT_TIMEOUT_MS);
+  if (outcome !== 'online') {
+    return heartbeatProblem(outcome, spec, sys.uid, HEARTBEAT_TIMEOUT_MS, `运行 good7ob service install${spec.profile ? ` --profile ${spec.profile}` : ''}`);
+  }
+  console.log(`✓ 已上线：${spec.profile ? `配置档 ${spec.profile}` : '默认数据目录'}`);
+  return undefined;
+}
+
 export function registerServiceCommands(program: Command, deps: ServiceCommandDeps = defaultServiceDeps) {
   const service = program
     .command('service')
@@ -67,10 +92,15 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
 
   service
     .command('install')
-    .description('Write and start the background service; restarts after a crash, stays stopped once the key is rejected (exit 6)')
+    .description(
+      `Write and start the background service, then wait up to ${HEARTBEAT_TIMEOUT_MS / 1000} s for its first heartbeat (none in time, a rejected key or unreadable credentials: exit 1, the service stays installed); ` +
+        'restarts after a crash, stays stopped once the key is rejected (exit 6) or cannot be read (exit 7)'
+    )
     .option('--profile <name>', 'Profile to run (default: the global --profile / GOOD7OB_PROFILE, else the default data dir)')
     .option('--dry-run', 'Print the files and commands without writing or running anything')
-    .action((opts) => {
+    .option('--yes', 'No effect since 0.6.0 (install no longer offers the keychain); still accepted for scripts')
+    .action(async (opts) => {
+      let offline: string | undefined;
       try {
         const profile = profileOf(opts.profile);
         const sys = deps.sys();
@@ -78,9 +108,16 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
         const missing = notReady(spec);
         if (missing && !opts.dryRun) throw new Error(missing);
         if (missing) console.error(`! ${missing}`);
+        if (!opts.dryRun) await keychainStep(spec, sys, { keychain: deps.keychain });
+        const since = (deps.now ?? Date.now)();
         console.log(describeInstall(spec, sys, install(spec, sys, { dryRun: !!opts.dryRun })));
+        if (!opts.dryRun) offline = await awaitOnline(spec, sys, since, deps);
       } catch (e) {
         fail('安装后台服务失败', e);
+      }
+      if (offline) {
+        console.error(`✗ ${offline}`);
+        process.exit(1);
       }
     });
 
@@ -112,7 +149,7 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
     .option('--profile <name>', 'Profile to inspect (default: the global --profile / GOOD7OB_PROFILE)')
     .option('--lines <n>', 'Log lines to show (default 10)', '10')
     .option('--json', 'Output as JSON')
-    .action((opts) => {
+    .action(async (opts) => {
       let st: ServiceStatus;
       let spec: ServiceSpec;
       let sys: Sys;
@@ -125,6 +162,11 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
       } catch (e) {
         return fail('查询后台服务失败', e);
       }
-      console.log(opts.json ? JSON.stringify(st, null, 2) : describeStatus(st, controlHints(spec, sys.uid)));
+      if (!opts.json) return console.log(describeStatus(st, controlHints(spec, sys.uid)));
+      // arc-0015 §4: credentialStore / credentialReadable / credentialError (no data dir yet: nothing to read)
+      const cred = fs.existsSync(spec.dataDir)
+        ? await credentialState(new CredentialVault(new ConfigService({ profile: spec.profile ?? null, homeDir: spec.home })))
+        : undefined;
+      console.log(JSON.stringify({ ...st, ...cred }, null, 2));
     });
 }
