@@ -3,6 +3,12 @@
 Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is pushed; the tarball is
 `good7ob-cli.tgz` on the GitHub release (see [README](README.md#install)). The version lives in `package.json`.
 
+## Unreleased
+
+- Soft upgrade reminder: when the backend reports a newer release (`X-Latest-CLI-Version`), the CLI prints one line
+  to stderr after the command; nothing is blocked and stdout / `--json` / exit codes are unchanged
+  (good7ob 生产任务 #8).
+
 ## 0.6.0
 
 ### Credentials: the 0600 files by default, the keychain only when asked for

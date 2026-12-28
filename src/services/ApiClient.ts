@@ -10,6 +10,7 @@ import configService, { ConfigService } from './ConfigService';
 import { API_KEY, CredentialVault } from './credentials';
 import { PROFILE_LOCK_ENV } from './profile';
 import { USER_AGENT, upgradeNotice } from './version';
+import { LATEST_VERSION_HEADER, noteLatestVersion, resetLatestVersion } from './updateReminder';
 import { SESSION_HEADER, sessionHeaderValue } from './session';
 import { longSafeTransformResponse } from '../utils/longSafeJson';
 
@@ -114,14 +115,21 @@ export class ApiClient {
 
     // Add response interceptor for error handling
     this.instance.interceptors.response.use(
-      (response) => response,
+      (response) => {
+        // the soft upgrade reminder (updateReminder.ts); the version header is on every normal response
+        noteLatestVersion(response.headers?.[LATEST_VERSION_HEADER]);
+        return response;
+      },
       (error) => {
         const notice = upgradeNotice(error.response);
         if (notice) {
-          // every command would fail the same way: say it once, clearly, and stop
+          // every command would fail the same way: say it once, clearly, and stop. The notice already says how to
+          // upgrade, so a soft reminder noted from an earlier response of this run is dropped, not printed on exit.
+          resetLatestVersion();
           console.error(notice);
           process.exit(1);
         }
+        noteLatestVersion(error.response?.headers?.[LATEST_VERSION_HEADER]);
         if (error.response?.status === 401) {
           console.error('Authentication failed. Please check your API key.');
         } else if (error.response?.status === 403) {
