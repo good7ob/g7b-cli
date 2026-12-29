@@ -3,17 +3,28 @@
 Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is pushed; the tarball is
 `good7ob-cli.tgz` on the GitHub release (see [README](README.md#install)). The version lives in `package.json`.
 
-## Unreleased
+## 0.5.2
+
+取代已撤回的 0.6.0，内容包含 0.6.0 的全部，另多了以下 5 项：
 
 - Soft upgrade reminder: when the backend reports a newer release (`X-Latest-CLI-Version`), the CLI prints one line
   to stderr after the command; nothing is blocked and stdout / `--json` / exit codes are unchanged
-  (good7ob 生产任务 #8).
+  (#136; good7ob 生产任务 #8).
 - `good7ob update`: one-step upgrade of a git-clone install (refuses on uncommitted changes, reports the failing step
-  and the directory state); the reminder now says `good7ob update` for git installs (good7ob 生产任务 #9).
+  and the directory state); the reminder now says `good7ob update` for git installs (#137; good7ob 生产任务 #9).
 - The soft reminder is quieter: the same latest version at most once per 24 h (recorded in `update-reminder.json` in
-  the data dir, 0600), and never when `CI` is set; the forced-upgrade notice (HTTP 426) is unchanged (#176).
+  the data dir, 0600), and never when `CI` is set; the forced-upgrade notice (HTTP 426) is unchanged (#177; #176).
+- `run step done --pr / --artifact`, `run step fail --artifact`, `run artifacts add --ref`, the `prUrl` in `--files`,
+  `run files report --pr` and `agent done --pr` only take links starting with a lowercase `https://` (trimmed; any
+  host), as backend #2109 does. Anything else is refused locally with one error (Chinese, English, Japanese), exit 1,
+  no request sent (#175; #174).
+- `pm project get` prints the progress basis and breakdown next to the progress (已完成 x / 计入 n, 待验收, 按状态估算,
+  人工填写, 缺工时; parts the backend does not send are left out); the two old counts are renamed
+  「全部任务（含已取消、已保留、父任务）」 and 「已完成（含父任务）」, and a null progress shows 「—」 instead of 0%.
+  `pm project recalculate` prints 「进度: a% → b%（口径）」 and is described as recalculating from the tasks'
+  effective progress. `--json` output is unchanged (#173).
 
-## 0.6.0
+The rest is what 0.6.0 had:
 
 ### Credentials: the 0600 files by default, the keychain only when asked for
 - New credentials (`config set api-key`, `agent enroll`, `setup`) go to the 0600 `config.json` / profile `env` file

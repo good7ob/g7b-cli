@@ -98,7 +98,7 @@ export function registerServiceCommands(program: Command, deps: ServiceCommandDe
     )
     .option('--profile <name>', 'Profile to run (default: the global --profile / GOOD7OB_PROFILE, else the default data dir)')
     .option('--dry-run', 'Print the files and commands without writing or running anything')
-    .option('--yes', 'No effect since 0.6.0 (install no longer offers the keychain); still accepted for scripts')
+    .option('--yes', 'No effect since 0.5.2 (install no longer offers the keychain); still accepted for scripts')
     .action(async (opts) => {
       let offline: string | undefined;
       try {

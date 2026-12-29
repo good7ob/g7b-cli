@@ -434,7 +434,7 @@ export function serviceReadsKey(s: ServiceSpec, sys: Sys): { ok: boolean; why?: 
 /**
  * arc-0015 §5.2, before the service starts: a data dir in the keychain (asked for: `credentials migrate --to
  * keychain`, GOOD7OB_CREDENTIAL_STORE=keychain, or 0.5.x) must be readable in the service's own environment, else
- * the install stops. Nothing is offered or moved (0.6.0: the 0600 files are the default).
+ * the install stops. Nothing is offered or moved (0.5.2: the 0600 files are the default).
  */
 export async function keychainStep(
   spec: ServiceSpec,
