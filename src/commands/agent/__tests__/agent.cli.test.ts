@@ -294,6 +294,52 @@ describe('good7ob agent done', () => {
     expect(r.http.post).toHaveBeenCalledWith('/api/v1/orgs/7/runs/3/steps/45/done', {});
   });
 
+  // BUG-236 C-1 (backend #1634): print the status the server stored, not the requested one
+  it('a completion the server routed to acceptance says it was submitted for approval', async () => {
+    const r = await runCli(registerAgentCommands, ['agent', 'done', '3'], ok({ id: 3, status: 'awaiting_completion_approval', acceptanceRequired: true }));
+    expect(r.http.put).toHaveBeenCalledWith('/progress/tasks/3', { status: 'completed' });
+    expect(r.stdout).toBe('✓ 任务 #3 已提交验收，当前为完成待验收；验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始。本地工作槽已空闲');
+    expect(r.stdout).not.toContain('已更新为');
+  });
+
+  it('awaiting status without the flag still counts as submitted for approval', async () => {
+    const r = await runCli(registerAgentCommands, ['agent', 'done', '3'], ok({ id: 3, status: 'awaiting_completion_approval' }));
+    expect(r.stdout).toContain('✓ 任务 #3 已提交验收');
+  });
+
+  it('another actual status is printed next to the requested one', async () => {
+    const r = await runCli(registerAgentCommands, ['agent', 'done', '3', '--status', 'completed'], ok({ id: 3, status: 'in_progress' }));
+    expect(r.stdout).toBe('✓ 任务 #3 当前状态为 in_progress（请求的是 completed），本地工作槽已空闲');
+  });
+
+  it('keeps the old line when the actual status matches the request (or is not returned)', async () => {
+    const same = await runCli(registerAgentCommands, ['agent', 'done', '3'], ok({ id: 3, status: 'completed', acceptanceRequired: false }));
+    expect(same.stdout).toBe('✓ 任务 #3 已更新为 completed，本地工作槽已空闲');
+    const none = await runCli(registerAgentCommands, ['agent', 'done', '3'], ok(null));
+    expect(none.stdout).toBe('✓ 任务 #3 已更新为 completed，本地工作槽已空闲');
+  });
+
+  it('--json prints the requested and the actual status', async () => {
+    const r = await runCli(registerAgentCommands, ['agent', 'done', '3', '--json'], ok({ id: 3, status: 'awaiting_completion_approval', acceptanceRequired: true }));
+    expect(JSON.parse(r.stdout)).toEqual({ taskId: 3, requestedStatus: 'completed', status: 'awaiting_completion_approval', acceptanceRequired: true });
+  });
+
+  it('a held run step whose task went to acceptance adds the approval hint', async () => {
+    heldStep();
+    const r = await runCli(registerAgentCommands, ['agent', 'done', '11'], ok({ status: 'succeeded', taskStatus: 'awaiting_completion_approval' }));
+    expect(r.stdout).toContain('任务状态: awaiting_completion_approval');
+    expect(r.stdout).toContain('已提交验收：验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始');
+  });
+
+  it('a held run step without acceptance has no approval hint; --json wraps the step report', async () => {
+    heldStep();
+    const r = await runCli(registerAgentCommands, ['agent', 'done', '11', '--json'], ok({ status: 'succeeded', taskStatus: 'completed' }));
+    const out = JSON.parse(r.stdout);
+    expect(out).toMatchObject({ taskId: 11 });
+    expect(out.stepReport).toContain('任务状态: completed');
+    expect(out.stepReport).not.toContain('已提交验收');
+  });
+
   it('surfaces the backend state-machine error verbatim', async () => {
     const r = await runCli(registerAgentCommands, ['agent', 'done', '3'], bizError(400, '需先进入 awaiting_completion_approval'));
     expect(r.http.put).toHaveBeenCalledWith('/progress/tasks/3', { status: 'completed' });

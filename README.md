@@ -439,7 +439,7 @@ good7ob config set agent.forward.secret <secret>
 good7ob agent listen [--interval 15] [--once] [--slots 2] [--env dev,test] [--agent-kind CLAUDE_CODE] [--host-id <id>] [--model <id>]
                                                 # register runner → heartbeat → poll (assigned first) → claim → forward
 good7ob agent next [--model <id>] [--json]                   # for agents that pull: exit 3 = busy, 4 = queue empty, 5 = only tasks assigned to other runners
-good7ob agent done <taskId> [--status completed] [--summary …] [--pr <url>] [--no-step]   # slot with a run step → run step done (kept; agent end --done does the same)
+good7ob agent done <taskId> [--status completed] [--summary …] [--pr <url>] [--no-step] [--json]   # slot with a run step → run step done (kept; agent end --done does the same); prints the status the server stored (a completion routed to acceptance says 已提交验收)
 good7ob agent start <task> [--session <uuid>] [--estimate <h>] [--json]   # <task> = internal id or display number (41-5 / #41-5); occupy the task for this session (env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID, by default); exit 3 = another session holds it
 good7ob agent end <task> [--session <uuid>] [--done [--summary …] | --blocked <reason>] [--force] [--json]   # release it; nothing held = no-op; exit 3 = held by another session
 good7ob agent hooks install|uninstall|status [--scope user|project] …   # task status sync, see below
