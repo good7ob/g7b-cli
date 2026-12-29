@@ -86,7 +86,7 @@ export async function statusRows(targets: Target[]): Promise<StatusRow[]> {
   return rows;
 }
 
-/** 0.6.0: the 0600 files are the default, so plaintext there is no warning (the keychain is opt-in). */
+/** 0.5.2: the 0600 files are the default, so plaintext there is no warning (the keychain is opt-in). */
 export function describeRow(r: StatusRow): string {
   const readable = r.credentialReadable ? '能读到' : `读不到（${r.credentialError}）`;
   return [`${label(r)}（${r.dataDir}）`, `  存在: ${storeLabel(r.credentialStore)}${r.apiKeyHint ? ` ${r.apiKeyHint}` : ''}，${readable}`].join('\n');

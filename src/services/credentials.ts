@@ -2,7 +2,7 @@
  * Credential storage (arc-0015): the key (`apiKey`, a person's or an AI employee's), the webhook secret
  * (`agent.forward.secret`) and a profile's model keys (its `env` file) live in one of three stores:
  *
- *   file      the 0600 config.json / env file: the default (0.6.0).
+ *   file      the 0600 config.json / env file: the default (0.5.2).
  *   keychain  macOS Keychain / Windows Credential Manager / Linux Secret Service, via @napi-rs/keyring, only when
  *             asked for. Service `good7ob-cli`, one entry per credential, account `<scope>/<name>` (scope: see
  *             flavor.ts credentialScope; name: `api-key`, `forward-secret`, `env/<NAME>`). config.json keeps only
