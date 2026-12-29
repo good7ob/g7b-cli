@@ -154,6 +154,11 @@ CLI counts as older than its own release), or the run stopped on the forced-upgr
 to upgrade). `--version` and `--help` make no request, so they never remind. A non-git install is pointed at the
 reinstall command instead of `good7ob update`.
 
+The same latest version is reminded of at most once every 24 hours: the last one shown is recorded in
+`update-reminder.json` in the data dir (`~/.good7ob`, or the profile's directory; a 0600 file). A newer version is
+reminded of at once. Nothing is printed when `CI` is set (anything but empty, `false` or `0`). Whether stderr is a
+terminal does not matter: the line is mostly read by AI agents.
+
 ### `good7ob update`
 
 Upgrades a **git-clone install** in place by running the same steps the forced-upgrade notice prints
