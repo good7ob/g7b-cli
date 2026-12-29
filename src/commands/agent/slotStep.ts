@@ -7,6 +7,7 @@
 import apiClient from '../../services/ApiClient';
 import { doneBody, failBody } from '../run/input';
 import { describeFinish, finishStep, resolveOrg } from '../run/steps';
+import { wentToAcceptance } from '../pm/task';
 import { AgentState, AgentStateStore, BusyState } from './state';
 
 /** Step failure message of a blocked report without a reason. */
@@ -32,5 +33,20 @@ export async function reportSlotStep(store: AgentStateStore, slot: BusyState & {
     : doneBody({ summary: r.summary, pr: r.pr });
   const orgId = await resolveOrg(apiClient, undefined, slot.orgId ?? undefined);
   const res = await finishStep(apiClient, store, orgId, target, kind, body);
-  return describeFinish(kind, target, res);
+  const line = describeFinish(kind, target, res);
+  // BUG-236 C-1: the run engine put the task in acceptance (backend #1634) → say what the next stage waits for
+  return kind === 'done' && res.data?.taskStatus === AWAITING ? `${line}\n  已提交验收：${AFTER_ACCEPTANCE}` : line;
+}
+
+const AWAITING = 'awaiting_completion_approval';
+const AFTER_ACCEPTANCE = '验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始';
+
+/**
+ * `agent done` without a run step: the line for the status the server stored, not the requested one
+ * (BUG-236 C-1; a completion may be routed to acceptance, backend #1634). `task` is the PUT response.
+ */
+export function describeDone(id: number, requested: string, task: any): string {
+  if (wentToAcceptance(task, requested)) return `✓ 任务 #${id} 已提交验收，当前为完成待验收；${AFTER_ACCEPTANCE}。本地工作槽已空闲`;
+  if (task?.status && task.status !== requested) return `✓ 任务 #${id} 当前状态为 ${task.status}（请求的是 ${requested}），本地工作槽已空闲`;
+  return `✓ 任务 #${id} 已更新为 ${requested}，本地工作槽已空闲`;
 }

@@ -63,7 +63,8 @@ import { AgentState, AgentStateStore, IDLE, RunnerRegistration } from './state';
 import { registerUsageCommands } from './usageCommand';
 import { registerHookCommands } from './hook';
 import { registerHooksCommands } from './hooks';
-import { reportSlotStep, slotHoldsStep } from './slotStep';
+import { describeDone, reportSlotStep, slotHoldsStep } from './slotStep';
+import { wentToAcceptance } from '../pm/task';
 import { createChildTracker, createLeaseRenewer } from './leaseRenew';
 import { SessionStateStore } from './hook/sessionState';
 import { installedSkillVersion } from './hook/versionCheck';
@@ -569,6 +570,7 @@ export function registerAgentCommands(program: Command) {
     .option('--summary <text>', 'Run step: completion summary (≤ 500 chars)')
     .option('--pr <url>', 'Run step: PR link, https:// only (repeatable)', collect, [])
     .option('--no-step', 'Even when the slot holds a run step, set the task status directly (old path; the run engine follows the task status)')
+    .option('--json', 'Output as JSON (task id, requested and actual status; for a run step: the step report)')
     .action(async (taskId, opts, cmd: Command) => {
       let id: number;
       let store: AgentStateStore;
@@ -589,7 +591,8 @@ export function registerAgentCommands(program: Command) {
           if (cmd.getOptionValueSource('status') === 'cli' && !blocked) {
             console.error(`! 本地工作槽持有运行 #${slot.runId} 的步骤 #${slot.stepId}：任务状态由运行引擎推进，--status ${opts.status} 未使用（需要直接改任务状态请加 --no-step）`);
           }
-          console.log(await reportSlotStep(store, slot, { blocked, summary: opts.summary, pr: opts.pr }));
+          const line = await reportSlotStep(store, slot, { blocked, summary: opts.summary, pr: opts.pr });
+          console.log(opts.json ? JSON.stringify({ taskId: id, stepReport: line }, null, 2) : line);
         } catch (e) {
           failStep(e);
         }
@@ -597,7 +600,7 @@ export function registerAgentCommands(program: Command) {
       }
       try {
         // Backend state machine errors (e.g. gated tasks) are surfaced verbatim by ApiClient.
-        await apiClient.put(`/progress/tasks/${id}`, { status: opts.status });
+        const task = await apiClient.put(`/progress/tasks/${id}`, { status: opts.status });
         await store.withLock(async () => {
           const cur = store.read();
           if (cur.status !== 'idle' && cur.taskId !== id) {
@@ -605,7 +608,10 @@ export function registerAgentCommands(program: Command) {
           }
           store.write(IDLE);
         });
-        console.log(`✓ 任务 #${id} 已更新为 ${opts.status}，本地工作槽已空闲`);
+        // fix: BUG-236 C-1 (backend #1634) print the status the server stored, not the requested one
+        console.log(opts.json
+          ? JSON.stringify({ taskId: id, requestedStatus: opts.status, status: task?.status ?? null, acceptanceRequired: wentToAcceptance(task, opts.status) }, null, 2)
+          : describeDone(id, opts.status, task));
       } catch (e) {
         fail('更新任务状态失败', e);
       }

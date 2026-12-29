@@ -3,6 +3,14 @@
 Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is pushed; the tarball is
 `good7ob-cli.tgz` on the GitHub release (see [README](README.md#install)). The version lives in `package.json`.
 
+## Unreleased
+
+- `agent done` prints the status the server stored instead of the requested one (BUG-236 C-1; backend #1634): a
+  completion routed to acceptance says 「已提交验收，当前为完成待验收；验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始」,
+  another actual status is shown as 「当前状态为 x（请求的是 y）」, and a matching status keeps the old line. A held run
+  step whose `taskStatus` is `awaiting_completion_approval` gets the same hint on a second line (also `agent end --done`).
+  New `--json`: `{ taskId, requestedStatus, status, acceptanceRequired }`, or `{ taskId, stepReport }` for a run step.
+
 ## 0.5.2
 
 取代已撤回的 0.6.0，内容包含 0.6.0 的全部，另多了以下 5 项：
