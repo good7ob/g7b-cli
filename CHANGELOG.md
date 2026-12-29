@@ -10,6 +10,8 @@ Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is 
   (good7ob 生产任务 #8).
 - `good7ob update`: one-step upgrade of a git-clone install (refuses on uncommitted changes, reports the failing step
   and the directory state); the reminder now says `good7ob update` for git installs (good7ob 生产任务 #9).
+- The soft reminder is quieter: the same latest version at most once per 24 h (recorded in `update-reminder.json` in
+  the data dir, 0600), and never when `CI` is set; the forced-upgrade notice (HTTP 426) is unchanged (#176).
 
 ## 0.6.0
 

@@ -4,7 +4,7 @@ import * as http from 'http';
 import { AddressInfo } from 'net';
 import * as os from 'os';
 import * as path from 'path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 /**
  * Acceptance of the soft reminder against the built CLI: a copy of dist/ in a temp install whose dev-env.json points at
@@ -37,6 +37,9 @@ beforeAll(async () => {
   fs.mkdirSync(path.join(tmp, 'install', '.git')); // a git-clone install: the reminder points at `good7ob update`
   fs.mkdirSync(path.join(tmp, 'home'));
 });
+// the dev flavor `fake` keeps its data in ~/.good7ob-fake; every test starts with no reminder shown yet
+const stateFile = () => path.join(tmp, 'home', '.good7ob-fake', 'update-reminder.json');
+beforeEach(() => fs.rmSync(stateFile(), { force: true }));
 afterAll(async () => {
   await new Promise<void>((r) => server.close(() => r()));
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -47,12 +50,12 @@ interface Run {
   stderr: string;
   code: number | null;
 }
-function run(args: string[], header: string | undefined, httpStatus = 200): Promise<Run> {
+function run(args: string[], header: string | undefined, httpStatus = 200, env: NodeJS.ProcessEnv = {}): Promise<Run> {
   latest = header;
   status = httpStatus;
   return new Promise((resolve) => {
     const child = spawn('node', [path.join(tmp, 'install', 'dist', 'index.js'), ...args], {
-      env: { ...process.env, HOME: path.join(tmp, 'home'), GOOD7OB_API_KEY: 'fake', GOOD7OB_PROFILE: '' },
+      env: { ...process.env, HOME: path.join(tmp, 'home'), GOOD7OB_API_KEY: 'fake', GOOD7OB_PROFILE: '', CI: '', ...env },
     });
     let stdout = '';
     let stderr = '';
@@ -104,5 +107,33 @@ describe('soft upgrade reminder (built CLI vs a fake backend)', () => {
     expect(v.stdout.trim()).toBe(OLD);
     expect(v.stderr).toBe('');
     expect((await run(['--help'], '9.9.9')).stderr).toBe('');
+  });
+
+  // g7b-cli #176
+  it('reminds of the same version only once in 24 h, recorded in a 0600 file in the data dir', async () => {
+    expect((await run(['whoami', '--json'], '9.9.9')).stderr).toContain('9.9.9');
+    const again = await run(['whoami', '--json'], '9.9.9');
+    expect(again.code).toBe(0);
+    expect(again.stderr).toBe('');
+    expect(JSON.parse(fs.readFileSync(stateFile(), 'utf-8')).version).toBe('9.9.9');
+    expect(fs.statSync(stateFile()).mode & 0o777).toBe(0o600);
+    expect((await run(['whoami', '--json'], '9.9.10')).stderr).toContain('9.9.10'); // a newer one: at once
+  });
+
+  it('stays silent under CI=true and leaves no state behind', async () => {
+    const r = await run(['whoami', '--json'], '9.9.9', 200, { CI: 'true' });
+    expect(r.code).toBe(0);
+    expect(r.stderr).toBe('');
+    expect(fs.existsSync(stateFile())).toBe(false);
+  });
+
+  it('keeps the forced-upgrade notice under CI=true and after a recent reminder', async () => {
+    await run(['whoami', '--json'], '9.9.9');
+    for (const env of [{}, { CI: 'true' }]) {
+      const r = await run(['whoami', '--json'], '9.9.9', 426, env);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain('good7ob CLI 版本过低');
+      expect(r.stderr).not.toContain('新版本');
+    }
   });
 });
