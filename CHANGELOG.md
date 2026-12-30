@@ -3,18 +3,22 @@
 Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is pushed; the tarball is
 `good7ob-cli.tgz` on the GitHub release (see [README](README.md#install)). The version lives in `package.json`.
 
-## Unreleased
+## 0.5.3（2026-12-30）
 
-- `agent done` prints the status the server stored instead of the requested one (BUG-236 C-1; backend #1634): a
+BUG-236（生产任务 1-36）: the CLI says what status the task actually got, not the one it asked for.
+
+- `agent done` prints the status the server stored instead of the requested one (#179; BUG-236 C-1; backend #1634): a
   completion routed to acceptance says 「已提交验收，当前为完成待验收；验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成」,
   another actual status is shown as 「当前状态为 x（请求的是 y）」, and a matching status keeps the old line. A held run
   step whose `taskStatus` is `awaiting_completion_approval` gets the same hint on a second line (also `agent end --done`).
   New `--json`: `{ taskId, requestedStatus, status, acceptanceRequired }`, or `{ taskId, stepReport }` for a run step.
-- `run step done` gets the same hint (BUG-236, 1-36): when the response's `taskStatus` is `awaiting_completion_approval`
+- `run step done` gets the same hint (#180; BUG-236, 1-36): when the response's `taskStatus` is `awaiting_completion_approval`
   a second line says 「已提交验收：验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成」. `--json` keeps the
   response as it was (`status` is still the step's) and adds `task: { requestedStatus: "completed", status, acceptanceRequired }`
   with `status` = the task status the run engine stored (`null` when not returned).
-- `agent end --done` without a run step gets it too (BUG-236, 1-36; help page html #19): when the end response's
+- The hint ends with 「任务才算完成」 (#181; BUG-236): the built-in run is DEV → TEST → ACCEPTANCE, so testing does not
+  wait for acceptance; the unreleased wording of #179 / #180 (「……后续阶段（如测试）才会开始」) is gone.
+- `agent end --done` without a run step gets it too (#182; BUG-236, 1-36; help page html #19): when the end response's
   `taskStatus` is `awaiting_completion_approval`, 「已提交验收：验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成」
   follows the 「任务状态: 待验收」 line; other statuses print as before. `--json` adds
   `requestedStatus: "completed", status, acceptanceRequired` to the response (`status` = its `taskStatus`, `null` when
