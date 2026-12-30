@@ -159,8 +159,11 @@ export async function finishStep(
   return { data, slotFreed };
 }
 
-/** What the next stage of a task in acceptance waits for (BUG-236; `agent done` and `run step done`). */
-export const AFTER_ACCEPTANCE = '验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始';
+/**
+ * What a task in acceptance waits for (BUG-236; `agent done` and `run step done`). Only the task's completion does:
+ * the built-in run is DEV → TEST → ACCEPTANCE, so testing does not wait for acceptance.
+ */
+export const AFTER_ACCEPTANCE = '验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成';
 
 /**
  * The task status a step done asked for and the one the run engine stored (BUG-236 1-36; field names as
@@ -179,7 +182,7 @@ export function describeFinish(kind: 'done' | 'fail', t: StepTarget, r: FinishRe
   if (d.taskStatus) parts.push(`任务状态: ${d.taskStatus}`);
   if (d.runStatus) parts.push(`运行状态: ${d.runStatus}`);
   if (r.slotFreed) parts.push('本地工作槽已空闲');
-  // fix: BUG-236 (1-36) the run engine put the task in acceptance → say what the next stage waits for
+  // fix: BUG-236 (1-36) the run engine put the task in acceptance → say what its completion waits for
   const hint = kind === 'done' && stepTaskStatus(d).acceptanceRequired ? `\n  已提交验收：${AFTER_ACCEPTANCE}` : '';
   return parts.join('，') + hint;
 }

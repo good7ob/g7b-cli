@@ -298,7 +298,7 @@ describe('good7ob agent done', () => {
   it('a completion the server routed to acceptance says it was submitted for approval', async () => {
     const r = await runCli(registerAgentCommands, ['agent', 'done', '3'], ok({ id: 3, status: 'awaiting_completion_approval', acceptanceRequired: true }));
     expect(r.http.put).toHaveBeenCalledWith('/progress/tasks/3', { status: 'completed' });
-    expect(r.stdout).toBe('✓ 任务 #3 已提交验收，当前为完成待验收；验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始。本地工作槽已空闲');
+    expect(r.stdout).toBe('✓ 任务 #3 已提交验收，当前为完成待验收；验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成。本地工作槽已空闲');
     expect(r.stdout).not.toContain('已更新为');
   });
 
@@ -328,7 +328,7 @@ describe('good7ob agent done', () => {
     heldStep();
     const r = await runCli(registerAgentCommands, ['agent', 'done', '11'], ok({ status: 'succeeded', taskStatus: 'awaiting_completion_approval' }));
     expect(r.stdout).toContain('任务状态: awaiting_completion_approval');
-    expect(r.stdout).toContain('已提交验收：验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始');
+    expect(r.stdout).toContain('已提交验收：验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成');
   });
 
   it('a held run step without acceptance has no approval hint; --json wraps the step report', async () => {

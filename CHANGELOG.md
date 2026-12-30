@@ -6,12 +6,12 @@ Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is 
 ## Unreleased
 
 - `agent done` prints the status the server stored instead of the requested one (BUG-236 C-1; backend #1634): a
-  completion routed to acceptance says 「已提交验收，当前为完成待验收；验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始」,
+  completion routed to acceptance says 「已提交验收，当前为完成待验收；验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成」,
   another actual status is shown as 「当前状态为 x（请求的是 y）」, and a matching status keeps the old line. A held run
   step whose `taskStatus` is `awaiting_completion_approval` gets the same hint on a second line (also `agent end --done`).
   New `--json`: `{ taskId, requestedStatus, status, acceptanceRequired }`, or `{ taskId, stepReport }` for a run step.
 - `run step done` gets the same hint (BUG-236, 1-36): when the response's `taskStatus` is `awaiting_completion_approval`
-  a second line says 「已提交验收：验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始」. `--json` keeps the
+  a second line says 「已提交验收：验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成」. `--json` keeps the
   response as it was (`status` is still the step's) and adds `task: { requestedStatus: "completed", status, acceptanceRequired }`
   with `status` = the task status the run engine stored (`null` when not returned).
 
