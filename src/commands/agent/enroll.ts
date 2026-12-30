@@ -237,28 +237,33 @@ export function onPath(cmd: string, pathEnv = process.env.PATH ?? ''): boolean {
 }
 
 /**
- * Prompt of the default forward command: the generic version of the self-hosted runner prompt (read the task,
- * report steps, one `agent end --done`). A decision that belongs to a person (scope beyond the linked RPs, delivery
- * level, cost, deleting data, release, accept / reject: prd-0104 rp-pm-wf-0058 / 0059) goes to the task owner as a
- * Question and the run stops as blocked (`agent end --blocked`); the AI never answers it itself. `agent end` reports
- * the slot's run step and releases the lease in one command (prd-0192 DD13).
+ * Prompt of the default forward command: the generic version of the self-hosted runner prompt (read the task and
+ * its run step, report progress, one `agent end --done`). The step rules follow the shared hand-off note of the
+ * 1-27 templates (backend #2291 / #2300 `currentStep.note`): only the current step, a branch and a PR only for a step
+ * that writes code, progress through `run log append`, `run step done` / `agent end` once at the end, `git -C`.
+ * A decision that belongs to a person (scope beyond the linked RPs, delivery level, cost, deleting data, release,
+ * accept / reject: prd-0104 rp-pm-wf-0058 / 0059) goes to the task owner as a Question and the run stops as blocked
+ * (`agent end --blocked`); the AI never answers it itself. `agent end` reports the slot's run step and releases the
+ * lease in one command (prd-0192 DD13).
  * Double-quoted in the shell line, so it uses no `"`, `$`, backquote or backslash, and only the {taskId} placeholder.
  * The PR title carries {taskId}, the internal id: the platform links PRs by `g7b #<internal id>`, a taskNo mislinks.
  */
 export const DEFAULT_PROMPT = [
   '你是 good7ob AI 员工（执行设备），执行平台任务 {taskId}，当前目录是配置档的 work 目录。',
-  '先运行 good7ob pm task get {taskId} --json，读任务说明、验收条件和当前运行步骤的要求，然后按要求完成。',
-  '【仓库】以任务或项目开发信息里写的仓库为准，克隆到当前目录下，在新分支上修改，提交 PR，PR 标题以 g7b #{taskId} 开头。',
-  '【进度】每完成一小步用 good7ob run 相关命令上报；PR、文档、测试运行等成果按要求上报。',
+  '先运行 good7ob pm task get {taskId} --json，读任务说明、验收条件和 currentStep（当前运行步骤：指令、期望产出、完成清单、交付物、note 交接规则），然后按要求完成；步骤要求比本提示具体时以步骤要求为准。',
+  '【步骤】有 currentStep 时只做本步骤要求的事，后续步骤由平台在本步骤结束后另行分派，不要提前做。',
+  '【仓库】只有写代码的步骤才建分支、开 PR：以任务或项目开发信息里写的仓库为准，克隆到当前目录下，在新分支上修改，提交 PR，PR 标题以 g7b #{taskId} 开头。不写代码时不建分支、不开 PR。git 命令写成 git -C <仓库目录> …，不要写成 cd <仓库目录> && git …（后者要人工审批）。',
+  "【进度】进度用 good7ob run log append --text '<进度>' 上报；PR、文档、测试运行等成果按步骤要求上报。good7ob run step done 和 good7ob agent end 都会结束本步骤，只在本步骤全部做完后用一次，不要用来报进度。",
   '【不替人决定】只做任务关联的需求（RP）范围内的事。遇到这些情况不要自己决定，也不要先做：要做任务没有关联的需求（扩大范围）；交付等级、范围取舍、费用、删除数据、发布、接受或驳回。',
   "这时用 good7ob question create --type choice --source ai --task {taskId} --title '<要决定什么>' --option a=<方案A> --option b=<方案B> --description '<背景、各方案代价、你的建议和依据>' 向任务负责人提问（不要加 --assignee-employee，不要自己回答），记下问题 ID。",
   "不依赖这个决定的部分照常完成并上报；依赖它的部分不做，运行 good7ob agent end {taskId} --blocked '等待 Question #<问题ID> 答复：<还差什么>' 后结束本次执行，不再继续。纯实现细节自己定，不用提问。",
-  "【结束】全部完成并提交后只运行一次 good7ob agent end {taskId} --done --summary '<交付了什么>'。",
+  "【结束】本步骤（没有 currentStep 时是整个任务）全部完成并提交后只运行一次 good7ob agent end {taskId} --done --summary '<交付了什么>'。",
 ].join('');
 
-const ALLOWED_TOOLS = '"Bash(good7ob *)" "Bash(git *)" "Bash(gh *)" "Bash(npm *)" "Bash(npx *)" Read Edit Write Glob Grep';
+/** Shell commands the AI may run unasked. `mkdir` since 1-27; `node` / `python3` stay out (they run any code). */
+const ALLOWED_TOOLS = '"Bash(good7ob *)" "Bash(git *)" "Bash(gh *)" "Bash(npm *)" "Bash(npx *)" "Bash(mkdir *)" Read Edit Write Glob Grep';
 /** Same whitelist for Gemini CLI: shell prefixes it may run unasked; edits through auto_edit, never yolo (design 8). */
-const GEMINI_ALLOWED_TOOLS = ['good7ob', 'git', 'gh', 'npm', 'npx'].map((c) => `"run_shell_command(${c})"`).join(' ');
+const GEMINI_ALLOWED_TOOLS = ['good7ob', 'git', 'gh', 'npm', 'npx', 'mkdir'].map((c) => `"run_shell_command(${c})"`).join(' ');
 
 /** AI tools `good7ob setup` knows, in detection order (design 7.4). */
 export type AiTool = 'claude' | 'gemini' | 'codex';

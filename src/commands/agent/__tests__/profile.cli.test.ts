@@ -13,7 +13,7 @@ import { AgentStateStore } from '../state';
 import { readListenStatus } from '../listenStatus';
 import { runRound } from '../round';
 import { KEY_INVALID_MESSAGE } from '../runner';
-import { CLAUDE_MISSING, DEFAULT_PROMPT, INVALID_TOKEN, REDEEM_PATH, describeEnroll, enroll } from '../enroll';
+import { CLAUDE_MISSING, DEFAULT_PROMPT, INVALID_TOKEN, REDEEM_PATH, describeEnroll, enroll, forwardCommandFor } from '../enroll';
 import { forwardCommand, validateCommandTemplate } from '../forward';
 import { STORE_ENV } from '../../../services/credentials';
 import { AsyncEntry, fakeFaults, resetFakeKeyring } from '../../../__tests__/fakeKeyring';
@@ -503,7 +503,8 @@ describe('agent enroll: default Claude Code forward command', () => {
     expect(Array.from(command.matchAll(/\{([^{}]*)\}/g)).every((m) => m[1] === 'taskId' || m[1] === 'taskNo')).toBe(true);
     expect(command).toContain(`cd '${path.join(profileRoot('org115-emp41'), 'work')}'`);
     expect(command).toContain(`> '${path.join(profileRoot('org115-emp41'), 'runs', 'task-{taskId}.log')}' 2>&1`);
-    expect(command).toContain('--allowedTools "Bash(good7ob *)" "Bash(git *)" "Bash(gh *)" "Bash(npm *)" "Bash(npx *)" Read Edit Write Glob Grep');
+    expect(command).toContain('--allowedTools "Bash(good7ob *)" "Bash(git *)" "Bash(gh *)" "Bash(npm *)" "Bash(npx *)" "Bash(mkdir *)" Read Edit Write Glob Grep');
+    expect(command).not.toMatch(/Bash\((node|python3) \*\)/);
     for (const part of ['good7ob pm task get {taskId} --json', 'g7b #{taskId}', '只运行一次 good7ob agent end {taskId} --done --summary']) {
       expect(DEFAULT_PROMPT).toContain(part);
     }
@@ -523,6 +524,27 @@ describe('agent enroll: default Claude Code forward command', () => {
     expect(DEFAULT_PROMPT).toMatch(/任务负责人/);
     // the prompt is double-quoted in a shell line
     expect(DEFAULT_PROMPT).not.toMatch(/["$`\\]/);
+  });
+
+  it('the default prompt follows the run step hand-off rules of the 1-27 templates (backend #2291 / #2300)', () => {
+    // reads the step brief pm task get returns (currentStep since backend #2300)
+    expect(DEFAULT_PROMPT).toContain('currentStep');
+    expect(DEFAULT_PROMPT).toContain('不要提前做');
+    // a branch and a PR only for a step that writes code
+    expect(DEFAULT_PROMPT).not.toContain('【仓库】以任务或项目开发信息里写的仓库为准');
+    expect(DEFAULT_PROMPT).toContain('【仓库】只有写代码的步骤才建分支、开 PR：');
+    expect(DEFAULT_PROMPT).toContain('不写代码时不建分支、不开 PR');
+    // progress goes to the run log; step done / agent end end the step, once
+    expect(DEFAULT_PROMPT).toContain("good7ob run log append --text '<进度>'");
+    expect(DEFAULT_PROMPT).not.toContain('每完成一小步用 good7ob run 相关命令上报');
+    expect(DEFAULT_PROMPT).toContain('good7ob run step done 和 good7ob agent end 都会结束本步骤');
+    expect(DEFAULT_PROMPT).toContain('git -C <仓库目录>');
+  });
+
+  it('the Gemini CLI forward command gets the same whitelist, mkdir included', () => {
+    const command = forwardCommandFor('gemini', profileRoot('p'));
+    expect(command).toContain('"run_shell_command(mkdir)"');
+    expect(command).not.toMatch(/run_shell_command\((node|python3)\)/);
   });
 
   it('the default command runs claude in <profile>/work with the real HOME and the same profile, logging to runs/', async () => {
