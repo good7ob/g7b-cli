@@ -6,7 +6,7 @@
 
 import apiClient from '../../services/ApiClient';
 import { doneBody, failBody } from '../run/input';
-import { describeFinish, finishStep, resolveOrg } from '../run/steps';
+import { AFTER_ACCEPTANCE, describeFinish, finishStep, resolveOrg } from '../run/steps';
 import { wentToAcceptance } from '../pm/task';
 import { AgentState, AgentStateStore, BusyState } from './state';
 
@@ -33,13 +33,9 @@ export async function reportSlotStep(store: AgentStateStore, slot: BusyState & {
     : doneBody({ summary: r.summary, pr: r.pr });
   const orgId = await resolveOrg(apiClient, undefined, slot.orgId ?? undefined);
   const res = await finishStep(apiClient, store, orgId, target, kind, body);
-  const line = describeFinish(kind, target, res);
-  // BUG-236 C-1: the run engine put the task in acceptance (backend #1634) → say what the next stage waits for
-  return kind === 'done' && res.data?.taskStatus === AWAITING ? `${line}\n  已提交验收：${AFTER_ACCEPTANCE}` : line;
+  // BUG-236: the acceptance hint is part of describeFinish (shared with run step done)
+  return describeFinish(kind, target, res);
 }
-
-const AWAITING = 'awaiting_completion_approval';
-const AFTER_ACCEPTANCE = '验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始';
 
 /**
  * `agent done` without a run step: the line for the status the server stored, not the requested one

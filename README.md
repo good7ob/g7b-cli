@@ -566,7 +566,7 @@ Automation runs and their steps (prd-0137, idea #188; backend `/api/v1/orgs/{org
 ```bash
 # runner side (AI employee key)
 good7ob run log append (--file out.log | --stdin | --text "…") [--seq N]   # masked locally, ≤ 1 MB segments, seq idempotent
-good7ob run step done --summary "…" [--result completed|partial] [--pr <https url>]... [--tokens N|json] [--artifact TEST_RUN:7]... [--from-git origin/dev]
+good7ob run step done --summary "…" [--result completed|partial] [--pr <https url>]... [--tokens N|json] [--artifact TEST_RUN:7]... [--from-git origin/dev]   # task routed to acceptance → 已提交验收 hint; --json adds task {requestedStatus, status, acceptanceRequired}
 good7ob run step fail --reason "…" [--retryable] [--code TEST_FAILED|REVIEW_FAILED|AGENT_ERROR|BLOCKED|OTHER] [--message …]
 good7ob run tool-calls append --file calls.jsonl        # {tool, startedAt, durationMs, ok, note} per line
 good7ob run files report --from-git origin/dev [--pr <https url>]   # git diff --numstat base...HEAD: paths + counts, never contents
