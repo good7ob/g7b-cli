@@ -120,7 +120,7 @@ describe('run step done / fail', () => {
     expect(r.exitCode).toBeUndefined();
     expect(posts(r)).toEqual([[`${STEP}/done`, { summary: '实现并提交 PR', prUrls: ['https://github.com/o/r/pull/42'], artifacts: [{ type: 'TEST_RUN', id: 7 }], tokens: { input: 1200, output: 300 } }]]);
     // BUG-236 (1-36): the task went to acceptance → same hint as agent done
-    expect(r.stdout).toBe('✓ 运行 #3 步骤 #45 已回报完成（succeeded），下一步: TEST #46，任务状态: awaiting_completion_approval，运行状态: running，本地工作槽已空闲\n  已提交验收：验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始');
+    expect(r.stdout).toBe('✓ 运行 #3 步骤 #45 已回报完成（succeeded），下一步: TEST #46，任务状态: awaiting_completion_approval，运行状态: running，本地工作槽已空闲\n  已提交验收：验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成');
     expect(store().read()).toEqual({ status: 'idle' });
   });
 
