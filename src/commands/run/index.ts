@@ -21,7 +21,7 @@ import {
   failBody, httpsLink, operationBody, parseFilesJson, prLinks, versionOf, parseSeq, parseToolCallsJsonl, resolveTarget, runBase, stepBase, stepLost,
 } from './input';
 import { pickStep, renderEvent, renderRunDetail, renderRunList, renderSegments } from './render';
-import { Git, LogUploadError, appendLog, describeFinish, finishStep, gitDiffSummary, realGit, resolveOrg } from './steps';
+import { Git, LogUploadError, appendLog, describeFinish, finishStep, gitDiffSummary, realGit, resolveOrg, stepTaskStatus } from './steps';
 
 /** Indirections so tests drive stdin, files, git and the --follow loop without real I/O or time. */
 export const io = {
@@ -252,7 +252,8 @@ export function registerRunCommands(program: Command) {
       warnFilesCap(files.files);
       const { t, orgId, store } = await target(o);
       const r = await finishStep(apiClient, store, orgId, t, 'done', body);
-      emit(o.json, r.data, () => describeFinish('done', t, r));
+      // BUG-236 (1-36): --json keeps the response (status = the step's) and adds the task's requested / actual status
+      emit(o.json, { ...r.data, task: stepTaskStatus(r.data) }, () => describeFinish('done', t, r));
     })
   );
 

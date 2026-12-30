@@ -119,8 +119,28 @@ describe('run step done / fail', () => {
     const r = await runCli(cli, ['run', 'step', 'done', '--summary', '实现并提交 PR', '--pr', 'https://github.com/o/r/pull/42', '--tokens', '{"input":1200,"output":300}', '--artifact', 'TEST_RUN:7'], ok({ stepId: 45, status: 'succeeded', nextStep: { stepId: 46, nodeCode: 'TEST' }, taskStatus: 'awaiting_completion_approval', runStatus: 'running' }));
     expect(r.exitCode).toBeUndefined();
     expect(posts(r)).toEqual([[`${STEP}/done`, { summary: '实现并提交 PR', prUrls: ['https://github.com/o/r/pull/42'], artifacts: [{ type: 'TEST_RUN', id: 7 }], tokens: { input: 1200, output: 300 } }]]);
-    expect(r.stdout).toBe('✓ 运行 #3 步骤 #45 已回报完成（succeeded），下一步: TEST #46，任务状态: awaiting_completion_approval，运行状态: running，本地工作槽已空闲');
+    // BUG-236 (1-36): the task went to acceptance → same hint as agent done
+    expect(r.stdout).toBe('✓ 运行 #3 步骤 #45 已回报完成（succeeded），下一步: TEST #46，任务状态: awaiting_completion_approval，运行状态: running，本地工作槽已空闲\n  已提交验收：验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始');
     expect(store().read()).toEqual({ status: 'idle' });
+  });
+
+  it('done without acceptance has no approval hint; --json keeps the response and adds the requested and actual task status (BUG-236)', async () => {
+    const plain = await runCli(cli, ['run', 'step', 'done', '--run', '3', '--step', '45', '--org-id', '58'], ok({ status: 'succeeded', taskStatus: 'in_progress' }));
+    expect(plain.stdout).toBe('✓ 运行 #3 步骤 #45 已回报完成（succeeded），任务状态: in_progress');
+    const json = await runCli(cli, ['run', 'step', 'done', '--run', '3', '--step', '45', '--org-id', '58', '--json'], ok({ stepId: 45, status: 'succeeded', taskStatus: 'awaiting_completion_approval' }));
+    expect(JSON.parse(json.stdout)).toEqual({
+      stepId: 45,
+      status: 'succeeded',
+      taskStatus: 'awaiting_completion_approval',
+      task: { requestedStatus: 'completed', status: 'awaiting_completion_approval', acceptanceRequired: true },
+    });
+    const none = await runCli(cli, ['run', 'step', 'done', '--run', '3', '--step', '45', '--org-id', '58', '--json'], ok({ status: 'succeeded' }));
+    expect(JSON.parse(none.stdout).task).toEqual({ requestedStatus: 'completed', status: null, acceptanceRequired: false });
+  });
+
+  it('fail never gets the approval hint', async () => {
+    const r = await runCli(cli, ['run', 'step', 'fail', '--run', '3', '--step', '45', '--org-id', '58', '--reason', 'x'], ok({ status: 'failed', taskStatus: 'awaiting_completion_approval' }));
+    expect(r.stdout).not.toContain('已提交验收');
   });
 
   it('done --from-git adds the diff summary (paths and counts), branch and commit range', async () => {

@@ -11,6 +11,7 @@ import { extractRecords } from '../../utils/extractRecords';
 import { resolveOrgId } from '../../utils/resolveOrgId';
 import { AgentStateStore, IDLE } from '../agent/state';
 import { withSessionUsage } from './sessionUsage';
+import { wentToAcceptance } from '../pm/task';
 import { FileItem, STEP_LOG_CAP, StepTarget, chunkLog, diffSummary, logChunkBody, maskSecrets, stepBase } from './input';
 
 export interface Api {
@@ -158,6 +159,18 @@ export async function finishStep(
   return { data, slotFreed };
 }
 
+/** What the next stage of a task in acceptance waits for (BUG-236; `agent done` and `run step done`). */
+export const AFTER_ACCEPTANCE = '验收人在「成果验证」或「待我处理」中通过后，后续阶段（如测试）才会开始';
+
+/**
+ * The task status a step done asked for and the one the run engine stored (BUG-236 1-36; field names as
+ * `agent done --json`). A completion may be routed to acceptance (backend #1634).
+ */
+export function stepTaskStatus(data: any): { requestedStatus: string; status: string | null; acceptanceRequired: boolean } {
+  const status = data?.taskStatus ?? null;
+  return { requestedStatus: 'completed', status, acceptanceRequired: wentToAcceptance({ status }, 'completed') };
+}
+
 export function describeFinish(kind: 'done' | 'fail', t: StepTarget, r: FinishResult): string {
   const d = r.data ?? {};
   const parts = [`✓ 运行 #${t.runId} 步骤 #${t.stepId} 已回报${kind === 'done' ? '完成' : '失败'}（${d.status ?? '-'}）`];
@@ -166,7 +179,9 @@ export function describeFinish(kind: 'done' | 'fail', t: StepTarget, r: FinishRe
   if (d.taskStatus) parts.push(`任务状态: ${d.taskStatus}`);
   if (d.runStatus) parts.push(`运行状态: ${d.runStatus}`);
   if (r.slotFreed) parts.push('本地工作槽已空闲');
-  return parts.join('，');
+  // fix: BUG-236 (1-36) the run engine put the task in acceptance → say what the next stage waits for
+  const hint = kind === 'done' && stepTaskStatus(d).acceptanceRequired ? `\n  已提交验收：${AFTER_ACCEPTANCE}` : '';
+  return parts.join('，') + hint;
 }
 
 // ── git ──
