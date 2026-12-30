@@ -165,9 +165,13 @@ export async function finishStep(
  */
 export const AFTER_ACCEPTANCE = '验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成';
 
+/** The extra line of a report whose task went to acceptance (step reports and `agent end --done`). */
+export const ACCEPTANCE_HINT = `已提交验收：${AFTER_ACCEPTANCE}`;
+
 /**
- * The task status a step done asked for and the one the run engine stored (BUG-236 1-36; field names as
- * `agent done --json`). A completion may be routed to acceptance (backend #1634).
+ * The task status a step done (or `agent end --done`) asked for and the one the server stored, read from the
+ * response's `taskStatus` (BUG-236 1-36; field names as `agent done --json`). A completion may be routed to
+ * acceptance (backend #1634).
  */
 export function stepTaskStatus(data: any): { requestedStatus: string; status: string | null; acceptanceRequired: boolean } {
   const status = data?.taskStatus ?? null;
@@ -183,7 +187,7 @@ export function describeFinish(kind: 'done' | 'fail', t: StepTarget, r: FinishRe
   if (d.runStatus) parts.push(`运行状态: ${d.runStatus}`);
   if (r.slotFreed) parts.push('本地工作槽已空闲');
   // fix: BUG-236 (1-36) the run engine put the task in acceptance → say what its completion waits for
-  const hint = kind === 'done' && stepTaskStatus(d).acceptanceRequired ? `\n  已提交验收：${AFTER_ACCEPTANCE}` : '';
+  const hint = kind === 'done' && stepTaskStatus(d).acceptanceRequired ? `\n  ${ACCEPTANCE_HINT}` : '';
   return parts.join('，') + hint;
 }
 
