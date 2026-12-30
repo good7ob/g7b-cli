@@ -227,6 +227,33 @@ describe('g7b #83: agent start --estimate / agent end --done | --blocked', () =>
     expect(r.stdout).toContain('任务状态: 待验收');
   });
 
+  // BUG-236 (1-36): --done without a run step says it was submitted for acceptance, as agent done does
+  const HINT = '已提交验收：验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成';
+
+  it('end --done that the server put in acceptance adds the approval hint after the task status', async () => {
+    const r = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID, '--done'], ok({ ...ended, taskStatus: 'awaiting_completion_approval' }));
+    expect(r.stdout).toContain(`  任务状态: 待验收\n  ${HINT}`);
+  });
+
+  it('no approval hint for another status, no status, --blocked, or an end without --done', async () => {
+    const other = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID, '--done'], ok({ ...ended, taskStatus: 'in_progress' }));
+    expect(other.stdout).toContain('任务状态: in_progress');
+    const none = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID, '--done'], ok(ended));
+    const blocked = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID, '--blocked', 'x'], ok({ ...ended, taskStatus: 'awaiting_completion_approval' }));
+    const plain = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID], ok({ ...ended, taskStatus: 'awaiting_completion_approval' }));
+    for (const r of [other, none, blocked, plain]) expect(r.stdout).not.toContain('已提交验收');
+  });
+
+  it('end --done --json adds the requested and the actual status (as agent done --json); other ends stay raw', async () => {
+    const res = { ...ended, taskStatus: 'awaiting_completion_approval' };
+    const j = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID, '--done', '--json'], ok(res));
+    expect(JSON.parse(j.stdout)).toEqual({ ...res, requestedStatus: 'completed', status: 'awaiting_completion_approval', acceptanceRequired: true });
+    const none = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID, '--done', '--json'], ok(ended));
+    expect(JSON.parse(none.stdout)).toEqual({ ...ended, requestedStatus: 'completed', status: null, acceptanceRequired: false });
+    const plain = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID, '--json'], ok(res));
+    expect(JSON.parse(plain.stdout)).toEqual(res);
+  });
+
   it('end --blocked <reason> sends outcome blocked with the reason as summary', async () => {
     const r = await runCli(registerAgentCommands, ['agent', 'end', '2857', '--session', SID, '--blocked', '缺测试账号'], ok({ ...ended, taskStatus: 'blocked' }));
     expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/2857/agent-exec/end', { sessionId: SID, outcome: 'blocked', summary: '缺测试账号', ...skill('2857') });

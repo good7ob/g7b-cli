@@ -14,6 +14,11 @@ Releases are built by `.github/workflows/release.yml` when a `v<semver>` tag is 
   a second line says 「已提交验收：验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成」. `--json` keeps the
   response as it was (`status` is still the step's) and adds `task: { requestedStatus: "completed", status, acceptanceRequired }`
   with `status` = the task status the run engine stored (`null` when not returned).
+- `agent end --done` without a run step gets it too (BUG-236, 1-36; help page html #19): when the end response's
+  `taskStatus` is `awaiting_completion_approval`, 「已提交验收：验收人在「成果验证」或「推进 › 等我的」中通过后，任务才算完成」
+  follows the 「任务状态: 待验收」 line; other statuses print as before. `--json` adds
+  `requestedStatus: "completed", status, acceptanceRequired` to the response (`status` = its `taskStatus`, `null` when
+  not returned). `--blocked` and an end without a result are unchanged.
 
 ## 0.5.2
 

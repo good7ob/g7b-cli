@@ -65,6 +65,7 @@ import { registerHookCommands } from './hook';
 import { registerHooksCommands } from './hooks';
 import { describeDone, reportSlotStep, slotHoldsStep } from './slotStep';
 import { wentToAcceptance } from '../pm/task';
+import { ACCEPTANCE_HINT, stepTaskStatus } from '../run/steps';
 import { createChildTracker, createLeaseRenewer } from './leaseRenew';
 import { SessionStateStore } from './hook/sessionState';
 import { installedSkillVersion } from './hook/versionCheck';
@@ -704,8 +705,10 @@ export function registerAgentCommands(program: Command) {
           /* the server side is done; a stale slot is cleared by agent reset */
         }
       }
-      if (opts.json) console.log(JSON.stringify(stepLine ? { ...r, stepReport: stepLine } : r, null, 2));
-      else console.log(withSignal(describeEnd(r), r));
+      // fix: BUG-236 (1-36) --done without a run step: requested vs stored status, as agent done (the step line has its own)
+      const done = outcome?.outcome === 'done' && !stepLine ? stepTaskStatus(r) : undefined;
+      if (opts.json) console.log(JSON.stringify(stepLine ? { ...r, stepReport: stepLine } : { ...r, ...done }, null, 2));
+      else console.log(withSignal(describeEnd(r) + (done?.acceptanceRequired ? `\n  ${ACCEPTANCE_HINT}` : ''), r));
     });
 
   agent
