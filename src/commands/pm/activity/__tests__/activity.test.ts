@@ -96,10 +96,10 @@ describe('pm activity post', () => {
     expect(r.exitCode).toBeUndefined();
   });
 
-  it('POSTs REPORT_UPLOADED with metadata.url', async () => {
+  it('POSTs REPORT_UPLOADED with a top-level url (the backend stores it as metadata.url)', async () => {
     const r = await activity(['post', '--task', '7', '--summary', '报告', '--type', 'report_uploaded', '--url', 'https://x.test/r.pdf']);
     expect(r.http.post).toHaveBeenCalledWith('/progress/tasks/7/activities', {
-      type: 'REPORT_UPLOADED', summary: '报告', metadata: { url: 'https://x.test/r.pdf' },
+      type: 'REPORT_UPLOADED', summary: '报告', url: 'https://x.test/r.pdf',
     });
   });
 
@@ -121,5 +121,37 @@ describe('pm activity post', () => {
     const r = await activity(['post', '--task', '7', '--summary', 's'], bizError(2000, 'no'));
     expect(r.exitCode).toBe(1);
     expect(r.stderr).toContain('无权限');
+  });
+});
+
+describe('pm activity delete', () => {
+  it('DELETEs /progress/tasks/{task}/activities/{id} and confirms', async () => {
+    const r = await activity(['delete', '13492', '--task', '7'], ok({ ...ITEM, id: 13492, type: 'NOTE', summary: 'x' }));
+    expect(r.http.delete).toHaveBeenCalledWith('/progress/tasks/7/activities/13492', undefined);
+    expect(r.stdout).toContain('✓ 动态已删除: #13492 NOTE 任务 #7');
+    expect(r.exitCode).toBeUndefined();
+  });
+
+  it('prints the removed activity with --json', async () => {
+    const r = await activity(['delete', '101', '--task', '7', '--json'], ok(ITEM));
+    expect(JSON.parse(r.stdout)).toEqual(ITEM);
+  });
+
+  it.each([
+    ['missing id', ['delete', '--task', '7'], '动态号'],
+    ['non-numeric id', ['delete', 'x', '--task', '7'], '动态号'],
+    ['missing --task', ['delete', '101'], '--task'],
+    ['non-numeric --task', ['delete', '101', '--task', 'x'], '--task'],
+  ])('rejects %s before calling the API', (_n, args, needle) => expectRejected(args, needle));
+
+  it.each([
+    [1002, '不存在'],
+    [1001, '不合法'],
+    [2000, '无权限'],
+  ])('maps business error %i', async (code, text) => {
+    const r = await activity(['delete', '101', '--task', '7'], bizError(code, 'server says no'));
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain(text);
+    expect(r.stderr).toContain('server says no');
   });
 });

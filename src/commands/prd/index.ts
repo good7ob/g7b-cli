@@ -1,9 +1,11 @@
 import { Command } from 'commander';
 import apiClient from '../../services/ApiClient';
-import { checkMaxLength, emit, fail, parseId } from '../../utils/cliHelpers';
+import { checkMaxLength, emit, fail, fmtDateTime, parseId } from '../../utils/cliHelpers';
 import { extractRecords } from '../../utils/extractRecords';
+import { currentProjectId } from '../../utils/resolveProjectId';
 import { registerImportStructureCommand, registerSyncStructureCommand } from './importStructure';
 import { registerImportFileCommand } from './importFile';
+import { registerLibraryCommands } from './library';
 
 /**
  * PRD approval (g7b #1061-D, good7ob/backend#282). `<document-id>` is a forge_prd_documents.id,
@@ -57,7 +59,7 @@ export function registerPrdCommands(program: Command) {
         if (options.csv) {
           console.log('ID,Title,Status,CreatedAt,UpdatedAt');
           records.forEach((s: any) => {
-            console.log(`${s.id},"${(s.title || '').replace(/"/g, '""')}",${s.status || ''},${s.createdAt || ''},${s.updatedAt || ''}`);
+            console.log(`${s.id},"${(s.title || '').replace(/"/g, '""')}",${s.status || ''},${fmtDateTime(s.createdAt, '')},${fmtDateTime(s.updatedAt, '')}`);
           });
           return;
         }
@@ -76,8 +78,8 @@ export function registerPrdCommands(program: Command) {
             String(s.id).padEnd(10) +
             (s.title || '-').substring(0, 33).padEnd(35) +
             (s.status || '-').padEnd(12) +
-            (s.createdAt || '-').padEnd(22) +
-            (s.updatedAt || '-')
+            fmtDateTime(s.createdAt, '-').padEnd(22) +
+            fmtDateTime(s.updatedAt, '-')
           );
         });
         console.log('─'.repeat(85));
@@ -108,8 +110,8 @@ export function registerPrdCommands(program: Command) {
         console.log(`状态:     ${session.status || '-'}`);
         console.log(`项目 ID:  ${session.projectId || '-'}`);
         console.log(`语言:     ${session.language || '-'}`);
-        console.log(`创建时间: ${session.createdAt || '-'}`);
-        console.log(`更新时间: ${session.updatedAt || '-'}`);
+        console.log(`创建时间: ${fmtDateTime(session.createdAt, '-')}`);
+        console.log(`更新时间: ${fmtDateTime(session.updatedAt, '-')}`);
         console.log('─'.repeat(55));
       } catch (error) {
         console.error('✗ 获取会话详情失败:', error instanceof Error ? error.message : String(error));
@@ -198,7 +200,7 @@ export function registerPrdCommands(program: Command) {
         console.log(`状态:     ${doc.status || '-'}`);
         console.log(`会话 ID:  ${doc.chatId || doc.sessionId || '-'}`);
         console.log(`语言:     ${doc.language || '-'}`);
-        console.log(`创建时间: ${doc.createdAt || '-'}`);
+        console.log(`创建时间: ${fmtDateTime(doc.createdAt, '-')}`);
         if (doc.content) {
           console.log('\n内容摘要:');
           console.log(String(doc.content).substring(0, 300) + (doc.content.length > 300 ? '...' : ''));
@@ -235,7 +237,7 @@ export function registerPrdCommands(program: Command) {
             String(v.id).padEnd(10) +
             (v.version || '-').padEnd(10) +
             (v.title || '-').substring(0, 28).padEnd(30) +
-            (v.createdAt || '-')
+            fmtDateTime(v.createdAt, '-')
           );
         });
         console.log('─'.repeat(70));
@@ -363,7 +365,7 @@ export function registerPrdCommands(program: Command) {
   prdCommand
     .command('breakdown-import <prd-id>')
     .description('Batch import tasks from PRD breakdown into a project')
-    .requiredOption('--project-id <id>', 'Target project ID')
+    .option('--project-id <id>', 'Target project ID (default: current project)')
     .option('--project-name <name>', 'Project name (if creating new project)')
     .option('--project-desc <desc>', 'Project description')
     .option('--lang <language>', 'Language for task generation', 'zh')
@@ -373,6 +375,7 @@ export function registerPrdCommands(program: Command) {
     .option('--json', 'Output result as JSON')
     .action(async (prdId, options) => {
       try {
+        const projectId = currentProjectId(options.projectId);
         // Step 1: generate breakdown
         console.log(`ℹ 正在拆解 PRD ${prdId}...`);
         const breakdown = await apiClient.post(`/forge/prd/${prdId}/breakdown`, {
@@ -401,7 +404,7 @@ export function registerPrdCommands(program: Command) {
 
         // Step 2: confirm and batch create
         const confirmBody: any = {
-          projectId: parseInt(options.projectId),
+          projectId,
           tasks,
         };
         if (options.projectName) confirmBody.projectName = options.projectName;
@@ -415,7 +418,7 @@ export function registerPrdCommands(program: Command) {
         }
 
         const created = result?.createdCount ?? result?.tasks?.length ?? tasks.length;
-        console.log(`✓ 已批量导入 ${created} 个任务到项目 ${options.projectId}`);
+        console.log(`✓ 已批量导入 ${created} 个任务到项目 ${projectId}`);
         if (result?.projectId) console.log(`  项目 ID: ${result.projectId}`);
         if (result?.failed?.length) {
           console.log(`⚠ 失败 ${result.failed.length} 个`);
@@ -548,6 +551,7 @@ export function registerPrdCommands(program: Command) {
 
   registerImportStructureCommand(prdCommand);
   registerImportFileCommand(prdCommand);
+  registerLibraryCommands(prdCommand);
 
   return prdCommand;
 }

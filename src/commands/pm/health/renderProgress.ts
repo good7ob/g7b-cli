@@ -121,12 +121,12 @@ export function renderBurnup(b: Burnup): string {
     `口径 ${basisLabel(b.weightBasis)}    基线范围 ${fmtNum(b.baselineScope)}`,
   ];
   if (!points.length) {
-    return [...head, '该区间没有快照数据（每日快照 23:50 UTC 生成；可用 `pm health snapshots rebuild` 补齐历史）。'].join('\n');
+    return [...head, '该区间没有快照数据（每日快照 23:50 JST 生成；可用 `pm health snapshots rebuild` 补齐历史）。'].join('\n');
   }
   const ceiling = Math.max(0, ...points.flatMap((p) => [p.scope ?? 0, p.completed ?? 0]));
   const sampled = downsample(points);
   const rows = [['日期', '范围', '已完成', '剩余', '完成度']].concat(
-    points.map((p) => [dash(p.date), fmtNum(p.scope), fmtNum(p.completed), fmtNum(p.remaining), progressBar(p.completed, p.scope)])
+    points.map((p) => [fmtDate(p.date), fmtNum(p.scope), fmtNum(p.completed), fmtNum(p.remaining), progressBar(p.completed, p.scope)])
   );
   return [
     ...head,

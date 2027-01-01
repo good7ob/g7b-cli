@@ -18,8 +18,22 @@
 
 import { Command } from 'commander';
 import apiClient from '../../../services/ApiClient';
-import { dash } from '../../../utils/cliHelpers';
+import { csvCell, dash, fmtDateTime } from '../../../utils/cliHelpers';
 import { extractRecords } from '../../../utils/extractRecords';
+import { resolveOrgId } from '../../../utils/resolveOrgId';
+import configService from '../../../services/ConfigService';
+
+const ORG_OPTION = '--org-id <id>';
+const ORG_OPTION_DESC = '组织 ID（必填；也可用 GOOD7OB_ORG_ID 或 config set org-id）';
+
+/**
+ * The org an app command lists in: its own --org-id, else the org the `infra` preAction resolved
+ * (`infra --org-id`, GOOD7OB_ORG_ID, `config set org-id`). Reading only the subcommand's option
+ * made `infra --org-id 58 app list` fall back to the env var / config for the request body.
+ */
+function appOrgId(options: { orgId?: string }): number {
+  return resolveOrgId(options.orgId ?? apiClient.getInfraOrgId(), configService.get('orgId'));
+}
 
 /** Page size used when walking the full application list. */
 const FETCH_ALL_PAGE_SIZE = 200;
@@ -234,9 +248,12 @@ export function registerAppCommands(infraCommand: Command) {
     .option('--limit <num>', 'Items per page (default: 20)')
     .option('--json', 'JSON format output')
     .option('--csv', 'CSV format output')
+    .option(ORG_OPTION, ORG_OPTION_DESC)
     .action(async (options) => {
       try {
         const params: any = {
+          // g7b#1408: the backend lists one org's applications only
+          orgId: appOrgId(options),
           pageNo: parseInt(options.page) || 1,
           pageSize: parseInt(options.limit) || 20,
         };
@@ -258,7 +275,7 @@ export function registerAppCommands(infraCommand: Command) {
         } else if (options.csv) {
           console.log('ID,Name,Environment,Status,Owner,Created');
           result.records.forEach((app: any) => {
-            console.log(`${app.id},${app.name},${app.environment},${app.status},${app.ownerId},${app.createdAt}`);
+            console.log(`${app.id},${app.name},${app.environment},${app.status},${app.ownerId},${fmtDateTime(app.createdAt)}`);
           });
         } else {
           console.log(`Applications (${result.total}):`);
@@ -372,6 +389,7 @@ export function registerAppCommands(infraCommand: Command) {
     .option('-t, --tags <tags>', 'Filter by tags for export')
     .option('--include-resources', 'Include associated resources')
     .option('--include-costs', 'Include cost data')
+    .option(ORG_OPTION, ORG_OPTION_DESC)
     .action(async (options) => {
       try {
         const fs = require('fs');
@@ -381,7 +399,8 @@ export function registerAppCommands(infraCommand: Command) {
         const filePath = options.file || `apps.${format}`;
 
         // Build query parameters
-        const filters: any = {};
+        // g7b#1408: the backend lists one org's applications only
+        const filters: any = { orgId: appOrgId(options) };
 
         if (options.environment) filters.environment = options.environment;
         if (options.ownerId) filters.ownerId = options.ownerId;
@@ -407,12 +426,13 @@ export function registerAppCommands(infraCommand: Command) {
           applications.forEach((app: any) => {
             const row = [
               app.id,
-              `"${app.name}"`,
+              // fix: #109 https://github.com/good7ob/g7b-cli/issues/109
+              csvCell(app.name),
               app.environment,
               app.status,
               app.ownerId,
-              app.createdAt,
-              `"${(app.description || '').replace(/"/g, '""')}"`,
+              fmtDateTime(app.createdAt, ''),
+              csvCell(app.description),
             ].join(',');
             content += row + '\n';
           });
@@ -511,10 +531,11 @@ export function registerAppCommands(infraCommand: Command) {
           process.exit(1);
         }
 
-        const resourceIds = options.resourceIds
+        // Resource ids are snowflakes: keep them as digit strings (parseInt would round ids above 2^53).
+        const resourceIds: string[] = options.resourceIds
           .split(',')
-          .map((id: string) => parseInt(id.trim()))
-          .filter((id: number) => !isNaN(id));
+          .map((id: string) => id.trim())
+          .filter((id: string) => /^\d+$/.test(id));
 
         if (resourceIds.length === 0) {
           console.error('错误: 无效的资源ID');
@@ -537,7 +558,9 @@ export function registerAppCommands(infraCommand: Command) {
           replace: options.replace || false,
         };
 
-        await apiClient.post(`/api/infra/applications/${appId}/resources`, resourceIds);
+        // Bug 2119700413758672898: send the object so relationType / replace reach the backend (backend#1222);
+        // posting the bare id array made every binding "primary" and ignored --replace.
+        await apiClient.post(`/api/infra/applications/${appId}/resources`, payload);
         console.log(`✓ 成功绑定 ${resourceIds.length} 个资源`);
         console.log(`  关联类型: ${relationType}`);
       } catch (error) {
@@ -647,8 +670,10 @@ export function registerAppCommands(infraCommand: Command) {
     .option('--fix', 'Auto fix issues')
     .option('--json', 'JSON format output')
     .option('--report <file>', 'Generate report file')
+    .option(ORG_OPTION, ORG_OPTION_DESC)
     .action(async (options) => {
       try {
+        const orgId = appOrgId(options);
         console.log('执行应用清单健康检查...');
         console.log('─'.repeat(50));
 
@@ -659,7 +684,7 @@ export function registerAppCommands(infraCommand: Command) {
           // fix: #1 https://github.com/remo-studio/solution-juren/issues/1
           // an empty body only returned the first default-sized page, so the health check
           // silently audited 20 applications and reported the result as a full inventory scan
-          const allApps = await fetchAllApplications();
+          const allApps = await fetchAllApplications({ orgId });
 
           // Check unassociated
           if (options.checkUnassociated) {
@@ -719,7 +744,7 @@ export function registerAppCommands(infraCommand: Command) {
                   lastUpdated: app.updatedAt,
                   severity: 'warning',
                 });
-                console.log(`  ⚠ ${app.name} 最后更新: ${app.updatedAt}`);
+                console.log(`  ⚠ ${app.name} 最后更新: ${fmtDateTime(app.updatedAt)}`);
               }
             });
           }

@@ -2,6 +2,15 @@
 
 Official command-line interface for the good7ob platform.
 
+## Install
+
+```bash
+npm i -g https://github.com/good7ob/g7b-cli/releases/latest/download/good7ob-cli.tgz
+good7ob --version
+```
+
+Installs the latest GitHub release (a prebuilt tarball; nothing is built on your machine; Node.js `>= 16`). It is not published to npm. A pinned version: `https://github.com/good7ob/g7b-cli/releases/download/v0.3.0/good7ob-cli.tgz`; upgrading is the same command again. Release history: [CHANGELOG.md](CHANGELOG.md). To work on the CLI itself, see [Local development](#local-development).
+
 This repository currently contains the active TypeScript CLI implementation at the repository root (`src/` → `dist/`).
 
 ## Features
@@ -42,20 +51,32 @@ The CLI stores local configuration in:
 
 Default values:
 
-- `apiUrl`: `https://api.good7ob.net`
+- API address: fixed to `https://api.good7ob.com` (production). It cannot be configured, and `apiUrl` in the file is ignored.
 - `apiKey`: empty
+
+### Dev / test installs
+
+A release install always talks to production. To reach another environment, clone the repository a second time and mark
+that clone as a dev install by creating `dev-env.json` next to `package.json` (it is git-ignored and not published):
+
+```bash
+echo '{"name":"dev","apiUrl":"https://api-dev.good7ob.net"}' > dev-env.json
+npm install && npm run build
+```
+
+The dev clone talks to that address and keeps its own config and local state in `~/.good7ob-dev` (production uses
+`~/.good7ob`), so the two never share a key, an org, a project or a work slot and can be used side by side on one machine.
+A dev clone prints `[good7ob] 使用 dev 环境：<地址>` on stderr for every command. Give it its own command name, e.g.
+`alias good7ob-dev='node /path/to/dev-clone/dist/index.js'`.
 
 ### Common config commands
 
 ```bash
-# Set API base URL
-good7ob config set api-url https://api.good7ob.net
-
 # Set API key
 good7ob config set api-key g7b_sk_your_api_key_here
 
 # Read one value
-good7ob config get api-url
+good7ob config get api-key
 
 # List current config (API key is masked)
 good7ob config list
@@ -68,6 +89,57 @@ good7ob config reset
 ```
 
 > Note: the supported config keys are `api-url`, `api-key`, `user-id`, and `theme`.
+
+## Version and forced upgrade
+
+The version lives in `package.json` only. `good7ob --version` prints it and every request reports it as
+`User-Agent: good7ob-cli/<version>`; bump it with each release.
+
+The backend can require a minimum version (admin console, system config key `cli.min_version`, e.g. `0.3.0`; empty =
+no minimum). A CLI below it gets HTTP 426 on every request, prints both versions with the upgrade steps and exits
+with code 1 without running the command:
+
+```text
+✗ good7ob CLI 版本过低：当前 0.3.0，服务端要求最低 0.4.0。命令没有执行。
+  升级：cd "/path/to/g7b-cli" && git pull --ff-only && npm install && npm run build
+```
+
+### Soft reminder for a newer version
+
+The backend can also say what the latest release is: normal responses then carry `X-Latest-CLI-Version: <x.y.z>`
+(no `v`). When this CLI is behind, the command runs as usual and, after it finishes, one line goes to **stderr**
+(stdout, `--json` output and the exit code are untouched):
+
+```text
+提示：good7ob CLI 有新版本 0.4.0（当前 0.3.0），升级：cd "/path/to/g7b-cli" && git pull && npm install && npm run build
+```
+
+At most one line per run, for the highest version seen. Nothing is printed when the header is missing or malformed, the
+versions are equal, this CLI is newer, or the version is a pre-release (`0.4.0-rc.1` is never advertised; a pre-release
+CLI counts as older than its own release). `--version` and `--help` make no request, so they never remind. A non-git install is
+pointed at the reinstall command instead of `good7ob update`.
+
+### `good7ob update`
+
+Upgrades a **git-clone install** in place by running the same steps the forced-upgrade notice prints
+(`git pull --ff-only && npm install && npm run build` in the install directory) and prints the version before and after.
+It makes no backend request.
+
+- Refuses, without touching anything, when tracked files have uncommitted changes (untracked and git-ignored files such as
+  `dev-env.json` do not count and are left alone), when the branch has no upstream, or when the remote cannot be fetched.
+- Already up to date (nothing new upstream): says so and exits 0.
+- If a step fails it says which step it stopped at, what state the directory is in (code updated or not, `node_modules` /
+  `dist` possibly stale) and the commands to continue or to go back; a diverged branch stops at `git pull --ff-only`
+  with the checkout unchanged.
+- A non-git install (npm global install of the release tarball) is not touched; it prints the reinstall command
+  (`npm i -g https://github.com/good7ob/g7b-cli/releases/latest/download/good7ob-cli.tgz`) and exits 1.
+
+## Time fields
+
+The CLI sends `X-Time-Format: epoch-ms` on every request.
+
+- Text output shows date-times as Asia/Tokyo (JST) wall time, `yyyy-MM-dd HH:mm:ss`, whatever the local time zone.
+- `--json` passes the backend values through unchanged: date-time fields (`createdAt`, `updatedAt`, `completedAt`, `deadline`, ...) are **epoch milliseconds (a UTC instant)**, not JST strings. Convert with `new Date(ms)`, or add 9 hours for JST wall time. Date-only fields (`LocalDate`, e.g. `startDate` on some endpoints) stay `yyyy-MM-dd` strings.
 
 ## Command groups
 
@@ -110,6 +182,7 @@ good7ob pm health --help
 good7ob pm activity --project 1 --since 0 --limit 100     # activity feed, cursor mode (footer gives nextSinceId)
 good7ob pm activity --task 7                              # page mode
 good7ob pm activity post --task 7 --summary "done, please review"
+good7ob pm activity delete 13492 --task 7     # remove a manual note you posted
 ```
 
 Project management commands for projects, tasks, workflows, reports, tags, product health and the task / project activity feed.
@@ -202,6 +275,26 @@ good7ob approval reject 31 --comment "scope unclear"   # --comment is required
 
 Decide, inspect or cancel approval requests. There is no create command: features open requests themselves (e.g. `release request-approval`, `prd request-approval`).
 
+### `automation`
+
+```bash
+good7ob automation list --status enabled
+good7ob automation create --name "夜间开发" --project 7 --trigger periodic --every weekly --weekday mon,wed --at 22:00 --tags auto --max-tasks 2
+good7ob automation preview --cron "0 22 * * 1-5"      # next fire times, nothing saved
+good7ob automation templates                         # built-in + published org workflows, runnable or not
+good7ob automation update 12 --workflow nightly-dev --workflow-version latest   # use a published workflow (key or wf:<id>)
+good7ob automation enable 12                          # enable = authorise (owner/admin)
+good7ob automation run 12 --wait                      # manual run -> run id (= execution plan id)
+good7ob automation pause 12 --reason "maintenance"
+good7ob automation settings set --require-enable-approval
+# window-loop (prd-0187): one long run per window; the window, --stop-accepting and --hard-deadline are required
+good7ob automation create --name "夜间长跑" --project 7 --trigger window-loop --window 22:00-06:00 --stop-accepting 05:30 --hard-deadline 06:00 --max-tasks-per-run 200 --spawn-max-per-run 50 --spawn-require-link true
+good7ob automation preview --trigger window-loop --window 22:00-06:00 --stop-accepting 05:30 --hard-deadline 06:00
+good7ob automation draft list --status pending        # task drafts AI employees proposed in a run
+good7ob automation draft approve 5                    # human key only; creates the task (pending_agent)
+```
+Organisation automations (prd-0135, backend #989): definitions with a cron / periodic / task-pool / manual trigger (EVENT is phase 2 and rejected client-side), lifecycle (enable / pause / resume / disable / withdraw-approval), runs, events, the plans view and org settings. `--workflow` picks the workflow template (`BUILTIN_LINEAR_V1`, `wf:<id>` or a published workflow key; idea #187 N-2), `--workflow-version` a version or `latest` (fixed when enabled). Org from `--org-id`/`--org`, `GOOD7OB_ORG_ID`, `config set org-id`, or the key's only org. Exit code 3 = skipped / conflict (2702, 2708-2711). Window-loop (`--trigger window-loop`, prd-0187): `--stop-accepting` / `--hard-deadline` / `--max-concurrency` / `--reserve-minutes`, AI self-build limits `--spawn-max-per-run|depth|priority|require-link`; `draft list|approve|reject` handle the tasks a guard turned into drafts (approve / reject need a human key). See `FEATURES.md`.
+
 ### `trace`
 
 ```bash
@@ -215,26 +308,26 @@ Directed trace links between product objects (idea → PRD → task → test). S
 
 ```bash
 good7ob template search -k login --type TASK --tag Vue --sort popular
-good7ob template get 4                                # published version: content, variables, dependencies
+good7ob template get 4                                # published version: content, variables
 good7ob template create --name "Login flow" --type TASK --tags vue,auth --content-file tasks.json --version 1.0.0
 good7ob template version add 21 --version 1.1.0 --content-file tasks.json --variables-file vars.json --changelog "add estimates"
 good7ob template diff 21 1.0.0 1.1.0
 good7ob template version submit 21 1.1.0              # PRIVATE/ORG publish at once, PUBLIC goes to platform review
-good7ob template dependency set 21 1.1.0 --file deps.json
 good7ob template favorite 4 && good7ob template review add 4 --rating 5 --comment "saved a day"
 good7ob template package create --name "Web starter" --item 4:^1.0.0 --item 9
-good7ob template install 4 --org 3 --with-deps         # my installs: `template installed`, `template uninstall 4`
-good7ob template deps 4 --org 3                        # missing / outdated / unavailable dependencies
+good7ob template install 4 --org 3                     # 指定模版 (specify); list: `template installed`, cancel: `template uninstall 4`
 good7ob template use 4 --org 3 --product 9 --module 55 --var feature=Login --dry-run   # preview, creates nothing
 good7ob template use 4 --org 3 --product 9 --module 55 --var feature=Login             # tasks / module / release / test cases / PRD / workflow
 good7ob template use 8 --org 3 --product 9 --var title=Login --out ./api.md            # document templates: body to a file
-good7ob template package use 5 --org 3 --product 9 --var project_name=Shop --item 4:owner=Zhang
+good7ob template package use 5 --org 3 --product 9 --var project_name=Shop --item 4:owner=Zhang --item-opt 4:module=56
 good7ob template instances --product 9 && good7ob template upgrade 31 --preview        # instances are never modified automatically
+good7ob template setting get --scope project --id 12 --org 3        # effective template + mode per type (org-enforced rows are read-only)
+good7ob template setting set --scope org --id 3 --type TASK --template 5 --mode enforce   # clear: `template setting clear ...`
 good7ob template admin reviews                        # platform admins only (see GOOD7OB_API_KEY below)
 good7ob template admin reject 9 --reason "missing description"
 ```
 
-Template Center: browse the catalog, manage personal / organization templates and their `x.y.z` versions (content and variables are validated locally against the server limits before upload), publish, favorite, review, bundle templates into packages, install and instantiate them (one server transaction; `--dry-run` previews with a local single-pass render, `--out` never overwrites without `--force`; instantiation is not idempotent, so after a timeout check `template instances` before retrying), get upgrade hints, and moderate public submissions. Admin commands need an admin-identity token: the CLI has no separate admin credential, so run them with `GOOD7OB_API_KEY=<admin token>`. See `FEATURES.md`.
+Template Center: browse the catalog, manage personal / organization templates and their `x.y.z` versions (content and variables are validated locally against the server limits before upload), publish, favorite, review, bundle templates into packages, install and instantiate them (one server transaction; `--dry-run` previews with a local single-pass render, `--out` never overwrites without `--force`; instantiation takes an idempotency key (`--idempotency-key`, auto-generated otherwise), so after a timeout retry with the same key and the server returns the first result instead of creating again), get upgrade hints, and moderate public submissions. Admin commands need an admin-identity token: the CLI has no separate admin credential, so run them with `GOOD7OB_API_KEY=<admin token>`. See `FEATURES.md`.
 
 ### `org`
 
@@ -256,6 +349,159 @@ good7ob whoami
 
 Who the configured API key acts as: a user, or an AI employee (id, nickname, org, role, capabilities, product scope). See `FEATURES.md`.
 
+### `habit`
+
+My work habits and personal workflows (prd-0127 FP-7; endpoints `/api/v1/me/work-habits`, `/me/work-workflows`). Acts as the logged-in user only. Starting a workflow run is not a CLI command — runs are started only by an Agent / AI employee via MCP. `--json` prints the raw `data` (`remove` prints `{id, removed:true}`, `reject` prints `{id, rejected:true}`).
+
+```bash
+good7ob habit list [--category PROCESS|CODE|COMMUNICATION|TOOL|OTHER|DECISION] [--level STABLE|LOCAL] [--source MANUAL|AI_EXTRACTED] [--status ENABLED|DISABLED] [--keyword <text>]
+good7ob habit add --title "汇报用中文" --content "回复和完成汇报一律用中文" --category COMMUNICATION [--level STABLE]
+good7ob habit edit <id> [--title ..] [--content ..] [--category ..] [--level ..] [--version <n>]
+good7ob habit enable <id> | disable <id> | remove <id> [--yes]
+good7ob habit export [--out habits.md] [--scope enabled|filtered] [--include-workflows|--workflows]   # Markdown to stdout or file (--out/--file overwrites)
+good7ob habit candidates | confirm <id> [--title ..] | reject <id>
+
+good7ob habit workflow list [--scene daily|task] | show <id> | enable <id> | disable <id> | default <id> | remove <id> [--yes]
+good7ob habit workflow add --name 每日开工 --scene daily --step 看待办 --step 定三件事   # or --from-file steps.json|yaml
+good7ob habit workflow edit <id> [--name ..] [--step ..] [--from-file ..] [--version <n>]
+```
+
+See `FEATURES.md` (habit) for the file format, error codes and rules.
+
+### `decision`
+
+My personal decision records (prd-0127 FP-19; endpoints `/api/v1/me/decisions`, api-0189). Acts as the logged-in user only. `upload` reads the JSONL produced by the decision-miner scripts (click-style `structured` rows and `implicit` rows extracted from free text, which may be mixed in one file; the `source` field decides, missing means `structured`), redacts it locally again (R1~R9), splits it into <=4 MB requests that share one `batchId`, and never uploads the `project` field. `list` / `get` show the implicit decisions' `confidence`. `--json` prints the raw `data` (`upload` prints the summary object).
+
+```bash
+good7ob decision upload <file.jsonl> [--dry-run]       # --dry-run: parse/redact/chunk only, no request
+good7ob decision list [--source structured|implicit|platform_question] [--review unreviewed|confirmed|corrected|excluded] [--domain <d>|none] [--from yyyy-MM-dd|ms] [--to ..] [--max-confidence 0-100] [--page n] [--page-size n]
+good7ob decision get <id>
+good7ob decision update <id> [--rationale <text>] [--domain <d>]   # --domain "" clears it
+good7ob decision confirm <id> | exclude <id> | restore <id>
+good7ob decision delete <id...> | --batch <batchId>    # soft delete, kept 1 year
+good7ob decision purge <id...> | --batch <batchId> --yes   # irreversible; refused without --yes
+```
+
+See `FEATURES.md` (decision) for the field mapping, chunking and error codes.
+
+### `agent`
+
+Lets the machine a local agent (Hermes / Claude Code / Codex) runs on pull good7ob AI tasks. One work slot per machine and profile (`~/.good7ob/agent-state.json`, see [profiles](#profiles-and-enrollment---profile-agent-enroll)): no new claim while a task is busy; past `estimatedHours` (or `agent.expectedMinutes`) it is `timeout`, and past that plus `agent.graceMinutes` it is released back to the queue. A task the agent moved out of `in_progress` (plan submitted, question asked, done) frees the slot without a release.
+
+`agent listen` also registers the machine as a **Runner** of the AI employee behind the key (prd-0136, idea #189): `POST /api/v1/me/runners` on start (idempotent on employee + host id), the runner heartbeat every 30 s (`POST /api/v1/me/heartbeat` with `runnerId / runnerKey`, renews the runner's leases), `GET /progress/agent-tasks?runnerId=` so items the scheduler assigned to this runner come first, and `DELETE /api/v1/me/heartbeat?runnerKey=&runnerId=` on Ctrl-C so unclaimed leases go back to the pool. A human key is refused (`仅 AI 员工 Key 可注册 Runner`) and nothing is registered; a network / 5xx failure is retried, never fatal.
+
+```bash
+# Forward claimed tasks to a Hermes webhook (HMAC-signed) — or use agent.forward.command instead
+good7ob config set agent.forward.url http://127.0.0.1:8644/webhooks/good7ob-task
+good7ob config set agent.forward.secret <secret>
+# good7ob config set agent.forward.command 'claude -p "处理 good7ob 任务 {taskId}"'   # only {taskId}/{taskNo}
+
+good7ob agent listen [--interval 15] [--once] [--slots 2] [--env dev,test] [--agent-kind CLAUDE_CODE] [--host-id <id>] [--model <id>]
+                                                # register runner → heartbeat → poll (assigned first) → claim → forward
+good7ob agent next [--model <id>] [--json]                   # for agents that pull: exit 3 = busy, 4 = queue empty, 5 = only tasks assigned to other runners
+good7ob agent done <taskId> [--status completed] [--summary …] [--pr <url>] [--no-step]   # slot with a run step → run step done
+good7ob agent start <taskId> [--session <uuid>] [--json]    # occupy the task for this session (env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID, by default); exit 3 = another session holds it
+good7ob agent end <taskId> [--session <uuid>] [--force] [--json]   # release it; nothing held = no-op; exit 3 = held by another session
+good7ob agent status [--json]                   # slot + runner registration + config
+good7ob agent reset [--release] [--keep-runner] # slot back to idle; forgets the runner registration unless --keep-runner
+```
+
+`agent start / end` (task #2759, backend `POST /progress/tasks/{id}/agent-exec/start|end`, api-agent-exec-lease) keep two windows of the same user off one task and add up the execution time: the task must be `in_progress`, the session id comes from `--session`, else `G7B_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID` (Claude Code already sets the last one in its Bash environment; none of the three = error, no request; shape `[A-Za-z0-9_-]{1,128}`), starting again with the same session renews. When another session holds the task the backend answers HTTP 200 with `code 409` and `data.holder {display, startedAt}`; the CLI prints the holder (`--json`: `{status:"conflict", message, holder}` on stdout) and exits 3. `agent end` with nothing held succeeds (`endReason: null`); `--force` ends somebody else's execution and is answered `403` unless you are the task owner or project admin. With the backend switch off, `start` reports `enforced: false` (a notice, exit 0). `agent end` never touches the local work slot. Whenever `G7B_SESSION_ID` (else `CLAUDE_CODE_SESSION_ID`) holds a valid id, every API request also carries the header `X-G7B-Session: <first 10 chars of the id, dashes removed first - the backend's own rule>` (the full id is never sent; `--session` is per command and does not change the header); the backend reads it as the default session id of `agent start / end` when the body has none, and ignores it elsewhere.
+
+Runner flags default to `agent.slots` (1), `agent.envTags` (none; subset of `dev,test,prod`), `agent.agentKind` (`CLAUDE_CODE`), `agent.hostId` (the hostname; the backend `runnerKey`). `--model <id>` (also on `agent next`) is the model this runner will use: flag, then env `GOOD7OB_RUNNER_MODEL`, then `agent.model`; it is sent as `&model=<id>` on `POST /progress/tasks/{id}/claim` so the backend model policy can check it (unset = param omitted, and a policy that requires a model rejects the claim). `agent status` and the listen start line show the effective model. An assigned item is claimed with `?runnerId=`; a `409 ASSIGNED_TO_OTHER` (another runner's assignment) is skipped, never fought over, and `400 JOB_MISMATCH` (employee lacks the node's job) likewise. The claimed task's run context (`assignmentId / runId / stepId / nodeCode` and the node prompt / expected output / exit checklist) is printed and sent to the webhook as `assignment_id / run_id / step_id / node_code`. When the heartbeat answers `stopStepIds`, the matching local step is marked stopped (the backend already released it, so the CLI never releases it again). `--slots` above 1 is announced to the scheduler as capacity; the local executor still runs one task at a time.
+
+Token usage upload (Claude Code): a `Stop` hook sums the session transcript and reports it to the task in the local work slot as a `hook_trace` effort (idempotent per session + task, so every turn just overwrites the cumulative value; only messages since the task was claimed are counted).
+
+```bash
+good7ob agent install-hook [--project] [--cli good7ob-dev]   # add `<cli> agent report-usage --hook` to ~/.claude/settings.json (or ./.claude/settings.json); a dev install passes its own command name
+good7ob agent report-usage [--task <id>] [--dry-run]   # manual fallback when the hook did not fire / failed
+good7ob agent report-usage --transcript <file.jsonl> --task <id> --since <time>   # replay a specific session
+```
+
+Which task gets the tokens, in order: `--task`; the task in the local work slot (`agent next/listen`); the task remembered for this session (covers the last turn after `agent done`); the single task `trace.sh` recorded for the session in `.claude/trace/<session>.summary.json` (`refs.tasks`, the `/gjob-exc-task <id>` flow). If trace shows several tasks the hook logs it and skips — pass `--task`. Tokens are reported only here (efforts); don't also pass `--tokens` to `good7ob log save`, or the same usage is counted twice.
+
+The hook never fails the agent; failures are appended to `usage-hook/hook.log` in the install's data dir (`~/.good7ob`, or `~/.good7ob-<name>` for a dev install) — check it, then run the fallback command. Sub-agent (sidechain) transcripts are separate files and are not included.
+
+Other settings: `agent.intervalSeconds` (15), `agent.expectedMinutes` (60), `agent.graceMinutes` (30), `agent.projectId`.
+
+#### Profiles and enrollment (`--profile`, `agent enroll`)
+
+A **profile** is a separate identity on one machine: its own key, API address, work slot, heartbeat entries, `runner.log`, `runs/`, cache, sync and worktree state, all under `~/.good7ob-profiles/<name>/`. Select it with the global `--profile <name>` (before the command) or env `GOOD7OB_PROFILE`; child processes (the heartbeat loop, the forward command and every `good7ob` it runs) inherit it. Without a profile nothing changes: `~/.good7ob` (`~/.good7ob-<flavor>` for a dev clone, e.g. `~/.good7ob-net`). Each profile has its own work slot, so `agent listen` of two profiles can run side by side, one per AI employee. A profile's own key wins over `GOOD7OB_API_KEY`; its API address is the one stored by `agent enroll` (else the install's default).
+
+```bash
+# Redeem a one-time enrollment token (g7e_…, from the admin console or "run on my computer"; valid 24 h, single use)
+good7ob agent enroll g7e_… [--profile <name>] [--api-url https://api.good7ob.com] [--agent-kind CLAUDE_CODE] [--no-forward] [--json]
+#   → POST /api/v1/runner-enrollments/redeem (no login); writes apiUrl + the employee key + agent.hostId into the profile
+#     and the org model keys into <profile>/env (mode 600). Prints employee, org, profile and the next command — never a key.
+#   profile name: --profile, else the global --profile / GOOD7OB_PROFILE, else the answer's (org<orgId>-emp<employeeId>)
+
+good7ob --profile org115-emp41 agent listen     # loads <profile>/env into the forward command (ANTHROPIC_API_KEY …); logs also go to <profile>/runner.log
+good7ob --profile org115-emp41 agent status
+```
+
+- **Host id**: one per machine data root (`~/.good7ob-profiles/host-id`, `<hostname>-<8 hex>`), created before the first redeem and copied to the profile's `agent.hostId`, so `agent listen` registers the runner under the same id. A retry after a lost answer sends the same id: the backend allows one re-redeem from the same host within 15 minutes (it issues a new key and revokes the previous one). A failed redeem always reads `接入令牌无效或已过期，请重新生成`; HTTP 429 = more than 10 tries a minute.
+- **Default forward command**: when the agent kind is `CLAUDE_CODE` (default), the profile has no `agent.forward.command` / `agent.forward.url` yet and `--no-forward` is not given, enroll writes one, so `agent listen` works right away: `cd <profile>/work && claude -p "<prompt>" --allowedTools "Bash(good7ob *)" "Bash(git *)" "Bash(gh *)" "Bash(npm *)" "Bash(npx *)" Read Edit Write Glob Grep > <profile>/runs/task-{taskId}.log 2>&1`. The prompt: read `good7ob pm task get {taskId} --json` and do what the task and run step ask; work in the repo the task / project dev info names, on a new branch, PR titled `g7b #{taskId}`; a decision that belongs to a person (work on an RP the task is not linked to, delivery level, scope, cost, deleting data, release, accept / reject; prd-0104 rp-pm-wf-0058 / 0059) goes to the task owner with `good7ob question create --task {taskId}` (never `--assignee-employee self`, never answered by the AI), the parts that depend on it are left undone and the run stops with `good7ob agent done {taskId} --status blocked --summary '等待 Question #<id> 答复…'`; otherwise run `good7ob agent done {taskId}` once at the end. HOME is not changed (Claude's login stays in the real HOME); the `good7ob` calls inside stay on the profile via `GOOD7OB_PROFILE`. Without `claude` on PATH the command is still written and enroll reminds you to install Claude Code. Change it with `good7ob --profile <name> config set agent.forward.command '…'`.
+- **Re-enrolling** an existing profile overwrites its key; entries of `<profile>/env` that the answer does not carry (e.g. a token `setup` stored) are kept.
+- **Key revoked / rotated**: when the backend answers 401 (registering, heartbeat, polling or claiming), `agent listen` stops claiming, prints and logs `这台设备的 Key 已失效，请重新接入` and exits **6**, so a service manager can tell it apart from other failures (1). Generate a new token and enroll again.
+- **Hosted in Docker**: `ghcr.io/good7ob/runner` (built from `docker/runner/`, pushed on `v*` tags) runs `agent enroll` on first start (`-e G7B_ENROLL=<token>`) and `agent listen` after that, one AI employee per container. Operator guide: [docker/runner/README.md](docker/runner/README.md).
+
+#### One-command runner setup (`setup`) and the background service (`service`)
+
+`good7ob setup <token>` takes a machine from nothing to an online runner (design: runner onboarding 4.2 / 7.4). The "run on my computer" install script calls it after installing Node and this CLI; operators run it on hosting machines.
+
+```bash
+good7ob setup g7e_… [--api-url https://api.good7ob.com] [--profile <name>] [--yes] [--agent claude|gemini|codex] [--no-mcp] [--no-service]
+```
+
+1. **AI tool**: the first of `claude` → `gemini` → `codex` that answers `--version` (PATH and `~/.local/bin`), or the one `--agent` names. None: asks, then runs the official installer `curl -fsSL https://claude.ai/install.sh | bash` (Windows: `irm https://claude.ai/install.ps1 | iex`); `--yes` installs without asking. Gemini CLI / Codex are never installed, only used when present.
+2. **Enrollment**: the same code as `agent enroll` (profile name from the answer unless `--profile`). Running setup again with the same token reuses the profile it filled (`enrollment.tokenSha256`, a fingerprint, never the token) instead of redeeming twice; a new token redeems again (re-enrolling after the key was revoked). A hosted token generated with "the machine brings its own model login" (`hostProvidesModel`) prints `本机需自备模型凭证`.
+3. **Login check**: a test prompt that must answer `GOOD7OB_SETUP_OK` (`claude -p` / `gemini -p` / `codex exec`), with the profile's env file visible. Not logged in: Claude Code — log in with `claude` (browser), or paste a `claude setup-token` token / an `ANTHROPIC_API_KEY` (stored in `<profile>/env`, never echoed); Gemini / Codex — log in yourself. Enter retries, `q` quits; `--yes` fails instead of waiting.
+4. **Forward command**: Claude Code keeps the default `agent enroll` wrote; Gemini CLI (`gemini -p … --approval-mode auto_edit --allowed-tools "run_shell_command(good7ob)" …`) and Codex (`codex exec --sandbox workspace-write --add-dir <profile> …`) get the same structure (`cd <profile>/work`, log to `<profile>/runs/task-{taskId}.log`) and the same prompt. A webhook or a hand-written command is kept.
+5. **MCP**: `npx add-mcp@2.6.1 <api>/mcp --name good7ob -a claude-code|gemini-cli -y --header "Authorization: Bearer ${GOOD7OB_MCP_KEY}"` in `<profile>/work` (project scope, one entry per profile). No file holds the key: `agent listen` sets `GOOD7OB_MCP_KEY` from the profile's key for the forward command. Skipped for Codex (its config cannot expand variables in headers) and with `--no-mcp`; a failure only warns.
+6. **Service**: first the test prompt again **in the service's environment** (its PATH and HOME plus `<profile>/env`, nothing from your shell). If Claude's login is not visible there (e.g. the macOS keychain), a `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` of your shell is copied into `<profile>/env`, else setup asks you to run `claude setup-token` and paste the token. Then `service install`, a wait of at most 60 s for the first accepted heartbeat, and `已上线` with the status / stop / uninstall commands. `--no-service` stops before this step (run `good7ob --profile <name> agent listen` yourself, e.g. in a container).
+
+```bash
+good7ob service install   [--profile <name>] [--dry-run]   # write + start; --dry-run prints the files and commands only
+good7ob service status    [--profile <name>] [--lines 10] [--json]
+good7ob service uninstall [--profile <name>] [--dry-run]   # stop + remove; the profile and its key stay
+```
+
+| OS | Definition | Restart | Key rejected (listen exit 6) |
+|---|---|---|---|
+| macOS | `~/Library/LaunchAgents/com.good7ob.runner.<profile>.plist` → `<profile>/service/run.sh` | `KeepAlive.SuccessfulExit=false`, 30 s throttle | the wrapper exits 0, launchd leaves it stopped |
+| Linux | `~/.config/systemd/user/good7ob-runner-<profile>.service` | `Restart=on-failure`, 30 s | `RestartPreventExitStatus=6` |
+| Windows (trial) | scheduled task `good7ob-runner-<profile>` at logon → `<profile>\service\run.cmd` | the script loops, 30 s apart | the script stops |
+
+- The service runs `node <this install>/dist/index.js --profile <name> agent listen` with the real `HOME`, `GOOD7OB_PROFILE` and a fixed `PATH`: node's dir, the dirs of `claude` / `gemini` / `codex` / `git` / `gh` found at install time, `~/.local/bin`, then the system dirs. Secrets are not in these files; listen reads `<profile>/env` itself. Output goes to `<profile>/service.log`. Reinstall after moving node (e.g. an nvm version change).
+- Linux: `loginctl enable-linger $USER` keeps a user service running while you are logged out.
+- `status` shows whether it runs (pid / last exit code), the last accepted heartbeat (`<profile>/listen-status.json`, written by listen), `这台设备的 Key 已失效，请重新接入` once listen got a 401, and the last log lines. After re-enrolling (`good7ob setup <new token>`) the service is reinstalled and the mark cleared.
+
+Releases: pushing a tag `v<semver>` runs `.github/workflows/release.yml`, which builds, tests and attaches `good7ob-cli.tgz` (+ `.sha256`) to the GitHub release; install command: see [Install](#install). Not published to npm.
+
+### `run`
+
+Automation runs and their steps (prd-0137, idea #188; backend `/api/v1/orgs/{orgId}/runs`). **Runner reports** need the AI employee key that holds the step; `--run / --step` default to the busy local slot (`~/.good7ob/agent-state.json`, written by `agent listen / next` when a scheduler-assigned item was claimed), and the org to the slot's org, `GOOD7OB_ORG_ID`, `config set org-id` or the key's only org.
+
+```bash
+# runner side (AI employee key)
+good7ob run log append (--file out.log | --stdin | --text "…") [--seq N]   # masked locally, ≤ 1 MB segments, seq idempotent
+good7ob run step done --summary "…" [--result completed|partial] [--pr <url>]... [--tokens N|json] [--artifact TEST_RUN:7]... [--from-git origin/dev]
+good7ob run step fail --reason "…" [--retryable] [--code TEST_FAILED|REVIEW_FAILED|AGENT_ERROR|BLOCKED|OTHER] [--message …]
+good7ob run tool-calls append --file calls.jsonl        # {tool, startedAt, durationMs, ok, note} per line
+good7ob run files report --from-git origin/dev [--pr <url>]   # git diff --numstat base...HEAD: paths + counts, never contents
+good7ob run artifacts add --type PR|REVIEW_REPORT|TEST_RUN|EXTERNAL --ref <url|id> [--title …]
+good7ob log save … [--run-id --step-id --node-code | --no-run-link]   # defaults from the slot's step
+
+# human side
+good7ob run list [--automation <id>] [--status running] [--project <id>]
+good7ob run show <runId>
+good7ob run logs <runId> [--step <id>] [--follow]        # --follow polls /stream every 10 s until the run ends
+good7ob run pause|resume <runId>;  good7ob run halt|cancel|abandon <runId> --reason "…"   # version read first
+good7ob run step retry <runId> <stepId>;  good7ob run step reassign <runId> <stepId> [--employee <id>]
+```
+
+`step done / fail` on the slot's step frees the slot; `agent done <taskId>` on a slot that carries a step reports `run step done` instead of setting the task status (the run engine moves the task; `--no-step` keeps the old path); with `--status blocked` it reports `run step fail` with code `BLOCKED` and the `--summary` as the message instead (waiting on a person, e.g. an open Question; retry the step after answering). Errors: `2718` human key on a runner report, `2000 STEP_NOT_HELD` step not held by this employee, `2719` step ended > 10 min ago, `2722` step log over 50 MB, `2703` AI key on a human operation, `2723` version conflict (re-run the command).
+
 ### `qc`
 
 ```bash
@@ -263,6 +509,28 @@ good7ob qc --help
 ```
 
 Quality-control commands for bug tracking and QA reporting.
+
+### `uc`
+
+User use cases (prd-0180): `list` / `show` / `add` / `update` / `delete`, `actors`, `link-fp` / `unlink-fp`, `link-test` / `unlink-test`, `entry`, `channels set`, `relation`, `candidates`, `status` / `metrics` / `gaps` (derived status, completion figures, P0 gap list), plus `push` and `render` for PlantUML diagrams and `import` for existing PlantUML use case diagrams.
+
+```bash
+good7ob uc list --product 10
+good7ob uc show UC-3 --product 10                      # UC-n needs --product (or GOOD7OB_PRODUCT_ID); a bare number is the id
+good7ob uc update UC-3 --priority P0 --clear note      # reads the use case, merges, PUTs (the PUT replaces every field)
+good7ob uc status UC-3 --product 10                    # why it is partial / not started, which gaps
+good7ob uc metrics --product 10 --release 3            # P0 first; a rate with nothing to divide shows —
+good7ob uc gaps --product 10                           # P0 use cases that are partial / not started
+good7ob uc list --product 10 --status partial,not_started --sort status
+good7ob uc push UC-3 flow.puml --type SEQUENCE --name invite
+good7ob uc render --product 10                         # every stale / unrendered picture; exit code 1 if any one fails
+good7ob uc import ./diagrams --product 10 --priority P1 --channels Web   # preview only
+good7ob uc import ./diagrams/login.puml --product 10 --priority P1 --channels App --apply
+```
+
+`uc import` reads `.puml` files (directories recursively) as text on this machine: nothing is rendered, uploaded or executed. `--priority` and `--channels` are required (never guessed); without `--apply` it only previews. Existing role + goal pairs are skipped, existing use cases are never changed. See `FEATURES.md` (uc section).
+
+Rendering happens on this machine and never uses an online PlantUML service. Install PlantUML, Graphviz and Java yourself, or point `GOOD7OB_PLANTUML_CMD` at `java -jar plantuml.jar` or `docker run --rm -i plantuml/plantuml:latest`. The CLI always renders with `PLANTUML_SECURITY_PROFILE=SANDBOX`; a different value in your environment is overridden. See `FEATURES.md` (uc section) for every command.
 
 ### `schema`
 
@@ -293,7 +561,61 @@ good7ob pm project get 123
 
 # List tasks in a project
 good7ob pm task list 123
+
+# Task dependencies (same project, no cycles; types finish_to_start | start_to_start)
+good7ob pm task dep list 1851
+good7ob pm task dep add 1851 --on 1850            # 1851 depends on 1850
+good7ob pm task dep remove 1851 --on 1850
+
+# Estimate vs actual (time / tokens / cost; cost only shown when you may see it)
+good7ob pm task time 1950
+good7ob pm task estimate set 1950 --hours 1.5 --tokens 400000 --reason "re-estimate"   # also --seconds, --model, --source
+good7ob pm task estimate list 1950
+good7ob pm task estimate clear 1950 --reason "cancelled"
+good7ob pm task effort add --task 1950:2 --task 1951:1 --work 1h30m --note "pairing"   # one session over several tasks (weights)
+good7ob pm task effort list 1950
+good7ob pm task effort void 301 --reason "duplicate"
+good7ob pm task effort reallocate manual:<session-id> --task 1950:1 --task 1952:1 --reason "missed a task"
+good7ob pm project time-deviation 12 --executor-type AGENT --only-completed
+
+# Set expected completion day (independent of the deadline)
+good7ob pm task update 456 --planned-end-date 2026-10-25
+
+# Set both planned dates, on update or create
+good7ob pm task update 456 --planned-start-date 2026-10-20 --planned-end-date 2026-10-25
+good7ob pm task create --project-id 123 --name "Scheduled task" --planned-end-date 2026-10-25
+
+# View planned dates
+good7ob pm task get 456
+
+# Sub-task numbers (g7b #3274): a sub-task has no org-level task number; it is shown as "<parent task number>-<sequence>",
+# e.g. 1600-3. get / update / delete take that form too, looked up in the organization of --project (or --org,
+# or the current project). A bare number is still the internal id.
+good7ob pm task get 1600-3 --project 4
+good7ob pm task update 1600-3 --project 4 --status completed   # names the task on stderr before writing
+
+# Task tags (idea #245): names are matched exactly; missing ones are created as your tag
+good7ob pm task create --project-id 123 --name "Tagged task" --tag backend --tag 想法#245
+good7ob pm task update 456 --add-tag urgent --remove-tag later   # keeps the other tags
+good7ob pm task update 456 --tag a,b                             # replaces all tags (--clear-tags removes all)
+good7ob pm task batch-update --ids 456,457 --add-tag urgent
+good7ob pm task list 123 --tag urgent
+
+# AI self-built task in a window-loop run (prd-0187): run context headers come from --run-id/--step-id,
+# else from the step `agent listen` holds, only when that run is a window-loop long run (looked up via GET /runs/{id}; lookup failure = warning, no headers; --no-run-context to skip); --fp-id/--rp-id link a function / rule point.
+# Output: 已创建任务 #N | 已存在任务 #N（去重） | 已提交草案 #D（原因：…）, all exit 0; 409 SPAWN_CONTEXT_INVALID exits 1
+good7ob pm task create --project-id 123 --name "Add tests" --fp-id 12 --rp-id 34 --run-id 7 --step-id 31
+
+# Task templates (prd-0091): default = the effective template; --template <id> picks another, --no-template skips (mutually exclusive).
+# Where a template is enforced (org / project / product) a mismatch exits 1 with 创建被拒：…已强制使用模板 and one line per item with a fix;
+# recommend-mode hits print 提示：… after the success line (exit 0; --json keeps `warnings`).
+good7ob pm task create --project-id 123 --name "[CLI] 新增 导出命令" --template 9
+good7ob pm task create --project-id 123 --name "临时记录" --no-template
 ```
+
+Task planned dates use `YYYY-MM-DD` (Asia/Tokyo), with day precision. Invalid dates
+and reversed ranges are rejected. Omitted dates remain unchanged on update; when
+only one date is provided, the server validates it against the existing other date.
 
 ### Infrastructure
 
@@ -322,6 +644,12 @@ good7ob qc bug --help
 good7ob qc testcase --help   # alias: qc tc
 good7ob qc report --help
 
+# Bugs: every command taking <id> accepts a long id, BUG-12 (any case) or 12
+good7ob qc bug get BUG-12 --org 7           # a short number is unique per organization; --project 4 uses that project's organization
+good7ob qc bug get 12                       # no --org/--project: current project/org (pm project use / config), else your personal space
+good7ob qc bug transition BUG-12 in_progress --org 7   # writes look the number up first, then act on the long id (stderr names the Bug)
+good7ob qc bug list 4                       # ID column shows `BUG-12 <long id>`; --json passes bugNo / displayNo / orgId through
+
 # Test case library (prd-0082)
 good7ob qc tc list 12 --status Active --mode Automated
 good7ob qc tc get 345
@@ -334,6 +662,21 @@ good7ob qc tc create-batch cases.json --product-id 12             # missing suit
 good7ob qc tc coverage 12          # uncovered RPs; --all for every RP
 good7ob qc tc suites 12
 ```
+
+### Test runs (`test-run`, alias of `qc run upload|latest`)
+
+One call imports a whole report: `POST /qc/runs/import` starts the run, reports every result, uploads the screenshots and finishes it (failed results open bugs, the run is attached to the automation step). Use `qc run start / report / attach / finish` for step-by-step reporting.
+
+```bash
+# Playwright JSON or JUnit XML (format detected from extension + content; --format playwright|junit|g7b to force)
+good7ob test-run upload --project 7 --type e2e --report playwright-report.json --screenshots test-results \
+  [--run <runId> --step <stepId>] [--task <id>] [--test-round <planId>] [--env dev|test|staging|prod] [--build <sha>] [--auto-bug] [--json]
+good7ob test-run latest --step 32          # or --task <id> / --project <id>; --json for the raw run
+```
+
+- `--type` is `unit|api|e2e|regression`; with `--run/--step` the source is `AUTOMATION_STEP`, otherwise `CLI`.
+- Screenshots: the directory is walked recursively; only png/jpg/gif/webp are sent, files over 20 MB are skipped with a warning, 200 MB per upload and 20 per case at most. Files are matched to cases through the Playwright report's attachment paths (absolute path, or result-folder/file name when the report came from another machine); unmatched files are sent as `<folder>__<file>` so the server can match them by scenario prefix.
+- Report ≤ 20 MB and ≤ 2000 results (split larger runs). Exit code: 0 all passed, 2 uploaded with failures, 1 argument / parse / upload error.
 
 ## Build and test
 

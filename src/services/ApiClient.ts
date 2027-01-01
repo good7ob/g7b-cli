@@ -6,6 +6,15 @@
 import axios, { AxiosInstance, AxiosRequestConfig } from 'axios';
 import * as fs from 'fs';
 import * as path from 'path';
+import configService from './ConfigService';
+import { USER_AGENT, upgradeNotice } from './version';
+import { LATEST_VERSION_HEADER, noteLatestVersion } from './updateReminder';
+import { SESSION_HEADER, sessionHeaderValue } from './session';
+import { longSafeTransformResponse } from '../utils/longSafeJson';
+
+/** Backend common/util/ApiTimes.HEADER / EPOCH_MS. */
+export const TIME_FORMAT_HEADER = 'X-Time-Format';
+export const TIME_FORMAT_EPOCH_MS = 'epoch-ms';
 
 interface ApiResponse<T> {
   code: number;
@@ -18,23 +27,53 @@ interface ApiResponse<T> {
   };
 }
 
+/** One part of ApiClient.uploadMultipart: a file (`filePath`), a JSON body (`json`) or a plain field (`value`). */
+export interface MultipartPart {
+  name: string;
+  value?: string;
+  json?: unknown;
+  filePath?: string;
+  /** file name sent for a file part (defaults to the basename) */
+  fileName?: string;
+  contentType?: string;
+}
+
+// fix: #564 https://github.com/good7ob/backend/issues/564
+// /api/infra/** is isolated per organization: the backend requires X-Org-Id on those calls.
+export function withInfraOrg<T extends AxiosRequestConfig>(config: T, orgId: number | undefined): T {
+  if (!orgId || !config.url?.startsWith('/api/infra') || config.headers?.['X-Org-Id']) {
+    return config;
+  }
+  return { ...config, headers: { ...config.headers, 'X-Org-Id': String(orgId) } } as T;
+}
+
 export class ApiClient {
   private instance: AxiosInstance;
   private baseURL: string;
   private apiKey: string;
+  private infraOrgId: number | undefined;
 
   constructor() {
-    // Get API endpoint and key from environment or config file
-    this.baseURL = process.env.GOOD7OB_API_URL || this.loadConfigValue('apiUrl') || 'https://api.good7ob.net';
-    this.apiKey = process.env.GOOD7OB_API_KEY || this.loadConfigValue('apiKey') || '';
+    // The URL is the install's own (prod for a release, dev-env.json for a dev clone, see flavor.ts), never configurable.
+    // GOOD7OB_API_KEY still overrides the key (CI, one-off admin tokens) — except over a profile's own key: a profile
+    // is an explicit identity, and its agent's children inherit the shell's GOOD7OB_API_KEY too (g7b #3632).
+    this.baseURL = configService.get('apiUrl');
+    const profileKey = configService.profileName() ? configService.get('apiKey') : '';
+    this.apiKey = profileKey || process.env.GOOD7OB_API_KEY || configService.get('apiKey') || '';
 
     this.instance = axios.create({
       baseURL: this.baseURL,
       timeout: 30000,
       headers: {
         'Content-Type': 'application/json',
-        'User-Agent': 'good7ob-cli/0.2.0',
+        // the backend reads the version from here to ask an outdated CLI to upgrade (see version.ts)
+        'User-Agent': USER_AGENT,
+        // Date-times come back as epoch ms; rendered as JST by utils/cliHelpers fmtDate/fmtDateTime. --json passes them through.
+        [TIME_FORMAT_HEADER]: TIME_FORMAT_EPOCH_MS,
       },
+      // Snowflake ids beyond Number.MAX_SAFE_INTEGER that arrive as JSON numbers (a bare Long `data`)
+      // come back as exact strings instead of being rounded by JSON.parse.
+      transformResponse: [longSafeTransformResponse],
     });
 
     // Add request interceptor for authentication
@@ -42,13 +81,30 @@ export class ApiClient {
       if (this.apiKey && config.headers) {
         config.headers['Authorization'] = `Bearer ${this.apiKey}`;
       }
-      return config;
+      // task #2761: the backend uses this as the default session id of agent start/end; every other endpoint ignores it
+      const session = sessionHeaderValue();
+      if (session && config.headers) {
+        config.headers[SESSION_HEADER] = session;
+      }
+      return withInfraOrg(config, this.infraOrgId);
     });
 
     // Add response interceptor for error handling
     this.instance.interceptors.response.use(
-      (response) => response,
+      (response) => {
+        // the soft upgrade reminder (updateReminder.ts); the version header is on every normal response
+        noteLatestVersion(response.headers?.[LATEST_VERSION_HEADER]);
+        return response;
+      },
       (error) => {
+        const notice = upgradeNotice(error.response);
+        // after the forced-upgrade notice the process exits, and a second reminder would only repeat it
+        if (!notice) noteLatestVersion(error.response?.headers?.[LATEST_VERSION_HEADER]);
+        if (notice) {
+          // every command would fail the same way: say it once, clearly, and stop
+          console.error(notice);
+          process.exit(1);
+        }
         if (error.response?.status === 401) {
           console.error('Authentication failed. Please check your API key.');
         } else if (error.response?.status === 403) {
@@ -61,6 +117,11 @@ export class ApiClient {
         return Promise.reject(error);
       }
     );
+  }
+
+  /** Send a header with every later request of this process (the file commands mark themselves as the CLI). */
+  setDefaultHeader(name: string, value: string): void {
+    this.instance.defaults.headers.common[name] = value;
   }
 
   /**
@@ -127,6 +188,29 @@ export class ApiClient {
   }
 
   /**
+   * Request an endpoint that returns the bare body (no `{code,data}` envelope), e.g. /forge/kb/*.
+   * HTTP errors still surface through handleError via their `message`.
+   */
+  async requestRaw<T = any>(method: 'get' | 'post', url: string, opts: { params?: Record<string, any>; data?: any; headers?: Record<string, string> } = {}): Promise<T> {
+    try {
+      const response = method === 'get'
+        ? await this.instance.get<T>(url, { params: opts.params, headers: opts.headers })
+        : await this.instance.post<T>(url, opts.data, { headers: opts.headers });
+      const body: any = response.data;
+      // success bodies are bare, but failures come back as an envelope (e.g. code 2000 on 200)
+      if (body && typeof body === 'object' && !Array.isArray(body) && body.success === false) {
+        const err: any = new Error(body.msg || body.message || '请求失败');
+        err.code = body.code;
+        err.payload = body;
+        throw err;
+      }
+      return body as T;
+    } catch (error) {
+      throw this.handleError(error);
+    }
+  }
+
+  /**
    * Upload file
    */
   async uploadFile<T>(url: string, filePath: string, fieldName: string = 'file', additionalFields?: Record<string, string>): Promise<T> {
@@ -161,18 +245,55 @@ export class ApiClient {
    * Upload several files under one multipart field (Spring `List<MultipartFile>`).
    * Unlike uploadFile the envelope goes through unwrap, so business errors surface.
    */
-  async uploadFiles(url: string, filePaths: string[], fieldName: string, fields?: Record<string, string>): Promise<any> {
+  async uploadFiles(url: string, filePaths: string[], fieldName: string, fields?: Record<string, string>, extraFiles?: Record<string, string>): Promise<any> {
     try {
       const FormDataLibrary = require('form-data');
       const formData = new FormDataLibrary();
       Object.entries(fields ?? {}).forEach(([key, value]) => formData.append(key, value));
       filePaths.forEach((p) => formData.append(fieldName, fs.readFileSync(p), path.basename(p)));
+      Object.entries(extraFiles ?? {}).forEach(([key, p]) => formData.append(key, fs.readFileSync(p), path.basename(p)));
 
       const response = await this.instance.post(url, formData, {
         headers: formData.getHeaders(),
         // follow-redirects caps bodies at 10MB by default; a 50-file batch can exceed that
         maxBodyLength: Infinity,
         maxContentLength: Infinity,
+      });
+      return this.unwrap(response.data);
+    } catch (error) {
+      throw this.handleError(error);
+    }
+  }
+
+  /**
+   * Multipart with mixed parts: plain fields, a JSON part (Spring `@RequestPart` needs its
+   * `application/json` type) and files streamed from disk under a chosen file name, so several
+   * same-named files (Playwright's `test-failed-1.png` in every result folder) stay apart.
+   */
+  async uploadMultipart(url: string, parts: MultipartPart[], options: { timeoutMs?: number } = {}): Promise<any> {
+    try {
+      const FormDataLibrary = require('form-data');
+      const formData = new FormDataLibrary();
+      for (const p of parts) {
+        if (p.filePath) {
+          formData.append(p.name, fs.createReadStream(p.filePath), {
+            filename: p.fileName ?? path.basename(p.filePath),
+            contentType: p.contentType,
+            knownLength: fs.statSync(p.filePath).size,
+          });
+        } else if (p.json !== undefined) {
+          formData.append(p.name, JSON.stringify(p.json), { contentType: 'application/json', filename: p.fileName });
+        } else if (p.value !== undefined) {
+          formData.append(p.name, p.value);
+        }
+      }
+      // every part has a known length, so send Content-Length instead of a chunked body
+      const headers: Record<string, string> = { ...formData.getHeaders(), 'Content-Length': String(formData.getLengthSync()) };
+      const response = await this.instance.post(url, formData, {
+        headers,
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+        ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}),
       });
       return this.unwrap(response.data);
     } catch (error) {
@@ -195,20 +316,14 @@ export class ApiClient {
     this.instance.defaults.baseURL = baseURL;
   }
 
-  /**
-   * Load config value from ~/.good7ob/config.json
-   */
-  private loadConfigValue(key: string): string | null {
-    try {
-      const configPath = path.join(process.env.HOME || process.env.USERPROFILE || '', '.good7ob', 'config.json');
-      if (fs.existsSync(configPath)) {
-        const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-        return config[key] || null;
-      }
-    } catch (error) {
-      // Silently ignore config read errors
-    }
-    return null;
+  /** The org every /api/infra call of this run acts on (set by the `infra` command's preAction). */
+  setInfraOrgId(orgId: number): void {
+    this.infraOrgId = orgId;
+  }
+
+  /** The org resolved by the `infra` preAction (undefined outside an infra command). */
+  getInfraOrgId(): number | undefined {
+    return this.infraOrgId;
   }
 
   /**
@@ -240,14 +355,18 @@ export class ApiClient {
     if (error?.payload) {
       return error;
     }
-    if (error.response?.data?.msg) {
-      return new Error(error.response.data.msg);
-    }
-    if (error.response?.data?.message) {
-      return new Error(error.response.data.message);
+    const msg = error.response?.data?.msg || error.response?.data?.message;
+    if (msg) {
+      // Keep the business code / HTTP status so callers can tell e.g. a 409 conflict apart.
+      const err: any = new Error(msg);
+      err.code = error.response.data.code ?? error.response.status;
+      err.status = error.response.status;
+      return err;
     }
     if (error.message) {
-      return new Error(error.message);
+      const err: any = new Error(error.message);
+      if (error.response?.status) err.status = error.response.status;
+      return err;
     }
     return new Error('An unknown error occurred');
   }

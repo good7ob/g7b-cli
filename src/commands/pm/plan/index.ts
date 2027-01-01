@@ -1,6 +1,8 @@
 import { Command } from 'commander';
 import apiClient from '../../../services/ApiClient';
 import { extractRecords } from '../../../utils/extractRecords';
+import { currentProjectId } from '../../../utils/resolveProjectId';
+import { fmtDateTime } from '../../../utils/cliHelpers';
 
 function parseDateTime(input: string): string {
   // Accepts "YYYY-MM-DD HH:mm" (local time) or a value Date already understands.
@@ -46,8 +48,8 @@ function printPlanSummary(plan: any) {
   console.log(`状态:         ${plan.status}`);
   console.log(`执行模式:     ${plan.executionMode}`);
   console.log(`暂停方式:     ${plan.pauseKind || '-'}`);
-  console.log(`计划开始:     ${plan.scheduledStartAt || '-'}`);
-  console.log(`实际开始:     ${plan.actualStartAt || '-'}`);
+  console.log(`计划开始:     ${fmtDateTime(plan.scheduledStartAt, '-')}`);
+  console.log(`实际开始:     ${fmtDateTime(plan.actualStartAt, '-')}`);
   console.log(`预计耗时:     ${plan.estimatedDurationMinutes != null ? plan.estimatedDurationMinutes + ' min' : '-'} (${plan.estimatedDurationSource})`);
   console.log(`实际耗时:     ${plan.actualDurationMinutes != null ? plan.actualDurationMinutes + ' min' : '-'}`);
   console.log(`累计暂停:     ${plan.totalPausedSeconds || 0} 秒`);
@@ -69,7 +71,7 @@ function printItemsTable(items: any[]) {
       String(i.taskId).padEnd(10) +
       (i.status || '-').padEnd(12) +
       String(i.estimatedDurationMinutes ?? '-').padEnd(12) +
-      (i.plannedStartAt || '-')
+      fmtDateTime(i.plannedStartAt, '-')
     );
   });
 }
@@ -104,7 +106,7 @@ export function registerPlanCommands(pmCommand: Command) {
   planCommand
     .command('create')
     .description('Create an execution plan (draft)')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('--project-id <id>', 'Project ID (default: current project)')
     .requiredOption('--name <name>', 'Plan name')
     .option('--description <desc>', 'Plan description')
     .option('--start <datetime>', 'Scheduled start, "YYYY-MM-DD HH:mm" (omit for manual start)')
@@ -114,7 +116,7 @@ export function registerPlanCommands(pmCommand: Command) {
     .action(async (options) => {
       try {
         const body: any = {
-          projectId: parseInt(options.projectId, 10),
+          projectId: currentProjectId(options.projectId),
           name: options.name,
         };
         if (options.description) body.description = options.description;
@@ -138,13 +140,13 @@ export function registerPlanCommands(pmCommand: Command) {
     });
 
   planCommand
-    .command('list <project-id>')
+    .command('list [project-id]')
     .description('List execution plans in a project')
     .option('--status <status>', 'Filter by status (draft|scheduled|running|pausing|paused|completed|failed|cancelled)')
     .option('--json', 'Output as JSON')
-    .action(async (projectId, options) => {
+    .action(async (projectArg, options) => {
       try {
-        const params: any = { projectId: parseInt(projectId, 10) };
+        const params: any = { projectId: currentProjectId(projectArg) };
         if (options.status) params.status = options.status;
         const result = await apiClient.get('/progress/execution-plans', params);
         const records = extractRecords(result);
@@ -167,7 +169,7 @@ export function registerPlanCommands(pmCommand: Command) {
             (p.name || '').substring(0, 28).padEnd(30) +
             (p.status || '-').padEnd(12) +
             String(p.estimatedDurationMinutes ?? '-').padEnd(12) +
-            (p.scheduledStartAt || '-')
+            fmtDateTime(p.scheduledStartAt, '-')
           );
         });
         console.log('─'.repeat(90));
@@ -325,7 +327,7 @@ export function registerPlanCommands(pmCommand: Command) {
     .action(async (id) => {
       try {
         const plan = await apiClient.post(`/progress/execution-plans/${id}/schedule`);
-        console.log(`✓ 计划 #${id} 已排期: ${plan.scheduledStartAt || '(等待手动启动)'}`);
+        console.log(`✓ 计划 #${id} 已排期: ${fmtDateTime(plan.scheduledStartAt, '(等待手动启动)')}`);
       } catch (error) {
         fail('排期', error);
       }
@@ -422,7 +424,7 @@ export function registerPlanCommands(pmCommand: Command) {
         console.log('─'.repeat(100));
         records.forEach((e: any) => {
           const who = e.operatorType === 'HUMAN' ? `HUMAN#${e.operatorId}` : e.operatorType;
-          console.log(`${e.createdAt}  [${who}]  ${e.eventType}` + (e.itemId ? `  item#${e.itemId}` : ''));
+          console.log(`${fmtDateTime(e.createdAt)}  [${who}]  ${e.eventType}` + (e.itemId ? `  item#${e.itemId}` : ''));
           if (e.message) {
             console.log(`    ${e.message}`);
           }

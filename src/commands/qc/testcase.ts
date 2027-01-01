@@ -1,6 +1,8 @@
 import { Command } from 'commander';
 import path from 'path';
 import apiClient from '../../services/ApiClient';
+import { fmtDateTime } from '../../utils/cliHelpers';
+import { buildUpdateBody, hasChanges, UpdateOptions, validateUpdate } from './testcaseUpdate';
 import { collectFeatureFiles, ensureSuitePath, parseStep, planBatches, readBatchFile, SuiteRef } from './testcaseFiles';
 
 /**
@@ -15,6 +17,14 @@ const collect = (value: string, previous: string[]): string[] => previous.concat
 const csv = (value?: string): string[] | undefined =>
   value ? value.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
 
+function changedFields(before: any, after: object): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(after as Record<string, unknown>)) {
+    if (JSON.stringify(v) !== JSON.stringify(before[k] ?? null)) out[k] = v;
+  }
+  return out;
+}
+
 function fail(label: string, e: unknown): never {
   console.error(`✗ ${label}:`, e instanceof Error ? e.message : String(e));
   process.exit(1);
@@ -24,7 +34,7 @@ export function registerTestCaseCommands(qcCommand: Command) {
   const tc = qcCommand
     .command('testcase')
     .alias('tc')
-    .description('测试用例库 — 列表、详情、创建、导入 Gherkin、RP 覆盖率、目录');
+    .description('测试用例库 — 列表、详情、创建、修改、导入 Gherkin、RP 覆盖率、目录；自动化评估见 --automation');
 
   // ── list ──────────────────────────────────────────────────────────────
 
@@ -35,6 +45,7 @@ export function registerTestCaseCommands(qcCommand: Command) {
     .option('--priority <priority>', 'P0|P1|P2|P3，逗号分隔')
     .option('--type <type>', 'Functional|UI|API|Integration|Regression|Smoke|E2E，逗号分隔')
     .option('--mode <mode>', 'Manual|Automated')
+    .option('--automation <value>', '自动化评估：READY|PARTIAL|MANUAL_ONLY|UNASSESSED（未评估）')
     .option('--keyword <keyword>', '标题或编号关键词')
     .option('-p, --page <num>', '页码', '1')
     .option('-l, --limit <num>', '每页条数', '20')
@@ -48,6 +59,7 @@ export function registerTestCaseCommands(qcCommand: Command) {
           priorities: csv(o.priority),
           caseTypes: csv(o.type),
           execMode: o.mode,
+          automationFeasibility: o.automation,
           keyword: o.keyword,
           pageNum: Number(o.page),
           pageSize: Number(o.limit),
@@ -57,9 +69,9 @@ export function registerTestCaseCommands(qcCommand: Command) {
         if (!cases.length) { console.log('未找到测试用例。'); return; }
 
         console.log(`\n测试用例 — 产品 ${productId}  (共 ${result.total} 条)`);
-        console.log('─'.repeat(110));
-        console.log('编号'.padEnd(10) + '标题'.padEnd(40) + '类型'.padEnd(13) + '优先级'.padEnd(7) + '执行'.padEnd(11) + '状态'.padEnd(8) + '更新时间');
-        console.log('─'.repeat(110));
+        console.log('─'.repeat(123));
+        console.log('编号'.padEnd(10) + '标题'.padEnd(40) + '类型'.padEnd(13) + '优先级'.padEnd(7) + '执行'.padEnd(11) + '自动化评估'.padEnd(13) + '状态'.padEnd(8) + '更新时间');
+        console.log('─'.repeat(123));
         cases.forEach((c) => {
           console.log(
             String(c.caseNo).padEnd(10) +
@@ -67,11 +79,12 @@ export function registerTestCaseCommands(qcCommand: Command) {
             (c.caseType || '').padEnd(13) +
             (c.priority || '').padEnd(7) +
             (c.execMode || '').padEnd(11) +
+            (c.automationFeasibility || '-').padEnd(13) +
             (STATUS_CN[c.status] || c.status || '').padEnd(8) +
-            (c.updatedAt || '-')
+            fmtDateTime(c.updatedAt, '-')
           );
         });
-        console.log('─'.repeat(110));
+        console.log('─'.repeat(123));
         if (result.total > cases.length) console.log(`（第 ${o.page} 页，共 ${result.total} 条）`);
         console.log();
       } catch (e) {
@@ -94,6 +107,7 @@ export function registerTestCaseCommands(qcCommand: Command) {
         console.log(`标题:       ${c.title}`);
         console.log(`状态:       ${STATUS_CN[c.status] ?? c.status} (${c.status})   类型: ${c.caseType}   优先级: ${c.priority}`);
         console.log(`执行方式:   ${c.execMode}   来源: ${SOURCE_CN[c.source] ?? c.source}`);
+        if (c.automationFeasibility) console.log(`自动化评估: ${c.automationFeasibility}${c.automationNote ? `  — ${c.automationNote}` : ''}`);
         if (c.scriptPath) console.log(`脚本位置:   ${c.scriptPath}  ›  ${c.scriptScenario}`);
         if (c.tags?.length) console.log(`标签:       ${c.tags.join(', ')}`);
         if (c.precondition) console.log(`前置条件:\n  ${c.precondition.replace(/\n/g, '\n  ')}`);
@@ -129,6 +143,8 @@ export function registerTestCaseCommands(qcCommand: Command) {
     .option('--tag <tag>', '标签，可重复', collect, [])
     .option('--script-path <path>', '自动化脚本文件相对路径（Automated 必填）')
     .option('--script-scenario <name>', '脚本内场景名（Automated 必填）')
+    .option('--automation <value>', '自动化评估：READY|PARTIAL|MANUAL_ONLY')
+    .option('--automation-note <text>', '自动化评估说明（如不适合的原因）')
     .option('--rp <ids>', '关联 RP ID，逗号分隔')
     .option('--json', '输出 JSON')
     .action(async (o) => {
@@ -146,6 +162,8 @@ export function registerTestCaseCommands(qcCommand: Command) {
           tags: o.tag,
           scriptPath: o.scriptPath,
           scriptScenario: o.scriptScenario,
+          automationFeasibility: o.automation,
+          automationNote: o.automationNote,
           rulePointIds: csv(o.rp)?.map(Number),
         });
         if (o.json) { console.log(JSON.stringify(created, null, 2)); return; }
@@ -153,6 +171,59 @@ export function registerTestCaseCommands(qcCommand: Command) {
       } catch (e) {
         fail('创建用例失败', e);
       }
+    });
+
+  // ── update ────────────────────────────────────────────────────────────
+
+  tc.command('update <ids...>')
+    .description('修改测试用例（读取现有用例，仅改指定字段后整体回写）；可一次改多条，如 update 1351 1352 --add-tag playwright-ready')
+    .option('--title <title>', '标题（仅单条）')
+    .option('--precondition <text>', '前置条件')
+    .option('--suite <id>', '目录 ID')
+    .option('--type <type>', 'Functional|UI|API|Integration|Regression|Smoke|E2E')
+    .option('--priority <priority>', 'P0|P1|P2|P3')
+    .option('--mode <mode>', 'Manual|Automated（Automated 须有脚本路径与场景名）')
+    .option('--status <status>', 'Draft|Active|Deprecated')
+    .option('--step <操作::预期>', '步骤，可重复；给出则整体替换原步骤（仅单条）', collect, [])
+    .option('--tags <a,b>', '标签整体替换，逗号分隔')
+    .option('--add-tag <tag>', '追加标签，可重复，逗号分隔也可', collect, [])
+    .option('--remove-tag <tag>', '移除标签，可重复，逗号分隔也可', collect, [])
+    .option('--script-path <path>', '自动化脚本文件相对路径（仅单条）')
+    .option('--script-scenario <name>', '脚本内场景名（仅单条）')
+    .option('--clear-script', '清除脚本路径与场景名（仅单条）')
+    .option('--automation <value>', '自动化评估：READY|PARTIAL|MANUAL_ONLY')
+    .option('--automation-note <text>', '自动化评估说明（可多条共用同一说明）')
+    .option('--dry-run', '只显示将修改的内容，不回写')
+    .option('--json', '输出 JSON')
+    .action(async (ids: string[], o) => {
+      const opts: UpdateOptions = o;
+      try {
+        validateUpdate(opts, ids.length);
+      } catch (e) {
+        fail('参数错误', e);
+      }
+      if (!hasChanges(opts)) return;
+      const results: { id: string; caseNo?: string; ok: boolean; error?: string }[] = [];
+      for (const id of ids) {
+        try {
+          const current = await apiClient.get(`/qc/test/cases/${id}`);
+          const body = buildUpdateBody(current, opts);
+          if (o.dryRun) {
+            results.push({ id, caseNo: current.caseNo, ok: true });
+            if (!o.json) console.log(`○ ${current.caseNo} 将更新：${JSON.stringify(changedFields(current, body))}`);
+            continue;
+          }
+          const saved = await apiClient.put(`/qc/test/cases/${id}`, body);
+          results.push({ id, caseNo: saved?.caseNo ?? current.caseNo, ok: true });
+          if (!o.json) console.log(`✓ ${saved?.caseNo ?? current.caseNo} 已更新`);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          results.push({ id, ok: false, error: msg });
+          if (!o.json) console.error(`✗ ${id} 更新失败: ${msg}`);
+        }
+      }
+      if (o.json) console.log(JSON.stringify(results, null, 2));
+      if (results.some((r) => !r.ok)) process.exit(1);
     });
 
   // ── import ────────────────────────────────────────────────────────────

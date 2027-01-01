@@ -25,11 +25,16 @@
 - [workspace — 我的工作台](#workspace--我的工作台)
 - [release — 发布管理](#release--发布管理)
 - [approval — 审批](#approval--审批)
+- [automation — 自动化](#automation--自动化)
 - [trace — 追溯关系](#trace--追溯关系)
 - [template — 模板中心](#template--模板中心)
 - [whoami — 当前身份](#whoami--当前身份)
 - [org ai-employee — AI 员工 Key 与档案](#org-ai-employee--ai-员工-key-与档案)
+- [heartbeat — 本地 Agent 在线心跳](#heartbeat--本地-agent-在线心跳)
+- [run — 自动化运行与步骤回报](#run--自动化运行与步骤回报)
 - [worktree — 本机 worktree 占用登记](#worktree--本机-worktree-占用登记)
+- [test-run — 测试运行上传](#test-run--测试运行上传)
+- [uc — 用户用例](#uc--用户用例)
 - [输出格式](#输出格式)
 - [依赖列表](#依赖列表)
 
@@ -56,12 +61,14 @@ npm run dev -- <command>
 ```bash
 # 方式一：环境变量
 export GOOD7OB_API_KEY=g7b_sk_...
-export GOOD7OB_API_URL=https://api.good7ob.net
 
 # 方式二：配置文件 (~/.good7ob/config.json)
 good7ob config set api-key "your-api-key"
-good7ob config set api-url "https://api.good7ob.net"
 ```
+
+API 地址固定为生产 `https://api.good7ob.com`，不可配置。访问 dev / test：另 clone 一份仓库，在 `package.json` 同级放
+`dev-env.json`（`{"name":"dev","apiUrl":"https://api-dev.good7ob.net"}`，已 git 忽略、不随包发布），该 clone 的配置与
+本地状态独立放在 `~/.good7ob-dev`。
 
 ---
 
@@ -92,7 +99,10 @@ good7ob
 ├── trace                    # 追溯关系：对象之间的有向关联
 ├── template                 # 模板中心：检索/详情、创建与版本、提交发布、依赖与差异、收藏与评价、模板包、安装与实例化、升级提示、管理端审核
 ├── whoami                   # 当前 Key 的身份：人类用户或 AI 员工（昵称 / 角色 / 能力 / 产品范围）
-└── worktree                 # 本机 worktree 占用登记：claim / heartbeat / release / list（纯本地，不调后端）
+├── heartbeat                # 本地 Agent 在线心跳（AI 员工 Key）：start / stop / beat / status
+├── test-run                 # 测试运行：上传 Playwright / JUnit 报告与截图、查最新运行（= qc run upload / latest）
+├── worktree                 # 本机 worktree 占用登记：claim / heartbeat / release / list（纯本地，不调后端）
+└── uc                       # 用户用例（prd-0180）：用例 / 角色 / 渠道与入口 / 关联 FP 与测试 / include·extend 关系；push 流程图、render 总图与过期图（本机 PlantUML）
 ```
 
 ---
@@ -531,20 +541,22 @@ API 端点前缀：`/progress/tasks`
 | 命令 | 说明 |
 |------|------|
 | `pm task list <project-id>` | 列出项目任务，支持状态/优先级/标签过滤 |
-| `pm task get <id>` | 查看任务详情（含执行者类型、阻塞原因等） |
+| `pm task get <id>` | 查看任务详情（含任务号、执行者类型、阻塞原因等）；`<id>` 也可写子任务号 `1600-3`（配 `--project` / `--org`，缺省用当前项目） |
 | `pm task create` | 创建任务（project-id 和 name 必填） |
-| `pm task update <id>` | 更新任务 |
+| `pm task update <id>` | 更新任务；`<id>` 同样可写 `1600-3`，先打印换号结果（任务名与项目）再写入 |
+| `pm task submit-acceptance <id>` | 提交验收：进行中 → 完成待验收，在产品「成果验证」中由人通过 / 退回 |
+| `pm task verifier <id> --verifier-id <用户id>` | 转移验证人（g7b #2586）：完成待验收时把验证交给本组织另一名真人成员，新验证人收到通知；`--json` 输出结果 |
 | `pm task move <ids...>` | 把一个或多个任务移到另一个项目（带前置校验） |
 | `pm task delete <id>` | 删除任务（需 `-f` 确认） |
-| `pm task batch-update` | 批量更新多个任务的状态/优先级/负责人 |
+| `pm task batch-update` | 批量更新多个任务的状态/优先级/负责人，批量增删标签 |
 
 **`pm task list` 选项：**
 
 | 选项 | 说明 |
 |------|------|
-| `--status` | 状态过滤（not_started\|in_progress\|completed\|blocked\|cancelled） |
+| `--status` | 状态过滤（not_started\|in_progress\|completed\|awaiting_completion_approval\|blocked\|cancelled\|on_hold） |
 | `--priority` | 优先级过滤（high\|medium\|low） |
-| `--tags` | 按标签过滤（逗号分隔） |
+| `--tags` / `--tag` | 按标签名过滤（`--tags a,b` 逗号分隔；`--tag` 可重复，两者合并；命中任一标签即列出） |
 | `--parent-task-id` | 列出指定父任务的子任务 |
 | `--json` / `--csv` | 输出格式 |
 
@@ -560,6 +572,50 @@ API 端点前缀：`/progress/tasks`
 | `--deadline` | 截止日期（YYYY-MM-DD） |
 | `--owner-id` | 负责人用户 ID |
 | `--parent-task-id` | 父任务 ID（创建子任务） |
+| `--tag` | 标签名（可重复或逗号分隔）；系统标签和自己的标签按名称匹配，没有的自动创建为自己的标签 |
+| `--tag-id` | 标签 ID（可重复或逗号分隔，见 `pm tag list`）；不能与 `--tag` 同时使用 |
+| `--fp-id` / `--rp-id` | 功能点 / 规则点 ID，放请求体 `functionPointId` / `rulePointId`（AI 自建任务的关联；人类调用后端不处理） |
+| `--run-id` / `--step-id` | 自动化运行 / 步骤 ID，放请求头 `X-Automation-Run-Id` / `X-Automation-Step-Id`（不在请求体）；必须同时给，原样发送（由后端校验，不查询）；都不给时读本机 `agent listen` 状态文件里当前步骤，并先 `GET /api/v1/orgs/{orgId}/runs/{runId}`（组织取步骤所属组织，其次 `GOOD7OB_ORG_ID` / `config set org-id` / Key 的唯一组织），响应 `loop` 非空（窗口长运行）才带头；`loop` 为空（普通运行）、没有占用、查询失败（stderr 一行警告，不影响创建）都不带头 |
+| `--no-run-context` | 不查询也不带运行上下文，即使 `agent listen` 正占用着一个步骤 |
+| `--template <id>` | 另选任务模板（请求体 `templateId`）；默认沿用生效模板；被组织/项目/产品强制的范围会拒绝 |
+| `--no-template` | 不套模板（请求体 `noTemplate`）；与 `--template` 互斥，本地先校验；强制范围同样拒绝 |
+
+**模板强制（prd-0091）：** 后端答 1001 且消息含「已强制」时，输出「创建被拒：<组织|项目|产品>已强制使用模板」，把「；」分隔的不符项拆成多行并给出改法（标题过长 → 缩短到 N 字内；含类名/路径/字段名 → 放进描述；格式不符 → 用「[范围] 动作 + 对象」，范围词与动作词见任务命名规范），退出码 1；其他 1001 输出不变。推荐模式命中时响应带 `warnings`，创建成功行之后逐条打印「提示：…」（退出码 0；`--json` 原样保留在输出里）。
+
+**AI 员工自建任务（窗口长 Run，prd-0187）：** 用 AI 员工 Key 调用时服务端强制执行者为该员工（不需要 `--ai-employee` / `--executor-type`），
+并按自动化的自建限额过守卫。响应 `data.spawnResult` 决定输出，三种结果退出码均为 0：
+`CREATED` →「已创建任务 #N」；`DEDUPED` →「已存在任务 #N（去重）」；`DRAFTED` →「已提交草案 #D（原因：POLICY|QUOTA|DEPTH|PRIORITY|NO_LINK）」
+（`draftExisted=true` 时加「同键草案已存在」；草案由人 `automation draft approve` 批准后才创建任务）。没有 `spawnResult`（人类 / 无运行上下文）保持原输出；`--json` 原样输出响应数据。
+运行上下文无效 → HTTP 409 `SPAWN_CONTEXT_INVALID`：打印「运行上下文无效…」并以退出码 1 结束，不创建任务也不落草案。
+
+**任务标签（想法 #245）：** `pm task update` 的标签选项：
+
+| 选项 | 说明 |
+|------|------|
+| `--tag <名称>` | 整体替换为这些标签（可重复或逗号分隔，缺失的自动创建） |
+| `--tag-id <ID>` | 按标签 ID 整体替换 |
+| `--add-tag <名称>` | 追加标签，保留原有标签（先读任务当前标签再合并写回） |
+| `--remove-tag <名称>` | 移除标签，保留其余标签 |
+| `--clear-tags` | 清空全部标签 |
+
+`--tag` / `--tag-id` / `--clear-tags` 互斥，且不能与 `--add-tag` / `--remove-tag` 同用；`--add-tag` 与 `--remove-tag` 可组合。
+增删后标签集合没有变化时不写入。标签名 1–50 字符，按名称精确匹配（区分大小写），同时支持中文逗号「，」分隔。
+AI 员工 Key（task_write）同样可以按名称建标签，标签归属 Key 的签发人；`pm tag create` 需要后端放开 `POST /progress/tags`（同一想法的后端 PR）。
+
+```bash
+good7ob pm task create --project-id 4 --name "导出报表" --tag 想法#245 --tag CLI
+good7ob pm task create --project-id 4 --name "补集成测试" --fp-id 12 --rp-id 34 --run-id 7 --step-id 31   # AI 自建任务
+good7ob pm task update 2900 --add-tag 后端 --remove-tag 待评估
+good7ob pm task batch-update --ids 2747,2748 --add-tag AI员工二期
+good7ob pm task list 4 --tag AI员工二期
+```
+
+**完成与验收（想法 #210）：** 关联了产品的项目里，AI 员工（CLI / MCP / API 的 AI 员工 Key）把任务改为
+`completed`，或执行人是 AI 员工的任务被改为 `completed` 时，平台实际存为 `awaiting_completion_approval`（完成待验收），
+任务出现在产品「成果验证」页签。此时 `pm task update` / `batch-update` 打印
+「已提交验收（完成待验收），等待在成果验证中通过」。任务负责人可 `--status completed --skip-acceptance --reason <理由>`
+跳过验收直接完成（写任务动态与审计）；AI 员工不能跳过（2000）。`pm task submit-acceptance <id> [--summary <说明>]`
+显式提交验收（仅进行中的任务，否则 1007）。
 
 **`pm task move` 选项：**
 
@@ -598,6 +654,8 @@ API 端点前缀：`/progress/tasks`
 | `--status` | 批量设置状态 |
 | `--priority` | 批量设置优先级 |
 | `--owner-id` | 批量设置负责人 |
+| `--skip-acceptance` / `--reason` | 与 `--status completed` 一起：负责人跳过验收直接完成（理由 1–500 字） |
+| `--add-tag` / `--remove-tag` | 逐个任务增删标签（保留其它标签，未变化的任务不写入），可与上面的选项同用 |
 
 ---
 
@@ -1119,6 +1177,63 @@ good7ob approval reject 31 --comment "范围不清，补充测试报告后重提
 
 ---
 
+## automation — 自动化
+
+API 端点前缀：`/api/v1/orgs/{orgId}/automations`、`/api/v1/orgs/{orgId}/automation-settings`（prd-0135，backend #989）。
+组织：`--org-id <id>`（或 `--org <id>`）→ `GOOD7OB_ORG_ID` → `config set org-id` → Key 只属一个组织时自动取（多个组织时报错并列出）。
+定义状态：draft / enabled / paused / awaiting_approval / disabled。启用 = 授权：记录启用人与计费快照；组织开启「启用需审批」时启用 / 修改已启用的定义会进入审批（`approval` 命令组决定，`withdraw-approval` 撤回）。
+
+| 命令 | 说明 |
+|------|------|
+| `automation list` | 组织的自动化（下次运行升序）；列：名称、状态、触发方式、下次运行、最近结果、项目；`--status` `--project` `--trigger` `--keyword` `-p/--page` `--page-size`（≤100） |
+| `automation show <id>` | 详情：触发（含 cron / 时区）、运行窗口、窗口长运行的停止接单 / 硬截止 / 并发 / 预留、进行中长运行（阶段、等待原因、停止接单与硬截止倒计时）、自建限额、下次运行、最近结果、目标与当前匹配任务数、预算、计费与启用人、审批中 / 进行中运行、Runner 告警、最近 10 次运行（含跳过）与最近事件 |
+| `automation create` | 新建草稿；必填 `--name` `--project` `--trigger cron\|periodic\|task-pool\|manual\|window-loop`，见下表 |
+| `automation update <id> …` | 只改给出的字段（同 create 的选项）；先读当前定义，被改到的段整体回写 |
+| `automation delete <id> [--yes]` | 删除（仅草稿 / 已停用，且无未结束运行）；非交互环境必须 `--yes` |
+| `automation run <id> [--wait] [--wait-timeout <分钟>]` | 手动运行（已启用 / 已暂停，仅 owner/admin；window-loop 只由窗口自动触发，手动运行返回 `2702`）→ 运行 ID（= 执行计划 ID）、状态、任务；`--wait` 轮询直到 running 或未执行，最长一个宽限期 |
+| `automation enable\|pause\|resume\|disable <id> [--reason]` | 启用 / 暂停 / 恢复 / 停用（仅 owner/admin）；启用后显示计费主体、单次上限与下次运行 |
+| `automation withdraw-approval <id>` | 撤回审批中的启用 / 修改，回到原状态 |
+| `automation preview --cron <expr> \| --every …` | 触发时刻预览（`trigger-preview`，不保存）：平台时间 JST、触发器时区、是否在 `--window` 内；`--timezone` `--count`（1-20，默认 5）。窗口长运行：`--trigger window-loop --window … --stop-accepting … --hard-deadline …`，列出每个窗口的开始 / 停止接单 / 硬截止 / 结束 |
+| `automation draft list` | AI 员工自建任务落成的草案（新的在前）；`--automation-id` `--run-id` `--status pending\|approved\|rejected\|expired` `--limit`（1-200，默认 50）；`GET …/automations/task-drafts` |
+| `automation draft approve <draftId>` | 批准草案并创建任务（`pending_agent`）；`POST …/task-drafts/{id}/approve`，无请求体；只能用人类 Key（AI 员工 Key 后端返回 `2703`），启用人或组织 owner/admin；幂等 |
+| `automation draft reject <draftId>` | 驳回草案，不创建任务；同上 |
+| `automation runs <id>` | 运行（= 执行计划）与被跳过的触发，新的在前；`--status` `-p` `--page-size` |
+| `automation events <id>` | 定义事件（新建 / 修改 / 启用 / 暂停 / 审批 / 运行创建 / 跳过…） |
+| `automation plans` | 「计划」：自动化 + 项目执行计划；`--source automation\|manual`（manual = 手动建的执行计划）`--status` `--project` `--trigger` `--keyword`；末尾显示待审批的自动化 / 运行数 |
+| `automation settings get` | 组织设置：时区、启用需审批、每次运行需审批（生效值与来源）、审批超时、成员可编辑等 |
+| `automation settings set` | `--timezone` `--[no-]require-enable-approval` `--[no-]require-run-approval` `--run-approval-timeout <1-168 小时>` `--[no-]member-can-edit`（仅 owner/admin，只发给出的项） |
+
+create / update 的触发与目标选项：
+
+| 选项 | 请求字段 |
+|------|------|
+| `--trigger cron --cron "0 22 * * 1-5"` | `trigger: {type: CRON, cronExpr}`（五段，两次触发间隔 ≥ 5 分钟） |
+| `--trigger periodic --every daily\|weekly\|monthly --at HH:mm [--weekday mon,wed] [--day 1-28\|last]` | `trigger: {type: PERIODIC, periodic: {kind, time, weekdays\|monthDay}}`（星期 1=周一 … 7=周日） |
+| `--trigger task-pool [--pool-interval 5-1440]` | `trigger: {type: TASK_POOL, poolMinIntervalMinutes}` |
+| `--trigger manual` | `trigger: {type: MANUAL}`（只能 `automation run`） |
+| `--timezone` `--window 22:00-06:00` `--window-weekday` `--grace 1-60` | `trigger.timeZone / window{start,end,weekdays} / graceMinutes`（窗口可跨午夜；`--window none` 取消） |
+| `--trigger window-loop --window 22:00-06:00 --stop-accepting 05:30 --hard-deadline 06:00 [--max-concurrency 1-20] [--reserve-minutes 0-1440]` | `trigger: {type: WINDOW_LOOP, window, stopAcceptingAt, hardDeadlineAt, maxConcurrency, reserveMinutes}`（窗口、停止接单、硬截止必填，两个时刻须在窗口内且硬截止不早于停止接单，硬截止可等于窗口结束；`--stop-accepting` 等只用于 window-loop；update 只给其中一项时其余沿用当前值） |
+| `--project <id>` `--max-tasks 1-20` / `--max-tasks-per-run` | `target: {type: TASK_FILTER, projectId, maxTasksPerRun}`（两个选项同一字段，只能给一个；window-loop 下上限 1000 = 整个长运行累计领取数） |
+| `--spawn-max-per-run 1-1000` `--spawn-max-depth 0-3` `--spawn-max-priority low\|medium\|high` `--spawn-require-link true\|false` | `spawnLimits: {maxPerRun, maxDepth, maxPriority, requireLink}`（AI 自建任务限额，只发给出的字段；缺省取后端默认 1000 / 1 / medium / true；AI 员工 Key 不能写自动化，`2703`） |
+| `--tags a,b` `--priority high,urgent` `--executor <AI 员工 ID>` 或 `--task-filter '<json>'` | `target.taskFilter: {labels, priorities, executorEmployeeId}`（二选一；`--task-filter none` 清空） |
+| `--budget-tokens N` `--daily-budget-tokens N` | `budget: {runTokenBudget, dailyTokenBudget}`（`unlimited` = 不限；后端整段替换，只给一个时另一个按"不限"保存；单次 ≤ 当日） |
+| `--billing org-pool\|byok` | `billing: {subject: ORG_POOL\|BYOK}` |
+
+`--trigger event` 在 CLI 端直接拒绝（「第二期」，后端 EVENT 只能存草稿不能启用）。
+
+业务错误码（`AutomationErrorEnum`，按消息里的 KEY 区分同码）：`1001` 参数不合法 / `EVENT_TRIGGER_PHASE2` 第二期、`1002` 不存在、`1006` 同名、`2004` 无权（owner/admin）、`2702` 状态不允许、`2703` AI 员工 Key 只读、`2704` 计费主体不可用、`2705` 目标无效、`2706` 触发器不合法、`2707` 有未结束运行不能删、`2708` 已有进行中运行、`2709` 预算用尽、`2710` 无可用 Runner、`2711` 无待执行任务、`2712` 无 DEV 岗位 AI 员工、`2724` 预算不合法（window-loop 下步骤超时不能超过由硬截止推导的运行时限）、`2726` 目标类型不支持。window-loop 的 `1001` 形如 `INVALID_FIELD: trigger.hardDeadlineAt: …`，原样附在提示后。草案命令另有：`1002` 草案不存在、`2000` 不是启用人也不是 owner/admin、`2702` 草案已不是待处理、`2703` AI 员工 Key。
+退出码：0 成功；3 跳过 / 冲突（`2702 2708 2709 2710 2711`，以及 `run --wait` 未开始）；1 其他错误。所有命令支持 `--json`。
+
+```bash
+good7ob automation create --name "夜间开发" --project 7 --trigger cron --cron "0 22 * * 1-5" --tags auto --budget-tokens 200000 --daily-budget-tokens 1000000
+good7ob automation update 12 --every weekly --weekday 1,3 --at 23:00
+good7ob automation preview --every monthly --day last --at 23:00 --timezone Asia/Shanghai
+good7ob automation run 12 --wait; echo $?      # 0 已开始 / 3 跳过或冲突 / 1 错误
+good7ob automation plans --source manual
+```
+
+---
+
 ## trace — 追溯关系
 
 API 端点前缀：`/forge/trace-links`（需登录 + 产品所属组织成员）。关系有方向：`source —linkType→ target`。
@@ -1197,6 +1312,7 @@ API 端点前缀：`/templates`（管理端 `/admin/templates`），设计见 `d
 | 命令 | 说明 |
 |------|------|
 | `template review add <id> --rating <1-5>` | 评价（已评价则覆盖）；`--comment`（≤1000）。只有安装 / 使用过该模板的用户可评，且不能评价自己的模板（`2000`） |
+| `template review get <id>` | 我对该模板的评价（`GET /templates/{id}/reviews/mine`）；还没评价过输出「你还没有评价过」，`--json` 输出 `null` |
 | `template review list <id>` | 评价列表（最新在前）；`-p` `--page-size` |
 | `template review rm <id>` | 删除自己的评价（之后可重评） |
 
@@ -1222,12 +1338,12 @@ API 端点前缀：`/templates`（管理端 `/admin/templates`），设计见 `d
 | `template install <id>` | 安装（幂等；评价资格的来源之一）；`--org <orgId>` 装到组织范围（须是活跃成员，默认个人范围）`--version x.y.z`（须发布过，默认当前已发布版本）`--with-deps` 把缺失 / 过旧的可安装依赖同事务装上。输出「已安装 / 已是安装状态（未变化）」、有新版本时提示、依赖检查表 |
 | `template uninstall <id> [--org <orgId>]` | 卸载（软删除，**保留实例**；没装过也成功，提示未变化） |
 | `template installed` | 我的安装（个人 + 我所在组织，最近的在前）；`--org` `-p` `--page-size`。模板已不可见时显示 `（已不可见）` 与 `—` |
-| `template use <id> --org <N> --product <N>` | 实例化。`--version x.y.z` `--module <id>` `--suite <id>` `--start <yyyy-MM-dd>` `--end <yyyy-MM-dd>` `--var name=value`（可重复）或 `--vars-file vars.json`（二选一）`--with-deps` `--dry-run` `--out <file>` `--force`。输出实例、产出对象（类型 / ID / 名称 / 引用）与 warnings；文档型模板（UI / API / DB / ARCH / AI_PROMPT / AGENT_SKILL）直接打印渲染出的正文，`--out` 改写入文件 |
+| `template use <id> --org <N> --product <N>` | 实例化。`--version x.y.z` `--module <id>` `--suite <id>` `--start <yyyy-MM-dd>` `--end <yyyy-MM-dd>` `--var name=value`（可重复）或 `--vars-file vars.json`（二选一）`--with-deps` `--dry-run` `--out <file>` `--force` `--idempotency-key <key>`。**幂等**：每次都会带幂等键（不给就自动生成 UUID），超时 / 网络错误后用**同一个键**重试，服务端返回首次结果而不重复创建（键限 `A-Za-z0-9_.:-`、≤64，每用户唯一，同键换模板 `1001`）；超时错误信息里会打印该键。输出实例、产出对象（类型 / ID / 名称 / 引用）与 warnings；文档型模板（UI / API / DB / ARCH / AI_PROMPT / AGENT_SKILL）直接打印渲染出的正文，`--out` 改写入文件 |
 | `template use <id> … --dry-run` | **预演，不创建任何东西**：只发 GET（模板 + 版本、`dependencies/check`），按该版本的变量定义在本地校验变量（类型 / 必填 / enum / ≤5000 字符 / ≤50 个）、补全默认值，本地单趟渲染（≤2 MB）并显示「将创建什么」。列出会导致失败的问题（缺必需依赖、TASK 缺 `--module`、RELEASE 渲染出的 version 为空、模板未发布…）与被忽略的选项；`--json` 含 `ready` / `issues` / `variables`（规范化后的值）/ `renderedContent`。组织成员资格、产品 / 模块 / 用例目录归属、渲染结果的类型结构校验只有服务端能判断，输出会明说「未验证」 |
 | `template deps <id>` | 依赖检查（只读）：每个依赖的类型 / 最低版本 / 已装版本 / 最新发布 / 状态（OK、缺失、过旧、不可用）/ 可安装 / 深度 / 被谁依赖；`--org` `--version` |
 | `template instances` | 我创建的实例（最新在前，不含渲染结果）；`--template <id>` `--type <T>` `--org` `--product` `--package <id>` `-p` `--page-size` |
 | `template instance <id>` | 一个实例：变量、产出对象、渲染结果（文档全文；结构化内容只显示前 60 行，完整用 `--json`）；`--out <file>` `--force` |
-| `template package use <packageId> --org <N> --product <N>` | 一次实例化整个包（按条目顺序、**整包一个事务**，任何一项失败整包回滚，合计创建 ≤1000 个对象）。`--module` `--suite` `--start` `--end` 是各条目的默认值；`--var` / `--vars-file` 是**共享变量**（只投给定义了该名字的模板，没有任何条目定义的名字服务端 1001）；`--item <templateId>:<name>=<value>`（可重复）覆盖某个条目的变量，按该模板自己的定义严格校验；`--with-deps` |
+| `template package use <packageId> --org <N> --product <N>` | 一次实例化整个包（按条目顺序、**整包一个事务**，任何一项失败整包回滚，合计创建 ≤1000 个对象）。`--module` `--suite` `--start` `--end` 是各条目的默认值；`--var` / `--vars-file` 是**共享变量**（只投给定义了该名字的模板，没有任何条目定义的名字服务端 1001）；`--item <templateId>:<name>=<value>`（可重复）覆盖某个条目的变量，按该模板自己的定义严格校验；`--item-opt <templateId>:<module\|suite\|start\|end>=<值>`（可重复）逐项覆盖 module/suite/日期（优先于默认值）；`--with-deps`；`--idempotency-key <key>` 同 `template use`（重试返回首次的整包结果，warnings 不保留） |
 | `template upgrade <instanceId>` | 升级提示（只读）：当前版本 / 最新已发布版本，有新版本时显示差异（新增 `+` / 修改 `~` / 删除 `-`，同 `template diff`），并说明「**已有实例与它创建的业务对象不会被自动修改**；如需使用新版本，请用新版本重新实例化」。模板已下架 / 归档 / 不可见时显示原因 |
 | `template upgrade <instanceId> --preview` | 用实例**保存的变量**（`--var` / `--vars-file` 可覆盖）渲染目标版本（`--version x.y.z`，默认最新已发布），**不创建对象、不改实例**；新版本新增的必填变量没有值时服务端 1001 并指出变量名；`--out` `--force` |
 
@@ -1240,6 +1356,18 @@ API 端点前缀：`/templates`（管理端 `/admin/templates`），设计见 `d
 **超时与重试：** 实例化是事务性的，但**不是幂等的**（重复调用会再建一份）。客户端超时（120 秒）或网关 502 / 503 / 504 时提示「服务端可能已执行，请先用 `template instances` 核对，勿盲目重试」。业务错误（HTTP 200 + 非 200 `code`）不带此提示。
 
 T2 错误码含义：`1000` 缺 `--org` / `--product` / TASK 缺 `--module`；`1001` 变量缺失 / 未知 / 类型不符、目标模块或用例目录不属于该产品、渲染结果不合法或超 2 MB、超出数量上限；`1002` 模板 / 版本 / 包 / 实例不存在或不可见，**或产品不存在 / 不属于该组织**（不区分二者）；`1003` 非免费；`1006` RELEASE 版本号重复；`1007` 未发布 / 已下架 / 已归档、缺必需依赖（可加 `--with-deps`）、包条目不满足版本约束、该类型暂无实例化处理器；`2000` 不是目标组织的活跃成员。
+
+### 生效模板与模式设置
+
+API 端点：`/templates/settings`（prd-0091 FP-23）。每个范围（组织 / 项目 / 产品 / 个人 / AI 员工）按类型设置「生效模板」，组织、项目、产品层另有模式 `enforce`（强制）/ `recommend`（推荐），个人与 AI 员工没有模式。下面三条命令共用：`--scope org|project|product|user|ai-employee`、`--id <范围对象 id>`（user 不用；org 可只写 `--org`）、`--org <组织 id>`（project / product / ai-employee 必填）。类型 `--type` 为 TASK|PRD|UI|API|DB|ARCH|OTHER|TEST|RELEASE（不区分大小写）；项目只有 TASK，产品没有 TASK。
+
+| 命令 | 说明 |
+|------|------|
+| `template setting get --scope <s> [--id <id>] [--org <orgId>] [--type T]` | 各类型的本层设置、模式，以及当前**最终生效**结果（生效层：组织强制 / 项目·产品强制 / 项目·产品推荐 / 个人 / 组织推荐 / 未设置；模板、版本、模式）。组织已强制该类型时标「组织已强制，只读」并列出组织所选模板；本层设置失效（模板下架等）标「已失效，视为没设」；被跳过的强制层也会列出。`--json` 原样输出 |
+| `template setting set --scope <s> ... --type T --template <id> [--mode enforce\|recommend]` | 设置或替换；不带 `--mode` 时沿用已有模式，新设置默认 recommend；个人与 AI 员工带 `--mode` 会在本地被拒 |
+| `template setting clear --scope <s> ... --type T` | 清除（幂等） |
+
+写权限：组织、项目、产品、AI 员工仅组织 owner/admin；个人仅本人；读权限为组织成员 / 本人。错误码提示：`2000` 没有权限（需组织 owner/admin）；`1007` 组织已强制，项目 / 产品不能改；`1001` 类型 / 范围 / 模板不符（原样带上后端消息）；`1002` 对象不存在或不属于该组织。个人产品、个人项目（无组织）不支持设置。
 
 ### 管理端审核（平台管理员）
 
@@ -1274,7 +1402,7 @@ good7ob template deps 4 --org 3                     # 依赖检查
 good7ob template use 4 --org 3 --product 9 --module 55 --var feature=登录 --dry-run   # 预演，不创建
 good7ob template use 4 --org 3 --product 9 --module 55 --var feature=登录 --with-deps
 good7ob template use 8 --org 3 --product 9 --var title=登录接口 --out ./api.md        # 文档型：正文写入文件
-good7ob template package use 5 --org 3 --product 9 --module 55 --var project_name=商城 --item 4:owner=张三
+good7ob template package use 5 --org 3 --product 9 --module 55 --var project_name=商城 --item 4:owner=张三 --item-opt 4:module=56 --item-opt 7:suite=3
 good7ob template instances --product 9 && good7ob template instance 31
 good7ob template upgrade 31 && good7ob template upgrade 31 --preview --var owner=张三
 GOOD7OB_API_KEY=<管理员 token> good7ob template admin reviews
@@ -1285,7 +1413,7 @@ GOOD7OB_API_KEY=<管理员 token> good7ob template admin reject 9 --reason "缺�
 
 ## pm activity — 任务 / 项目动态
 
-API 端点：`GET /progress/tasks/{id}/activities`、`GET /progress/projects/{id}/activities`、`POST /progress/tasks/{id}/activities`（prd-0092 FP-6，`api-0092`）。动态是 append-only：没有删除 / 编辑接口，写错的 NOTE 只能再写一条 NOTE 说明。
+API 端点：`GET /progress/tasks/{id}/activities`、`GET /progress/projects/{id}/activities`、`POST /progress/tasks/{id}/activities`、`DELETE /progress/tasks/{id}/activities/{activityId}`（prd-0092 FP-6，`api-0092`，删除见 `rp-pm-activity-0047`）。动态基本是 append-only：没有编辑接口，系统自动产生的动态不能删；只有自己手动写的 NOTE / REPORT_UPLOADED 可以用 `delete` 物理删除（写错的内容也可以再写一条 NOTE 说明）。
 
 | 命令 | 说明 |
 |------|------|
@@ -1293,6 +1421,7 @@ API 端点：`GET /progress/tasks/{id}/activities`、`GET /progress/projects/{id
 | `pm activity ... --since <id> [--limit n]` | **游标模式**：只取 `id > since` 的动态（`--since 0` 从头开始），`--limit` 1–200（默认 50）；不能与 `--page/--page-size` 同用，`--limit` 也只在游标模式有效 |
 | `pm activity --project <id> [--type a,b] [--actor USER\|AGENT\|SYSTEM]` | 只支持 `--project` 的过滤：`--type` 逗号分隔的动态类型（不区分大小写，CLI 转大写去重后作 `types` 发送）；`--actor` 来源类型 |
 | `pm activity post --task <id> --summary <text> [--type NOTE\|REPORT_UPLOADED] [--url <https-url>]` | 写一条手动动态：`--summary` 必填 ≤500 字符；`--type` 默认 `NOTE`；`--url` 必须 `https://` 开头，存入 `metadata.url` |
+| `pm activity delete <动态号> --task <任务号> [--json]` | 删除自己写的手动 NOTE / REPORT_UPLOADED（物理删除，不可恢复）；`<动态号>` 与 `--task` 都必填且是正整数；系统自动动态、别人或 AI 员工写的动态 → `2000` / `1001`；动态不在该任务下按不存在处理（`1002`）；输出被删动态的摘要，`--json` 输出其完整内容 |
 
 文本输出为表格（ID、时间、来源、渠道、类型、任务、摘要）+ 表尾 `nextSinceId=… hasMore=…`（下一次 `--since` 直接用 `nextSinceId`）；来源列显示 `actorName`，没有名字时显示 `actorType:actorId`。摘要 / 来源 / 任务名等用户文本经 `stripControl` 剥离控制字符；`--json` 原样输出响应（`{items, nextSinceId, hasMore}` / 新建的 ActivityVo）。
 业务错误码：`1000` 缺参、`1001` 参数不合法（类型 / actorType 未知、sinceId / limit 越界、summary 超长、url 非 https）、`1002` 任务 / 项目不存在或不属于你所在的组织、`2000` 无权限（AI 员工能力范围不含 `task_read` / `comment`，或任务在其产品范围之外）、`999/401` 未登录。所有参数在调用 API 前于 CLI 端校验，错误不发请求。
@@ -1304,6 +1433,7 @@ good7ob pm activity --task 7 -p 2 --page-size 50
 good7ob pm activity --project 1 --since 120 --json
 good7ob pm activity post --task 7 --summary "已联调完成，等待验收"
 good7ob pm activity post --task 7 --type REPORT_UPLOADED --summary "测试报告" --url https://files.example.com/r.pdf
+good7ob pm activity delete 13492 --task 7
 ```
 
 ---
@@ -1350,6 +1480,48 @@ good7ob org ai-employee key disable 58 7 && good7ob org ai-employee key enable 5
 
 ---
 
+## heartbeat — 本地 Agent 在线心跳
+
+让网站上的 AI 员工在本地 Agent 运行时显示「工作中」而不是「空闲」（prd-0092 FP-17）。**只接受 AI 员工的 Key**（员工取自 Key；用 `good7ob whoami` 确认身份是 AI 员工）。
+
+| 命令 | 说明 |
+|---|---|
+| `heartbeat start [--pid <pid>] [--runner-id <id>] [--slots <n>] [--env <tags>]` | 先上报一次，再启动后台循环（每 30 秒），监视的 Agent 进程退出时循环自行结束；同一进程已有循环则不重复启动。`--pid` 默认是父进程，在 hook 脚本里要显式传长期存活的 Agent 进程。Key 被拒绝（401 / 403 / 404 / 非员工 Key）时报错且不启动。带 Runner 参数时心跳同时续 Runner 在线键与租约（prd-0136 `rp-auto-sched-0010`） |
+| `heartbeat stop [--pid <pid>]` | 停止该 Agent 的循环；本机没有其他会话在为同一员工上报时才立即下线。Runner 循环总是带 `?runnerKey=&runnerId=` 下线（释放未领取的分配） |
+| `heartbeat beat [--runner-id <id>] [--slots <n>] [--env <tags>] [--json]` | 手动上报一次（调试）；响应里的 `stopStepIds` 会打印出来 |
+| `heartbeat status [--json]` | 列出本机运行中的心跳循环，含每个循环代表的 Runner（id / slots / env） |
+
+Runner 参数（prd-0136 FP-2）：`--runner-id` 指定 Runner；只给 `--slots` / `--env` 时取 `agent listen` 注册在 `~/.good7ob/agent-state.json` 里的 Runner，没有则报错。不带任何 Runner 参数 = 旧行为，只续员工在线标记，不改 Runner 属性。请求体：`{ runnerId, runnerKey, slots?, envTags? }`；`--slots` 1~8，`--env` 为 `dev,test,prod` 的子集。`agent listen` 内部复用同一个心跳循环（进程内），不再另起一个。
+
+后端 90 秒内没有收到心跳就把员工视为不在线，所以 Agent 崩溃也会自动变回空闲。循环状态文件在 `~/.good7ob/heartbeat/<agentPid>.json`。
+
+## run — 自动化运行与步骤回报
+
+prd-0137（想法 #188，任务 #2226），后端 #992：`/api/v1/orgs/{orgId}/runs/…`。平台不执行步骤，步骤数据都由 Runner 经 CLI 回报。
+
+**默认值**：Runner 侧命令的 `--run / --step` 缺省取本地工作槽（`~/.good7ob/agent-state.json`，`agent listen / next` 领取调度分配时写入 `assignmentId / runId / stepId / nodeCode`，有则带 `orgId`）。只给 `--step` 且等于槽里的步骤时补 `--run`，反之亦然；其他步骤必须两者都给。组织：`--org-id` → 槽里该步骤的组织 → `GOOD7OB_ORG_ID` → `config set org-id` → 槽记录的本机组织（指定了其他步骤时）→ Key 唯一所属组织。
+
+| 命令 | 说明 |
+|---|---|
+| `run log append [--run --step] (--file <path> \| --stdin \| --text "…") [--seq N]` | 先本地脱敏（Key / token / 密码 / Bearer / 私钥 / URL 凭据 → `***`），按 ≤ 1 MB 切段（尽量在换行处、不切断多字节字符），以 JSON `{seq, content}` 逐段 `POST …/logs`。序号：`--seq` 优先；槽里的步骤用槽内计数器 `logSeq` 续号（该槽首次上传先 `GET …/logs?limit=1` 取服务端最后一段，避免重领同一步骤时覆盖），其他步骤从服务端最后一段 +1。计数器在发送前推进；中途失败提示「原命令加 `--seq <首段>`」重试（同 seq 幂等，已存的段返回 duplicate）。本地上限 100 MB，单步 50 MB 由服务端 `2722` 截断 |
+| `run step done [--run --step] [--summary "…"] [--result completed\|partial] [--pr <url>]… [--tokens N\|json] [--artifact <type>:<ref>]… [--from-git <base> \| --files <json\|@file>] [--branch] [--commit-range]` | `POST …/done`，body `{summary, prUrls, artifacts, tokens, files, branch, commitRange}`。`--result partial` 后端无字段，以 `[partial] ` 前缀写入摘要；`--tokens N` 记为 `{input: N}`，精确时给 JSON `{"input","output","cacheRead","cacheWrite"}`。成功且是槽里的步骤 → 槽置空闲。输出下一步 / 任务状态 / 运行状态 |
+| `run step fail [--run --step] --reason "…" [--retryable] [--code <code>] [--message "…"]` | `POST …/fail` `{reason: <失败码>, message}`。失败码：`--code`；或 `--reason` 本身就是失败码（`TEST_FAILED` / `REVIEW_FAILED` / `AGENT_ERROR` / `BLOCKED` / `OTHER`）；否则 `--retryable` → `AGENT_ERROR`，不带 → `OTHER`，`--reason` 文字作为说明。`TEST_FAILED` / `REVIEW_FAILED` 触发后端返工（输出返工步骤） |
+| `run tool-calls append [--run --step] --file <jsonl>` | 每行 `{tool, startedAt, durationMs, ok, note}`（也接受 `toolName / result / summary`）→ `{toolName, startedAt, durationMs, result: ok\|error, summary}`；note 脱敏并截到 200 字；每 500 条一次请求；错误行报行号 |
+| `run files report [--run --step] (--from-git <base> \| --files <json\|@file>) [--pr <url>] [--branch] [--commit-range]` | `git diff --numstat -z -M <base>...HEAD` + `--name-status` 得到 `{path, changeType A/M/D/R, linesAdded, linesDeleted, oldPath?, prUrl?}`，只发路径与行数，**不发文件内容**；二进制计 0；分支默认当前分支，commit 范围默认 `merge-base..HEAD`（只含已提交改动）。超过 2000 条提示服务端截断 |
+| `run artifacts add [--run --step] --type <type> --ref <id\|url> [--title]` | `POST …/artifacts` `{type, id \| url, title}`；`PR` → `PULL_REQUEST`；类型闭集 `PULL_REQUEST / REVIEW_REPORT / TEST_CASE / TEST_RUN / SCREENSHOT / BUG / REPORT / EXTERNAL / PRD / DESIGN / DOC / DELIVERABLE_PACKAGE / GATE_RESULT / ACCEPTANCE_RECORD / RELEASE / DEPLOY_RECORD`（否则 `2727`）；幂等 |
+| `run list [--automation] [--project] [--status] [--page] [--page-size]` | 组织运行列表（默认近 90 天）；状态 `queued / running / paused / awaiting_approval / succeeded / failed / cancelled` |
+| `run show <runId>` | 运行头、合计 token / 成本、等待原因、可执行操作、步骤表 |
+| `run logs <runId> [--step <id>] [--after <seq>] [--limit N] [--follow]` | 不给 `--step` 取执行中的步骤，否则最后一个有日志的步骤；先显示最近约 200 KB。`--follow` 每 10 秒轮询 `GET /stream?since=`：打印新事件，对 `lastLogSeq` 前进的步骤按游标 `GET …/logs?after=` 取新段（其他步骤从当前末尾开始，新步骤从头），运行终结后退出 |
+| `run pause \| resume <runId>`、`run halt <runId> [--reason]`、`run cancel \| abandon <runId> --reason "…"` | 先 `GET /runs/{id}` 读 `version`，再 `POST /{op}` `{version, reason?}`；`2723` 版本冲突提示重新执行 |
+| `run step retry <runId> <stepId>` / `run step reassign <runId> <stepId> [--employee <id>] [--reason]` | 重跑带 `version`；改派释放租约后重新决定或指定员工 |
+
+**与既有命令的衔接**
+
+- `agent done <taskId>`：槽是该任务且带 `stepId` 时改为 `run step done`（可带 `--summary` / `--pr`），不再 `PUT /progress/tasks/{id}`（任务状态由运行引擎推进；`--status` 此时不使用并提示）；`--no-step` 保留旧路径（后端按任务状态兜底推进步骤）。回报失败时不清槽。
+- `log save`：新增 `--run-id / --step-id / --node-code`；都不给时，若槽带步骤且 `--task-id` 未给或等于槽里的任务，自动带上槽里的 `runId / stepId / nodeCode`（未给 `--task-id` 时同时带 `taskId`），stderr 提示；`--no-run-link` 关闭。后端校验步骤属于该任务（否则 `1001`）。
+
+**错误码**：`2718` 步骤回报只接受 AI 员工 Key；`2000 STEP_NOT_HELD` 步骤不是本员工持有（已改派 / 租约收回，提示 `agent reset --keep-runner`）；`2000 RUN_NOT_VISIBLE` 无权查看；`2719` 步骤结束超过 10 分钟；`2722` 单步日志超过 50 MB；`2703` AI 员工 Key 不能操作运行；`2723` version 冲突；`2720 / 2721` 不能重跑 / 达到重试上限；`2725` 只有已暂停的运行可放弃；`2727` 产物类型不在闭集。
+
 ## worktree — 本机 worktree 占用登记
 
 本机多个 agent 并行时，登记「哪个任务占用哪个 git worktree 路径」，抢占同一路径时提前报冲突（prd-0098）。
@@ -1361,6 +1533,182 @@ good7ob org ai-employee key disable 58 7 && good7ob org ai-employee key enable 5
 | `worktree heartbeat --task <id> [--pid <pid>] [--json]` | 刷新心跳；没有记录时非 0 退出 |
 | `worktree release --task <id> [--json]` | 释放占用；没有记录时幂等（0 退出） |
 | `worktree list [--all] [--json]` | 默认先清理失效记录（pid 不存在或心跳超过 240 分钟）并落盘；`--all` 不清理，失效记录标「疑似失效」 |
+
+---
+
+## test-run — 测试运行上传
+
+API 端点：`POST /qc/runs/import`（multipart）、`GET /qc/runs/latest`（N-9，想法 #194，prd-0082 FP-17 `rp-qc-test-0106`～`0118`）。`good7ob test-run upload|latest` 与 `good7ob qc run upload|latest` 是同一实现；分步上报仍用 `qc run start / report / attach / finish`。
+
+| 命令 | 说明 |
+|---|---|
+| `test-run upload --project <id> --type <unit\|api\|e2e\|regression> --report <file> [--format playwright\|junit\|g7b] [--screenshots <dir>] [--run <runId> --step <stepId>] [--task <id>] [--test-round <planId>] [--product <id>] [--env dev\|test\|staging\|prod] [--build <ref>] [--auto-bug] [--json]` | 一次导入：开始运行 → 上报结果 → 上传截图 → 结束（失败按项目设置建 Bug，`--auto-bug` 显式要求建；带 `--step` 时挂到自动化步骤）。输出 运行号、通过 / 失败 / 跳过、未匹配用例数、证据数、新建 / 复用 Bug、门禁结论 |
+| `test-run latest [--project <id>] [--task <id> \| --step <stepId>] [--json]` | 最新测试运行（同一来源引用下完成时间最晚的一次）：统计、失败用例、证据；没有时输出「暂无测试运行」 |
+
+**本地处理（上传前）**
+
+- 格式：`--format` 优先；否则 `.xml` 或以 `<` 开头 → JUnit（根须为 `<testsuites>` / `<testsuite>`）；JSON 含 `suites` → Playwright；`[{caseId, result}]` 或 `{results:[…]}` → g7b（`qc run report` 的格式）。识别不了直接报错，不发请求。
+- 预检：报告 ≤ 20 MB、≤ 2000 条结果；`--type` / `--env` 取值、ID 为正整数、`--run` 与 `--step` 成对。
+- 截图：递归收集目录内 png / jpg / jpeg / gif / webp；单张 > 20 MB 跳过并警告，合计 > 200 MB 的部分跳过，每条用例 ≤ 20 张，非图片文件（trace.zip、视频）不上传并提示改用 `qc run attach`。
+- 截图 → 用例：按 Playwright 报告里 `results[].attachments[].path` 匹配（先比绝对路径；报告来自 CI 等其他机器时比「结果目录/文件名」两段，唯一才算）；对上的写进 `meta.evidenceMap`，对不上的由服务端按文件名（`<结果目录>__<文件名>`）前缀匹配。
+
+**请求（multipart）**：`meta`（JSON）`{projectId, productId?, testType, source: CLI|AUTOMATION_STEP, runId?, stepId?, taskId?, planId?, environment?, envTag?（同 --env）, buildRef?, reportFormat: playwright_json|junit_xml|g7b_json, autoBug?, evidenceMap?: [{file, kind: "screenshot", caseName?, titlePath?, specFile?}]}`；`report` 报告文件；`evidence` 0..n 张截图。超时 5 分钟。
+
+**退出码**：0 全部通过；2 上传成功但有失败；1 参数 / 解析 / 上传错误（含服务端 `2728` 报告解析失败）。
+
+```bash
+good7ob test-run upload --project 7 --type e2e --report playwright-report.json --screenshots test-results --run 31 --step 32
+good7ob test-run upload --project 7 --type api --report build/test-results/junit.xml --env test --build $(git rev-parse --short HEAD)
+good7ob test-run latest --step 32
+```
+
+## uc — 用户用例
+
+用户用例管理（prd-0180，契约 backend `docs/api/api-0180-use-case-management.md`）。`<uc>` 写 `UC-12`（产品内编号，需要 `--product` 或 `GOOD7OB_PRODUCT_ID`）或数字 id；`--product` 缺省读 `GOOD7OB_PRODUCT_ID`。所有命令都带 `--json`，并给请求加 `X-Client-Channel: cli`（动态里记为 CLI 来源）。查看需产品所属组织成员，编辑需组织 owner/admin；AI 员工 Key 暂时一律无权（#2357 之前）。
+
+| 命令 | 说明 |
+|---|---|
+| `uc list [--priority P0\|P1\|P2] [--actor <id>] [--sub-module <id>] [--channel <c>] [--status <列表>] [--gap <列表>] [--release <id>] [--milestone <id>] [--sort code\|priority\|status] [--order asc\|desc] [--page <n>] [--size <n>]` | 用例列表（默认按编号升序），每行带派生状态、缺口标记、流程图状态。`--status`（NOT_STARTED/PARTIAL/AVAILABLE/VERIFIED）和 `--gap`（缺口码，如 NO_ENTRY、TEST_FAILED、DIAGRAM_NOT_FRESH）可逗号分隔，满足其一即可，大小写不敏感；带它们或 `--sort status` 时服务端要先派生，范围内超过 2000 条返回 15014，加 `--priority` / `--sub-module` / `--release` / `--milestone` 缩小范围 |
+| `uc status <uc>` | 派生状态（未开始/部分/可用/已验证）及原因、逐渠道可达性（缺入口声明 / 承载 FP 未完成 / 承载 FP 已失效）与入口、缺口标记、已验证还缺哪几条（测试 / 流程图）、include 的用例状态；`--json` 原样输出 |
+| `uc metrics [--release <id>] [--milestone <id>]` | 完成度指标：先单独突出 P0，再 P1 / P2 / 合计；显示可用率、已验证率（0～1 小数显示为百分比，用例数为 0 时显示「—」不是 0%）和四种状态的数量分布。实时计算、没有历史，只作参考，不接审批或质量门禁 |
+| `uc gaps [--release <id>] [--milestone <id>]` | 缺口清单：P0 且状态为部分 / 未开始的用例，带缺口标记和「已通：API；缺：Web」 |
+| `uc show <uc>` | 详情：渠道与入口声明（未声明入口的渠道标 ⚠）、关联 FP（含失效原因）、测试用例及最近结果、四个方向的关系 |
+| `uc add --actor <id\|名称> --goal <文本> --priority <P0\|P1\|P2> --channel <WEB,APP,CLI,MCP,API> [--sub-module] [--note] [--release] [--milestone]` | 创建用例 |
+| `uc update <uc> [--actor] [--goal] [--priority] [--sub-module] [--note] [--release] [--milestone] [--clear sub-module,note,release,milestone]` | 修改。后端 PUT 是整体替换，所以先 GET 当前值、合并、再 PUT；没给的字段保持原值，要清空用 `--clear`；什么都没给不发请求 |
+| `uc delete <uc> [--confirm]` | 软删除。被其他用例 include/extend 引用时服务端返回 15007 并列出引用方，确认后加 `--confirm` 重发 |
+| `uc actors list\|add <名称>\|rename <id> <名称>\|disable <id>\|enable <id>\|delete <id>` | 产品的用例角色清单（被未删除用例引用的角色不能删，只能停用） |
+| `uc link-fp <uc> <fp>` / `uc unlink-fp <uc> <fp>` | 关联 / 取消关联 FP；`<fp>` 是 id 或编号（如 `fun-org-0001`，通过候选搜索按编号精确匹配） |
+| `uc link-test <uc> <用例>` / `uc unlink-test <uc> <用例>` | 关联 / 取消关联测试用例（id 或用例编号） |
+| `uc entry add <uc> --channel <c> --ref <入口> --fp <fp>` / `uc entry remove <uc> <entryId>` | 入口声明（承载 FP 必须已关联） |
+| `uc channels set <uc> <WEB,CLI,...>` | 设置要求渠道（完整集合；去掉的渠道其入口声明作废） |
+| `uc relation add <uc> --type include\|extend --target <uc> [--when <触发条件>]` / `uc relation remove <uc> <relationId>` | include / extend 关系；`<uc>` 是主语（`UC-4 extend UC-1`），extend 必须带 `--when`，include 不能带 |
+| `uc candidates fp [关键词]` / `uc candidates test [关键词]` `[--limit 1-50]` | 搜索可关联的 FP（含已取消/已移除并标失效）/ 测试用例（带最近结果） |
+| `uc diagrams <uc>` / `uc overviews` | 流程图 / 总图清单及新鲜度（最新、图已过期、未渲染） |
+| `uc push <uc> <源码文件> --type SEQUENCE\|ACTIVITY [--name <名称>]` | 本机渲染 PNG，**成功后才**提交源码 + 渲染记录 + PNG（一次 multipart）。渲染失败：打印 PlantUML 的报错与行号，不发任何请求，退出码非 0。`--name` 缺省取文件名；同用例内按名称找图，没有就新建、源码变了就追加版本 |
+| `uc render [--overview <key\|all>] [--diagrams] [--uc <uc>] [--all]` | 渲染并上传全部「过期或未渲染」的图（流程图 + 总图）；`--overview` / `--diagrams` / `--uc` 指定范围，`--all` 连已最新的一起重渲染。每张图独立成败，成功的保留，失败的逐张列出原因，任一失败则退出码非 0。上传遇 15013（数据已变）自动重新取源码再渲染一次 |
+| `uc import <文件或目录…> --priority P0\|P1\|P2 --channels WEB,APP,... [--product] [--submodule <id>] [--apply] [--verbose] [--json]` | 导入存量 PlantUML 用例图（prd-0180 FP-12）。**默认只预览**，加 `--apply` 才写入。详见下节「uc import」 |
+
+状态、缺口和度量都是服务端调用时现算的（不存储）；`metrics` / `gaps` 与带状态筛选的 `list` 一样，范围内用例超过 2000 条时报 15014，CLI 提示加筛选条件缩小范围。
+
+### uc import（存量用例图导入）
+
+`good7ob uc import <文件或目录…>`：把仓库里存量的 PlantUML 用例图（如 `./diagrams/*.puml`）导入为用例（`rp-ucase-0085`～`0092`）。
+
+- **只在本机做文本处理**：不渲染、不上传 `.puml` / `.png`、不执行任何 PlantUML 指令（`!include` 等当作普通行跳过）。目录**递归**查找，只收 `.puml`；显式给的非 `.puml` 文件算读取失败。
+- **只认三类行**：`actor "名称" as 别名`、`usecase "名称" as 别名`、`角色别名 --> 用例别名`（后面可带 `: 标签`）；`A ..> B : <<include>>` 导入为 include 关系（同一角色的两条用例之间各建一条）；`<<extend>>` 因缺触发条件不导入并写进报告；`rectangle` / `package` 分组、`note` 和其余虚线依赖（「基于」「审批对象」…，包括标签里写着 include / extend 但没有 `<<>>` 的）不转换，写进相关用例的补充说明。
+- **映射**：角色名取 actor 名称首行（同名角色复用，忽略大小写与空白；没有则新建）；目标取用例名称（换行改空格；超过 200 字报错、不截断）；一个节点连了多个角色，每个角色各建一条；没连角色的节点不导入并列出。
+- **必填不猜**：缺 `--priority` 或 `--channels` 直接拒绝（不读文件、不发请求）。`--submodule <id>` 可选，不给则「未分模块」。
+- **预览 / 写入**：预览列出将创建、将跳过（重复）、无法解析的行（带文件名和行号）；用产品的角色清单和用例列表做本地预判，连不上后端时仍能预览并明确提示「未做重复预判」。`--apply` 才创建，走与 `uc add` 相同的服务端校验和权限；服务端返回 15001（重复）计为「跳过」，**以服务端为准**；已有用例不会被修改。
+- **来源**：每条用例的补充说明记录「导入自 文件名」、图标题（含括号里的依据）、所在分组；**不关联 FP**，导入后带「未关联 FP」缺口，待人关联。「导入自 <文件>」的动态没有单独接口，由服务端的「创建用例」动态（来源 CLI）加补充说明承担。
+- **退出码**：无法解析的行、没连角色的节点、extend 都不算失败；有文件读取失败、或 `--apply` 时有创建失败（非重复）→ 退出码 1，成功的保留，失败的逐条列出。`--verbose` 逐条明细，`--json` 机读。
+
+### 本机渲染与安全
+
+渲染只发生在本机，不使用任何在线 PlantUML 服务，也不依赖后端渲染。依赖不随 CLI 打包：PlantUML、Graphviz（`dot`）、Java。渲染命令默认 `plantuml`，用 `GOOD7OB_PLANTUML_CMD` 覆盖（如 `java -jar /path/plantuml.jar`、`docker run --rm -i plantuml/plantuml:latest`）。
+
+- 安全档位固定 **SANDBOX**：渲染子进程环境里强制 `PLANTUML_SECURITY_PROFILE=SANDBOX`，用户环境里的值会被覆盖；PlantUML 还会优先读取 JVM 系统属性，所以 `JAVA_TOOL_OPTIONS` 等选项变量里若指定了档位会被丢弃，命令行里写档位会被拒绝。`docker run` 形式会在 `run` 之后插入 `-i --network none -e PLANTUML_SECURITY_PROFILE=SANDBOX`，并去掉用户写的同类 `-e` / `--network`。
+- 渲染前检查：命令存在、版本不低于 1.2022.0（识别不出版本也拒绝）、Java 与 Graphviz（容器形式只检查 docker）。不满足时拒绝渲染并给出安装方法，不提交任何内容。
+- PNG 超过对象文件单文件上限（100 MB）时不上传；超过 25 MB 时提示（服务端开启病毒扫描会拒绝）。
+- 源码哈希（SHA-256，换行规范化为 `\n`，UTF-8）与服务端 `UseCaseSourceHash` 一致；push 和 render 提交的都是被渲染的那份文本的哈希。
+
+---
+
+## habit — 我的工作习惯与个人工作流
+
+API 端点：`/api/v1/me/work-habits`、`/api/v1/me/work-workflows`（prd-0127 FP-7，`rp-user-habit-0047~0051 / 0079`；契约 api-0122 / api-0124）。只操作本人数据（身份取自 API Key，接口不接收用户 ID）；规则（重名、上限、乐观锁）由后端保证，CLI 只做参数校验与展示。**CLI 不提供启动运行命令**，运行只由 Agent / AI 员工经 MCP 启动。内容只打印到终端或 `--out` 指定的文件，不写日志文件。时间按 JST 显示。`--json` 输出接口返回的原始 `data`（接口无返回数据的 `remove` / `reject` 输出 `{id, removed:true}` / `{id, rejected:true}`）。**本期不含** `extract` / `workflow generate` / 修订 / 草稿 / 示例子命令（api-0124 §13 不在 CLI 范围），AI 提取与生成请用页面。
+
+### 习惯
+
+| 命令 | 说明 |
+|------|------|
+| `habit list [--category --level --source --status --keyword]` | 列出习惯，按分类分组；默认含启用与停用，不含待确认候选。枚举取英文码（不区分大小写）：category `PROCESS CODE COMMUNICATION TOOL OTHER DECISION`，level `STABLE LOCAL`，source `MANUAL AI_EXTRACTED`，status `ENABLED DISABLED` |
+| `habit add --title --content --category [--level]` | 新增；标题 ≤50 字、内容 ≤500 字（按字符数），level 缺省 `LOCAL` |
+| `habit edit <id> [--title --content --category --level] [--version n]` | 只改给出的字段，其余取当前值整体提交；version 自动取当前值，`--version` 指定你看到的版本，不一致返回 1009 |
+| `habit enable <id>` / `habit disable <id>` | 启用 / 停用（取当前 version） |
+| `habit remove <id> [--yes]` | 软删除；交互终端二次确认，非交互环境必须 `--yes` |
+| `habit export [--out f] [--scope enabled\|filtered] [--include-workflows] [筛选项]` | 导出启用的习惯为 Markdown，默认标准输出（原样、可 `> file`），`--out` 写文件（已存在则覆盖）；`--file` / `--workflows` 分别是 `--out` / `--include-workflows` 的别名；`--scope filtered` 才应用筛选；没有可导出内容时服务端返回 1002 |
+| `habit candidates [筛选项]` | 待确认的 AI 提取候选（置信度、证据摘要）。需后端 P2 已部署 |
+| `habit confirm <id> [--title --content --category --level]` | 确认候选；带任一编辑项则四项整体校验提交，缺项取候选原值；不带则原样确认 |
+| `habit reject <id>` | 拒绝候选 |
+
+### 工作流 `habit workflow`
+
+| 命令 | 说明 |
+|------|------|
+| `list [--scene daily\|task] [--status]` / `show <id>` | 列表（不含草稿）/ 详情（步骤、步骤 ID、关联的启用习惯） |
+| `add --name --scene (--step <标题>... \| --from-file f)` | 新增（启用、非默认）；`--step` 可重复，按顺序，仅标题；需要步骤说明、关联习惯（`habitIds`，每步 ≤5）时用文件。1～20 步，名称 ≤50 字、说明 ≤200 字、步骤标题 ≤50 字、步骤说明 ≤300 字 |
+| `edit <id> [--name --description --scene --step... --from-file] [--version n]` | 整体保存：给出的覆盖当前值；`--step` 会替换全部步骤（步骤 ID 与关联习惯丢失），要保留请用 `--from-file` 并写上 `id` |
+| `enable <id>` / `disable <id>` / `default <id>` / `remove <id> [--yes]` | 启停（取当前 version）/ 设为场景默认（须已启用）/ 软删除 |
+
+**步骤文件**（`--from-file`，扩展名 `.yml/.yaml` 按 YAML，其余按 JSON）：步骤数组，或对象；命令行 `--name/--scene/...` 优先于文件；`--step` 与 `--from-file` 不能同时用。
+
+```yaml
+name: 缺陷修复流程
+description: 先复现再修
+scene: task            # daily | task
+steps:
+  - id: 31             # 仅 edit：沿用已有步骤 ID
+    title: 复现问题
+    description: 先写失败用例
+    habitIds: [101]
+  - 补回归测试          # 纯字符串 = 只有标题
+```
+
+### 错误码
+
+| code | 提示 |
+|------|------|
+| 1001 | 参数不合法 |
+| 1002 | 数据不存在或不属于你 |
+| 1006 | 已存在同名数据 |
+| 1007 | 当前状态不支持该操作 |
+| 1009 | 内容已被其他窗口修改，请刷新后重试 |
+| 1017 | 已达数量上限（习惯 200 / 工作流 10） |
+| 2000 | 暂无权限（AI 员工身份不能使用） |
+
+退出码：成功 0，参数错误或接口失败 1。服务端原始提示附在中文提示后的方括号内。
+
+```bash
+good7ob habit add --title "一主题一分支一 PR" --content "每个主题单独建分支、单独提 PR" --category PROCESS --level STABLE
+good7ob habit export --include-workflows --out my-habits.md
+good7ob habit workflow add --name 每日开工 --scene daily --step 看待办 --step 定三件事
+```
+
+---
+
+## decision — 个人决策记录
+
+API 端点：`/api/v1/me/decisions`（prd-0127 FP-19，`rp-user-habit-0161~0177`；契约 api-0189）。只操作本人数据（接口不接收用户 ID）；状态流转与乐观锁由后端保证。决策原文只打印到终端，不写日志文件。时间按 JST 显示，`list --from/--to` 的 `yyyy-MM-dd` 按日本时间 0 点（也可直接给毫秒），区间为 `[from, to)`。
+
+| 命令 | 说明 |
+|------|------|
+| `decision upload <文件> [--dry-run]` | 上传抽取脚本（`tools/decision-miner/mine_structured.py` 点选类、隐式抽取脚本）产出的 JSONL，点选与隐式可混在同一文件，见下 |
+| `decision list [--source --review --domain --from --to --max-confidence --page --page-size]` | 默认不隐藏已排除；`--domain none` 为未分类；`--page-size` ≤100；`--max-confidence <0～100 整数>` 只看把握度不高于该值的隐式决策（点选类没有把握度，传了就不会返回），非法值本地报错、不发请求；表格与 `--json` 都带 `confidence`（点选类显示 `-`） |
+| `decision get <id>` | 详情；显示 `confidence`，隐式决策的 `situationUser` 标为「本人原回复」（点选类仍是「用户原话」） |
+| `decision update <id> [--rationale] [--domain]` | 先 GET 取当前 `version` 再 PUT；`--domain ""` 清除领域；领域九类：`product_scope architecture database deploy_release process_workflow quality_test security_compliance billing_pricing other` |
+| `decision confirm\|exclude\|restore <id>` | 先 GET 取 `version`，再 POST `/{id}/review` |
+| `decision delete <id...>` / `--batch <batchId>` | 软删（保留 1 年）；id 与 `--batch` 二选一，一次最多 500 个 id |
+| `decision purge <id...>` / `--batch <batchId> --yes` | 永久删除，不可恢复，也不会再被重新导入；**没有 `--yes` 一律拒绝** |
+
+**upload 规则**
+- 每行按 `source` 分类：`structured`（或缺省）按下一条映射；`implicit` 按「隐式映射」；其他值算坏行。同一次命令一个 `batchId`，两类可混合。
+- 隐式映射：`source_key`→`sourceKey`，`session` 前 64 字符→`sessionRef`，`ts`→`occurredAt`（**必填**），`question`，`reply`→`situationUser`（本人原回复），`situation_assistant`→`situationAssistant`，`options[]`（可空，每项补 `recommended:false`），`choice`→`choiceText`，`choice_type`→`choiceType`（`option|multi|custom|free_text`），`confidence`（0～100 整数），`domain`，`rationale`（可空）；`sourceKind` 固定 `implicit`、`client` 固定 `claude_code`、`isRecommendedChosen` 固定 false。`ts` 缺失/不可解析、`choice_type` 缺失/非法、`confidence` 缺失/非整数/越界、缺 `source_key` / `question` / `choice` 的行算坏行，不上传。
+- 字段映射：`id`→`sourceKey`=`claude:`+id，`session`→`sessionRef`，`ts`→`occurredAt`（`Date.parse` 毫秒），`situation.user_said/assistant_said`→`situationUser/situationAssistant`，`options[]` 补 `recommended`（label 含 `（推荐）` / `(recommended)`），`choice`→`choiceText`，`choiceType`=`multi`（`multi` 为真）/`custom`（`custom` 为真）/`option`，`chose_recommended`→`isRecommendedChosen`（`custom` 时强制 false），`note`（空串为 null）→`rationale`；`sourceKind` 固定 `structured`、`client` 固定 `claude_code`，不传 `productId` / `taskId`。**`project` 字段丢弃，不上传**（含本机用户名路径）。
+- 坏行（非法 JSON、缺 `id` / `question` / `choice` / `ts` / `options`）跳过，汇总里列出文件行号；空行忽略。
+- 客户端脱敏（`redact.ts`）：发送前对 `situation*`、`question`、`options[].label/description`、`choiceText`、`rationale` 再应用 R1～R9（AWS key、`sk-` key、Bearer、`password/passwd/secret/token` 值、JWT、`/Users/<名>/` 等主目录、`-Users-<名>-` 短横线编码路径、R8 GitHub 令牌 `ghp_…` / `github_pat_…`→`[GITHUB_TOKEN]`、R9 连续 32 位以上且同时含大小写与数字的字母数字串→`[SECRET]`），`sourceKey` 不脱敏。隐式决策的 `reply` / `situation_assistant` / `options` / `choice` / `rationale` 同样脱敏。R7 已知限制：用户名本身含短横线时后半段会留下；R9 是启发式，会误伤长标识符、漏掉含 `-` `_` 的密钥，全小写十六进制（如提交 SHA）不会命中。
+- 分块：按序列化后请求体 UTF-8 字节数每块 ≤4 MB，整次命令只生成一个 `batchId`（汇总里打印，撤销整批用 `--batch`）；单条自己就超限的在本地拒绝、不发送。某块失败即停，不重试：汇总里标出已发送 / 失败 / 未发送的块，退出码 1；同一文件重传是幂等的（按 `sourceKey` 跳过）。
+- `--dry-run`：只解析、映射、脱敏、分块并打印汇总（含点选 / 隐式各自的有效条数与坏行数、无法识别的行数），不发任何请求。
+
+### 错误码
+
+| code | 提示 |
+|------|------|
+| 1001 | 参数不合法 |
+| 1002 | 决策不存在或不属于你 |
+| 1007 | 当前状态不支持该操作 |
+| 1009 | 版本冲突，请重新读取后重试 |
+| 1017 | 单次上传数据量超限，请分批上传 |
+| 2000 | 暂无权限（AI 员工身份不能使用） |
 
 ---
 
@@ -1397,6 +1745,7 @@ good7ob org ai-employee key disable 58 7 && good7ob org ai-employee key enable 5
 | `commander` | ^9.4.1 | CLI 命令解析 |
 | `form-data` | ^4.0.5 | 文件上传 |
 | `table` | ^6.8.1 | 表格格式化 |
+| `yaml` | ^2.5.1 | 工作流步骤文件（YAML） |
 | `ts-node` | ^10.9.1 | TypeScript 运行时 |
 
 ### 开发依赖
@@ -1413,7 +1762,7 @@ good7ob org ai-employee key disable 58 7 && good7ob org ai-employee key enable 5
 
 ## API 集成
 
-**Base URL：** `https://api.good7ob.net`（可通过环境变量覆盖）
+**Base URL：** `https://api.good7ob.com`（发布版固定生产；dev 见上文 `dev-env.json`）
 
 **认证方式：** `Authorization: Bearer <api-key>`
 

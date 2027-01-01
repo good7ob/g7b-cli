@@ -2,6 +2,7 @@ import { Command } from 'commander';
 import { readFileSync } from 'fs';
 import apiClient from '../../../services/ApiClient';
 import { extractRecords, extractTotal } from '../../../utils/extractRecords';
+import { fmtDate, fmtDateTime } from '../../../utils/cliHelpers';
 
 const API_PREFIX = '/forge/agent-work-reports';
 
@@ -97,7 +98,7 @@ export function registerAgentReportCommands(logCommand: Command) {
             String(r.id).padEnd(8) +
             (r.scopeType || '-').padEnd(10) +
             (r.reportType || '-').padEnd(8) +
-            `${r.periodStart || '-'}~${r.periodEnd || '-'}`.padEnd(24) +
+            `${fmtDate(r.periodStart, '-')}~${fmtDate(r.periodEnd, '-')}`.padEnd(24) +
             (r.status || '-').padEnd(10) +
             (r.title || '').substring(0, 40)
           );
@@ -130,12 +131,12 @@ export function registerAgentReportCommands(logCommand: Command) {
         console.log(`用户ID:     ${report.userId ?? '-'}`);
         console.log(`项目ID:     ${report.projectId ?? '-'}`);
         console.log(`类型:       ${report.reportType || '-'}`);
-        console.log(`周期:       ${report.periodStart || '-'} ~ ${report.periodEnd || '-'}`);
+        console.log(`周期:       ${fmtDate(report.periodStart, '-')} ~ ${fmtDate(report.periodEnd, '-')}`);
         console.log(`状态:       ${report.status || '-'}`);
         console.log(`AI生成:     ${report.isAiGenerated ? '是' : '否（模板兜底）'}`);
         console.log(`生成来源:   ${report.generationSource || '-'}`);
-        console.log(`已通知:     ${report.notifiedAt || '未通知'}`);
-        console.log(`创建时间:   ${report.createdAt || '-'}`);
+        console.log(`已通知:     ${fmtDateTime(report.notifiedAt, '未通知')}`);
+        console.log(`创建时间:   ${fmtDateTime(report.createdAt, '-')}`);
         console.log('─'.repeat(60));
         if (report.content) {
           console.log('\n正文:\n');
@@ -176,12 +177,31 @@ export function registerAgentReportCommands(logCommand: Command) {
     });
 
   reportCommand
-    .command('publish <id>')
-    .description('Publish a report (draft -> published)')
-    .action(async (id) => {
+    .command('publish <ids...>')
+    .description('Publish draft reports (draft -> published); several ids publish in one batch call (max 100)')
+    .action(async (rawIds: string[]) => {
       try {
-        await apiClient.put(`${API_PREFIX}/${id}/publish`);
-        console.log(`✓ 报告已发布: ${id}`);
+        const ids = rawIds.map((v) => (/^\d+$/.test(v) ? Number(v) : NaN));
+        const bad = rawIds.filter((_, i) => Number.isNaN(ids[i]));
+        if (bad.length > 0) {
+          console.error(`✗ 参数错误: 报告 ID 必须是数字: ${bad.join(', ')}`);
+          process.exit(1);
+        }
+        if (ids.length === 1) {
+          await apiClient.put(`${API_PREFIX}/${ids[0]}/publish`);
+          console.log(`✓ 报告已发布: ${ids[0]}`);
+          return;
+        }
+        const result = await apiClient.post<{
+          published: number[];
+          failed: { id: number; reason: string }[];
+        }>(`${API_PREFIX}/batch-publish`, { ids });
+        console.log(`✓ 已发布 ${result.published.length} 份: ${result.published.join(', ') || '-'}`);
+        if (result.failed.length > 0) {
+          console.error(`✗ ${result.failed.length} 份发布失败:`);
+          result.failed.forEach((f) => console.error(`  - ${f.id}: ${f.reason}`));
+          process.exit(1);
+        }
       } catch (error) {
         console.error('✗ 发布报告失败:', error instanceof Error ? error.message : String(error));
         process.exit(1);

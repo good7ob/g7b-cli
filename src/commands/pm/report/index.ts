@@ -1,6 +1,8 @@
 import { Command } from 'commander';
 import apiClient from '../../../services/ApiClient';
 import { extractRecords } from '../../../utils/extractRecords';
+import { currentProjectId } from '../../../utils/resolveProjectId';
+import { fmtDateTime } from '../../../utils/cliHelpers';
 
 export function registerReportCommands(pmCommand: Command) {
   const reportCommand = pmCommand
@@ -8,11 +10,12 @@ export function registerReportCommands(pmCommand: Command) {
     .description('Progress reports — generate, view, publish, archive');
 
   reportCommand
-    .command('list <project-id>')
+    .command('list [project-id]')
     .description('List progress reports for a project')
     .option('--json', 'Output as JSON')
-    .action(async (projectId, options) => {
+    .action(async (projectArg, options) => {
       try {
+        const projectId = currentProjectId(projectArg);
         const reports = await apiClient.get(`/progress/reports/project/${projectId}`);
         if (options.json) {
           console.log(JSON.stringify(reports, null, 2));
@@ -33,7 +36,7 @@ export function registerReportCommands(pmCommand: Command) {
             String(r.id).padEnd(8) +
             (r.title || '').substring(0, 28).padEnd(30) +
             (r.status || '-').padEnd(12) +
-            (r.createdAt || '-')
+            fmtDateTime(r.createdAt, '-')
           );
         });
         console.log('─'.repeat(80));
@@ -60,7 +63,7 @@ export function registerReportCommands(pmCommand: Command) {
         console.log(`标题:   ${report.title || '-'}`);
         console.log(`状态:   ${report.status || '-'}`);
         console.log(`项目:   ${report.projectId}`);
-        console.log(`创建:   ${report.createdAt || '-'}`);
+        console.log(`创建:   ${fmtDateTime(report.createdAt, '-')}`);
         console.log('─'.repeat(60));
         if (report.content) {
           console.log('\n内容:');
@@ -74,12 +77,13 @@ export function registerReportCommands(pmCommand: Command) {
     });
 
   reportCommand
-    .command('generate <project-id>')
+    .command('generate [project-id]')
     .description('Generate an AI progress report for a project')
-    .action(async (projectId) => {
+    .action(async (projectArg) => {
       try {
+        const projectId = currentProjectId(projectArg);
         console.log(`ℹ 正在生成项目 ${projectId} 的 AI 进度报告...`);
-        const report = await apiClient.post('/progress/reports/generate', { projectId: parseInt(projectId) });
+        const report = await apiClient.post('/progress/reports/generate', { projectId });
         console.log(`✓ 报告已生成: [${report?.id || ''}] ${report?.title || ''}`);
       } catch (error) {
         console.error('✗ 生成报告失败:', error instanceof Error ? error.message : String(error));

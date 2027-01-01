@@ -1,6 +1,10 @@
 import { Command } from 'commander';
 import apiClient from '../../../services/ApiClient';
 import { extractRecords } from '../../../utils/extractRecords';
+import { currentProjectId } from '../../../utils/resolveProjectId';
+import configService from '../../../services/ConfigService';
+import { fmtDate, fmtDateTime } from '../../../utils/cliHelpers';
+import { registerTimeDeviationCommand } from '../task/time';
 
 export function registerProjectCommands(pmCommand: Command) {
   const projectCommand = pmCommand
@@ -43,7 +47,7 @@ export function registerProjectCommands(pmCommand: Command) {
         if (options.csv) {
           console.log('ID,Name,Status,Progress,Owner,StartDate,EndDate,Tasks');
           records.forEach((p: any) => {
-            console.log(`${p.id},${p.name},${p.status},${p.progress || 0}%,${p.ownerName || ''},${p.startDate || ''},${p.endDate || ''},${p.taskCount || 0}`);
+            console.log(`${p.id},${p.name},${p.status},${p.progress || 0}%,${p.ownerName || ''},${fmtDate(p.startDate, '')},${fmtDate(p.endDate, '')},${p.taskCount || 0}`);
           });
           return;
         }
@@ -64,7 +68,7 @@ export function registerProjectCommands(pmCommand: Command) {
             (p.status || '').padEnd(14) +
             `${p.progress || 0}%`.padEnd(8) +
             String(p.taskCount || 0).padEnd(8) +
-            (p.endDate || '-')
+            fmtDate(p.endDate, '-')
           );
         });
         console.log('─'.repeat(90));
@@ -78,11 +82,12 @@ export function registerProjectCommands(pmCommand: Command) {
     });
 
   projectCommand
-    .command('get <id>')
+    .command('get [id]')
     .description('Get project details')
     .option('--json', 'Output as JSON')
-    .action(async (id, options) => {
+    .action(async (idArg, options) => {
       try {
+        const id = currentProjectId(idArg);
         const project = await apiClient.get(`/progress/projects/${id}`);
         if (options.json) {
           console.log(JSON.stringify(project, null, 2));
@@ -96,18 +101,45 @@ export function registerProjectCommands(pmCommand: Command) {
         console.log(`进度:     ${project.progress || 0}%`);
         console.log(`描述:     ${project.description || '-'}`);
         console.log(`负责人:   ${project.ownerName || project.ownerId || '-'}`);
-        console.log(`开始日期: ${project.startDate || '-'}`);
-        console.log(`结束日期: ${project.endDate || '-'}`);
+        console.log(`开始日期: ${fmtDate(project.startDate, '-')}`);
+        console.log(`结束日期: ${fmtDate(project.endDate, '-')}`);
         console.log(`任务总数: ${project.taskCount || 0}`);
         console.log(`已完成:   ${project.completedTaskCount || 0}`);
         console.log(`剩余天数: ${project.daysRemaining ?? '-'}`);
         console.log(`已归档:   ${project.isArchived ? '是' : '否'}`);
-        console.log(`创建时间: ${project.createdAt || '-'}`);
+        console.log(`创建时间: ${fmtDateTime(project.createdAt, '-')}`);
         console.log('─'.repeat(50));
       } catch (error) {
         console.error('✗ 获取项目详情失败:', error instanceof Error ? error.message : String(error));
         process.exit(1);
       }
+    });
+
+  projectCommand
+    .command('use [id]')
+    .description('Remember the current project so project-id can be omitted (--clear to forget)')
+    .option('--clear', 'Forget the current project')
+    .action((id, options) => {
+      if (options.clear) {
+        configService.set('projectId', undefined);
+        console.log('✓ 已清除当前项目');
+        return;
+      }
+      const n = parseInt(String(id ?? ''), 10);
+      if (!Number.isInteger(n) || n <= 0) {
+        console.error('✗ 请提供项目号：good7ob pm project use <id>');
+        process.exit(1);
+      }
+      configService.set('projectId', n);
+      console.log(`✓ 当前项目: ${n}`);
+    });
+
+  projectCommand
+    .command('current')
+    .description('Show the current project')
+    .action(() => {
+      const id = configService.get('projectId');
+      console.log(id ? `当前项目: ${id}` : '未设置当前项目（good7ob pm project use <id>）');
     });
 
   projectCommand
@@ -217,11 +249,12 @@ export function registerProjectCommands(pmCommand: Command) {
     });
 
   projectCommand
-    .command('gantt <id>')
+    .command('gantt [id]')
     .description('Get Gantt chart data for a project')
     .option('--json', 'Output as JSON')
-    .action(async (id, options) => {
+    .action(async (idArg, options) => {
       try {
+        const id = currentProjectId(idArg);
         const data = await apiClient.get(`/progress/projects/${id}/gantt`);
         if (options.json) {
           console.log(JSON.stringify(data, null, 2));
@@ -236,8 +269,8 @@ export function registerProjectCommands(pmCommand: Command) {
           console.log(
             String(t.id).padEnd(10) +
             (t.name || '').substring(0, 28).padEnd(30) +
-            (t.startDate || '-').padEnd(14) +
-            (t.deadline || '-').padEnd(14) +
+            fmtDate(t.startDate, '-').padEnd(14) +
+            fmtDate(t.deadline, '-').padEnd(14) +
             (t.status || '')
           );
         });
@@ -249,11 +282,12 @@ export function registerProjectCommands(pmCommand: Command) {
     });
 
   projectCommand
-    .command('participants <id>')
+    .command('participants [id]')
     .description('List project participants')
     .option('--json', 'Output as JSON')
-    .action(async (id, options) => {
+    .action(async (idArg, options) => {
       try {
+        const id = currentProjectId(idArg);
         const participants = await apiClient.get(`/progress/projects/${id}/participants`);
         if (options.json) {
           console.log(JSON.stringify(participants, null, 2));
@@ -315,6 +349,8 @@ export function registerProjectCommands(pmCommand: Command) {
         process.exit(1);
       }
     });
+
+  registerTimeDeviationCommand(projectCommand);
 
   return projectCommand;
 }

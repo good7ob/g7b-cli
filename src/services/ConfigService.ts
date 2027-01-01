@@ -1,29 +1,93 @@
 /**
  * Configuration Service
- * Manages CLI configuration and credentials
+ * Manages CLI configuration and credentials.
+ *
+ * Without a profile the API address is not configurable: it is the install's flavor (see flavor.ts) — production
+ * for a release, the address in dev-env.json for a dev clone. A profile (`--profile` / GOOD7OB_PROFILE, see
+ * profile.ts) keeps its own address, written by `agent enroll --api-url`, and falls back to the flavor's.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
-import * as os from 'os';
+import { currentFlavor, dataDir, Flavor, PROD } from './flavor';
+import { activeProfile, normalizeProfile } from './profile';
+
+export { PROD_API_URL } from './flavor';
 
 interface Config {
   apiUrl: string;
   apiKey: string;
   userId?: number;
+  orgId?: number;
+  /** project remembered by `good7ob pm project use` */
+  projectId?: number;
   theme?: string;
+  /** `good7ob agent` settings, see commands/agent/config.ts */
+  agent?: Record<string, any>;
+  /** What `agent enroll` redeemed into this profile (names only, never a key). */
+  enrollment?: Record<string, any>;
+}
+
+export interface ConfigOptions {
+  homeDir?: string;
+  flavor?: Flavor;
+  /** Profile to use; omitted = the active one (GOOD7OB_PROFILE), `null` = none. */
+  profile?: string | null;
 }
 
 export class ConfigService {
   private configDir: string;
   private configFile: string;
   private config: Config;
+  private readonly flavor: Flavor;
+  private readonly profile: string | undefined;
+  /** One-line stderr hints for this run (dev banner, ignored legacy apiUrl); the caller decides to print them. */
+  readonly notices: readonly string[];
 
-  constructor() {
-    const homeDir = os.homedir();
-    this.configDir = path.join(homeDir, '.good7ob');
+  constructor(opts: ConfigOptions = {}) {
+    this.flavor = opts.flavor ?? currentFlavor;
+    this.profile = opts.profile === undefined ? activeProfile() : opts.profile === null ? undefined : normalizeProfile(opts.profile);
+    this.configDir = dataDir(this.flavor, opts.homeDir, this.profile ?? null);
     this.configFile = path.join(this.configDir, 'config.json');
     this.config = this.loadConfig();
+    this.notices = this.buildNotices();
+  }
+
+  private buildNotices(): string[] {
+    const notices: string[] = [];
+    if (this.profile) {
+      notices.push(`[good7ob] 使用配置档 ${this.profile}：${this.apiUrl()}`);
+      return notices;
+    }
+    if (this.flavor.name !== PROD) {
+      notices.push(`[good7ob] 使用 ${this.flavor.name} 环境：${this.flavor.apiUrl}`);
+    }
+    const stored = (this.config.apiUrl || '').replace(/\/+$/, '');
+    if (stored && stored !== this.flavor.apiUrl) {
+      notices.push(`[good7ob] 配置文件里的 apiUrl（${stored}）已忽略：本安装固定访问 ${this.flavor.apiUrl}。`);
+    }
+    return notices;
+  }
+
+  /** The environment this install talks to: 'prod' or the dev-env.json name. */
+  activeEnvironment(): string {
+    return this.flavor.name;
+  }
+
+  /** The profile this instance reads and writes, `undefined` for the install's own data dir. */
+  profileName(): string | undefined {
+    return this.profile;
+  }
+
+  /** The directory config.json lives in (the profile's root with a profile). */
+  directory(): string {
+    return this.configDir;
+  }
+
+  private apiUrl(): string {
+    if (!this.profile) return this.flavor.apiUrl;
+    const stored = typeof this.config.apiUrl === 'string' ? this.config.apiUrl.trim().replace(/\/+$/, '') : '';
+    return stored || this.flavor.apiUrl;
   }
 
   /**
@@ -31,13 +95,14 @@ export class ConfigService {
    */
   private loadConfig(): Config {
     const defaultConfig: Config = {
-      apiUrl: 'https://api.good7ob.net',
+      apiUrl: this.flavor.apiUrl,
       apiKey: '',
     };
 
     try {
       if (!fs.existsSync(this.configDir)) {
-        fs.mkdirSync(this.configDir, { recursive: true });
+        // fix: #109 https://github.com/good7ob/g7b-cli/issues/109
+        fs.mkdirSync(this.configDir, { recursive: true, mode: 0o700 });
       }
 
       if (fs.existsSync(this.configFile)) {
@@ -56,10 +121,12 @@ export class ConfigService {
    */
   saveConfig(): void {
     try {
-      if (!fs.existsSync(this.configDir)) {
-        fs.mkdirSync(this.configDir, { recursive: true });
-      }
-      fs.writeFileSync(this.configFile, JSON.stringify(this.config, null, 2), 'utf-8');
+      // fix: #109 https://github.com/good7ob/g7b-cli/issues/109
+      // the file holds the API key and the webhook secret: owner-only, also for a directory / file made by an older version
+      fs.mkdirSync(this.configDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(this.configFile, JSON.stringify(this.config, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      fs.chmodSync(this.configDir, 0o700);
+      fs.chmodSync(this.configFile, 0o600);
     } catch (error) {
       console.error('Failed to save configuration:', error);
     }
@@ -69,14 +136,32 @@ export class ConfigService {
    * Get configuration value
    */
   get(key: keyof Config): any {
-    return this.config[key];
+    return key === 'apiUrl' ? this.apiUrl() : this.config[key];
   }
 
   /**
    * Set configuration value
    */
   set(key: keyof Config, value: any): void {
-    (this.config as any)[key] = value;
+    if (key === 'apiUrl' && this.profile) {
+      const url = String(value ?? '').trim().replace(/\/+$/, '');
+      if (!/^https?:\/\/\S+$/.test(url)) throw new Error(`apiUrl 必须是 http(s) 地址，收到: ${value}`);
+      value = url;
+    } else if (key === 'apiUrl') {
+      if (value !== this.flavor.apiUrl) {
+        throw new Error(`本安装的 API 地址固定为 ${this.flavor.apiUrl}，不能修改`);
+      }
+      return;
+    }
+    this.config = { ...this.config, [key]: value };
+    this.saveConfig();
+  }
+
+  /** Several values in one write (profile only for apiUrl, like set). */
+  update(patch: Partial<Config>): void {
+    const { apiUrl, ...rest } = patch;
+    if (apiUrl !== undefined) this.set('apiUrl', apiUrl);
+    this.config = { ...this.config, ...rest };
     this.saveConfig();
   }
 
@@ -84,14 +169,14 @@ export class ConfigService {
    * Check if API key is configured
    */
   isConfigured(): boolean {
-    return !!this.config.apiKey && !!this.config.apiUrl;
+    return !!this.config.apiKey && !!this.apiUrl();
   }
 
   /**
    * Get all configuration
    */
   getAll(): Config {
-    return { ...this.config };
+    return { ...this.config, apiUrl: this.apiUrl() };
   }
 
   /**
@@ -99,7 +184,7 @@ export class ConfigService {
    */
   reset(): void {
     this.config = {
-      apiUrl: 'https://api.good7ob.net',
+      apiUrl: this.flavor.apiUrl,
       apiKey: '',
     };
     this.saveConfig();
@@ -109,9 +194,15 @@ export class ConfigService {
    * Remove credentials
    */
   clearCredentials(): void {
-    this.config.apiKey = '';
-    this.saveConfig();
+    this.set('apiKey', '');
   }
 }
 
-export default new ConfigService();
+/** Constructing may print hints; do it once per process, for the shared instance only. */
+function createDefault(): ConfigService {
+  const service = new ConfigService();
+  service.notices.forEach((line) => console.error(line));
+  return service;
+}
+
+export default createDefault();

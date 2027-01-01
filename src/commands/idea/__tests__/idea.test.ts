@@ -181,6 +181,29 @@ describe('idea update / delete / status / reject', () => {
     expect(noHttpCalls(bad)).toBe(true);
   });
 
+  it('status archived requires --reason and sends it; other targets send no reason', async () => {
+    const good = await idea(['status', '5', 'archived', '--reason', '功能已完成开发']);
+    expect(good.http.post).toHaveBeenCalledWith('/forge/ideas/5/status', { toStatus: 'archived', reason: '功能已完成开发' });
+    const missing = await idea(['status', '5', 'archived']);
+    expect(missing.stderr).toContain('--reason');
+    const long = await idea(['status', '5', 'archived', '--reason', 'x'.repeat(1001)]);
+    expect(long.stderr).toContain('最多 1000');
+    const other = await idea(['status', '5', 'evaluating', '--reason', '多余']);
+    expect(other.http.post).toHaveBeenCalledWith('/forge/ideas/5/status', { toStatus: 'evaluating' });
+    expect(noHttpCalls(missing) && noHttpCalls(long)).toBe(true);
+  });
+
+  it('close posts archived with the reason, requires it, and caps it at 1000 chars', async () => {
+    const good = await idea(['close', '5', '--reason', '功能已完成开发']);
+    expect(good.http.post).toHaveBeenCalledWith('/forge/ideas/5/status', { toStatus: 'archived', reason: '功能已完成开发' });
+    expect(good.stdout).toContain('已关闭');
+    const missing = await idea(['close', '5']);
+    expect(missing.stderr).toContain('required option');
+    const long = await idea(['close', '5', '--reason', 'x'.repeat(1001)]);
+    expect(long.stderr).toContain('最多 1000');
+    expect(noHttpCalls(missing) && noHttpCalls(long)).toBe(true);
+  });
+
   it('reject sends the reason, requires it, and caps it at 1000 chars', async () => {
     const good = await idea(['reject', '5', '--reason', '不做']);
     expect(good.http.post).toHaveBeenCalledWith('/forge/ideas/5/reject', { reason: '不做' });
@@ -246,5 +269,16 @@ describe('idea select', () => {
     expect(state.stderr).toContain('evaluating');
     const auth = await idea(['select', '5', '8', '--reason', 'r'], bizError(999, 'login'));
     expect(auth.stderr).toContain('未登录');
+  });
+});
+
+// task #2067: an AI employee Key is refused (2000) until its owner switches 想法 on in the employee editor
+describe('idea access denied (2000)', () => {
+  it('says where an AI employee gets access and keeps the server message', async () => {
+    const denied = '该 AI 员工无权访问该接口: GET /forge/ideas。可在 AI 员工编辑中开启「允许访问想法模块」';
+    const r = await idea(['list', '--product', '10'], bizError(2000, denied));
+    expect(r.stderr).toContain('无权访问');
+    expect(r.stderr).toContain('允许访问想法模块');
+    expect(r.stderr).toContain('GET /forge/ideas');
   });
 });

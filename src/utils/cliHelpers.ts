@@ -16,12 +16,28 @@ export function dash(value: unknown): string {
 /**
  * Some endpoints serialize LocalDateTime/LocalDate as [y,m,d,h,mi,s,nanos] arrays
  * (seen live on /workspace/my-queue) rather than ISO strings. Normalise both.
+ * With `X-Time-Format: epoch-ms` (ApiClient) date-times arrive as epoch milliseconds; they are
+ * rendered as Asia/Tokyo wall time whatever the local zone is. LocalDate stays a string.
  */
-/** ISO string, or the [y,m,d,...] array form. */
-export type ApiDate = string | number[] | null;
+/** ISO string, epoch milliseconds, or the [y,m,d,...] array form. */
+export type ApiDate = string | number | number[] | null;
 
-export function fmtDate(value: unknown): string {
-  if (!Array.isArray(value)) return dash(value);
+const JST_OFFSET_MS = 9 * 3_600_000; // Asia/Tokyo has no DST
+
+/** Epoch ms -> `yyyy-MM-dd HH:mm:ss` in JST. */
+function jstDateTime(ms: number): string {
+  return new Date(ms + JST_OFFSET_MS).toISOString().slice(0, 19).replace('T', ' ');
+}
+
+/**
+ * Date part of a server time: epoch ms always render as the JST date (`yyyy-MM-dd`).
+ * Use fmtDateTime for points in time (createdAt, setAt, ...).
+ */
+export function fmtDate(value: unknown, empty: string = DASH): string {
+  if (value === null || value === undefined || value === '') return empty;
+  // fix: #1663 epoch ms -> date only (no midnight special case); non-finite -> caller's placeholder
+  if (typeof value === 'number') return Number.isFinite(value) ? jstDateTime(value).slice(0, 10) : empty;
+  if (!Array.isArray(value)) return String(value);
   const [y, mo, d, h, mi, s] = value.map((n) => Number(n));
   if (![y, mo, d].every(Number.isFinite)) return DASH;
   const two = (n: number | undefined) => String(n ?? 0).padStart(2, '0');
@@ -29,9 +45,10 @@ export function fmtDate(value: unknown): string {
   return value.length > 3 ? `${date} ${two(h)}:${two(mi)}:${two(s)}` : date;
 }
 
-/** Same as fmtDate, but for `yyyy-MM-dd'T'HH:mm:ss` strings shows `yyyy-MM-dd HH:mm:ss`. */
-export function fmtDateTime(value: unknown): string {
-  return fmtDate(value).replace('T', ' ');
+/** Same as fmtDate, but `yyyy-MM-dd'T'HH:mm:ss` strings show as `yyyy-MM-dd HH:mm:ss` and epoch ms always carry the time. */
+export function fmtDateTime(value: unknown, empty: string = DASH): string {
+  if (typeof value === 'number' && Number.isFinite(value)) return jstDateTime(value);
+  return fmtDate(value, empty).replace('T', ' ');
 }
 
 /** Print JSON when asked, otherwise the rendered text (control characters stripped, see stripControl). */
@@ -59,6 +76,20 @@ export function parseId(raw: string | undefined, label: string): number {
     throw new InputError(`${label} 必须是正整数，收到: ${raw === undefined ? '(空)' : raw}`);
   }
   return parseInt(raw.trim(), 10);
+}
+
+const MAX_LONG = BigInt('9223372036854775807');
+
+/**
+ * A positive 64-bit id (Java Long). Bug and activity ids are snowflakes beyond 2^53, which a JS
+ * number would round, so those are returned as the exact decimal string; smaller ids stay numbers.
+ */
+export function parseLongId(raw: string | undefined, label: string): number | string {
+  const v = raw?.trim() ?? '';
+  if (!/^[1-9][0-9]{0,18}$/.test(v) || BigInt(v) > MAX_LONG) {
+    throw new InputError(`${label} 必须是正整数（最大 ${MAX_LONG}），收到: ${raw === undefined ? '(空)' : raw}`);
+  }
+  return Number.isSafeInteger(Number(v)) ? Number(v) : v;
 }
 
 /** `1,2,3` -> [1,2,3]: positive integers, de-duplicated (as the backend does), 1..max entries. */
@@ -210,4 +241,14 @@ export function renderTable(rows: string[][], columnConfig: Record<number, Colum
     columns,
     drawHorizontalLine: () => false,
   }).replace(/[ \t]+$/gm, '').trimEnd();
+}
+
+/**
+ * One CSV cell of free text: always quoted, quotes doubled, and a leading = + - @ (or tab / CR) defused with an
+ * apostrophe so a spreadsheet shows the text instead of running it as a formula.
+ */
+export function csvCell(value: unknown): string {
+  const text = value == null ? '' : String(value);
+  const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+  return `"${safe.replace(/"/g, '""')}"`;
 }

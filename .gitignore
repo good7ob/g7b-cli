@@ -1,4 +1,11 @@
-node_modules/
+# no trailing slash: also ignore a node_modules symlink (one was committed by mistake in #50)
+node_modules
 dist/
 .worktrees/
 .worktrees-run/
+
+# Claude Code local state (settings.local.json, session traces)
+.claude/
+
+# marks a clone as a dev install (see src/services/flavor.ts); never committed or published
+dev-env.json

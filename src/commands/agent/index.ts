@@ -1,0 +1,566 @@
+/**
+ * `good7ob agent` — let the machine an agent (Hermes / Claude Code / Codex) runs on
+ * pull good7ob AI tasks itself. One local work slot; see state.ts for the transitions.
+ *
+ * prd-0136 (idea #189, N-4): `listen` registers this machine as a Runner of the AI employee behind the key,
+ * keeps the runner heartbeat going, and pulls the scheduler's assigned items first (`?runnerId=`).
+ */
+
+import { Command } from 'commander';
+import * as fs from 'fs';
+import * as path from 'path';
+import apiClient from '../../services/ApiClient';
+import configService from '../../services/ConfigService';
+import { dataDir, runnerLogFile } from '../../services/flavor';
+import { activeProfile, readEnvFile } from '../../services/profile';
+import { InputError, collect, parseId } from '../../utils/cliHelpers';
+import { describeRunError, doneBody, failBody, stepLost } from '../run/input';
+import { describeFinish, finishStep, resolveOrg } from '../run/steps';
+import { INTERVAL_MS as HEARTBEAT_INTERVAL_MS, finish as finishHeartbeat, sendBeat } from '../heartbeat';
+import { runLoop } from '../heartbeat/loop';
+import { writeEntry as writeHeartbeatEntry } from '../heartbeat/state';
+import { AgentConfig, requireForward, resolveAgentConfig } from './config';
+import {
+  EXIT_HELD,
+  describeConflict,
+  describeEnd,
+  describeStart,
+  endBody,
+  execPath,
+  holderOf,
+  requireSessionId,
+  resolveSessionId,
+  startBody,
+} from './exec';
+import { EnrollResult, describeEnroll, enroll } from './enroll';
+import { ForwardTask, forwardCommand, forwardWebhook } from './forward';
+import { RoundDeps, releaseTask, runRound } from './round';
+import {
+  HeartbeatRunner,
+  KEY_INVALID_MESSAGE,
+  REGISTER_PATH,
+  RunnerOptions,
+  describeAssignment,
+  describeRunner,
+  isFatalAuth,
+  isKeyRejected,
+  registerPayload,
+  resolveRunnerOptions,
+  toRegistration,
+} from './runner';
+import { updateListenStatus } from './listenStatus';
+import { AgentState, AgentStateStore, IDLE, RunnerRegistration } from './state';
+import { registerUsageCommands } from './usageCommand';
+
+/** Step failure message of `agent done --status blocked` without --summary. */
+const BLOCKED_DEFAULT_MESSAGE = '等待人决定后继续（AI 已停止，未替人决定）';
+
+const EXIT_BUSY = 3;
+const EXIT_EMPTY = 4;
+/** Queue had items, but every one of them is assigned to another runner / employee (409 ASSIGNED_TO_OTHER). */
+const EXIT_ASSIGNED_ELSEWHERE = 5;
+/** listen: the key was rejected (401). Distinct so a service manager can stop restarting (design 7.7-5). */
+export const EXIT_KEY_INVALID = 6;
+
+const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const stamp = (msg: string) => `[${new Date().toISOString()}] ${msg}`;
+
+function fail(prefix: string, e: unknown): never {
+  console.error(e instanceof InputError ? `✗ 参数错误: ${e.message}` : `✗ ${prefix}: ${msgOf(e)}`);
+  process.exit(1);
+}
+
+/** agent start / end failure: a 409 holder is a state (exit 3, like "busy"), anything else is a plain failure. */
+function failExec(prefix: string, e: unknown, json: boolean | undefined, hintForce: boolean): never {
+  const holder = holderOf(e);
+  if (!holder) return fail(prefix, e);
+  if (json) console.log(JSON.stringify({ status: 'conflict', message: msgOf(e), holder }, null, 2));
+  else console.error(describeConflict(e, holder, hintForce));
+  process.exit(EXIT_HELD);
+}
+
+function loadConfig(): AgentConfig {
+  return resolveAgentConfig(configService.get('agent'));
+}
+
+/** Model the runner reports on claim: `--model`, then env GOOD7OB_RUNNER_MODEL, then `agent.model`; none = not reported. */
+export function resolveModel(flag: string | undefined, cfg: AgentConfig, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  for (const v of [flag, env.GOOD7OB_RUNNER_MODEL, cfg.model]) {
+    const m = v?.trim();
+    if (m) return m;
+  }
+  return undefined;
+}
+
+function deps(cfg: AgentConfig, store: AgentStateStore, log: (m: string) => void, runnerId?: number, model?: string): RoundDeps {
+  return { api: apiClient, store, cfg, log, runnerId, model };
+}
+
+function describeSlot(state: AgentState, nowMs = Date.now()): string {
+  if (state.status === 'idle') return '空闲（idle）';
+  const left = Math.round((Date.parse(state.deadline) - nowMs) / 60_000);
+  const timing = left >= 0 ? `剩余约 ${left} 分钟` : `已超时 ${-left} 分钟`;
+  const lines = [
+    `${state.status === 'busy' ? '处理中（busy）' : '已超时（timeout）'} 任务 #${state.taskId} ${state.taskNo ?? ''} ${state.name}`,
+    `  项目: ${state.projectId ?? '-'}  领取: ${state.claimedAt}  截止: ${state.deadline}  ${timing}`,
+  ];
+  if (state.assignmentId != null || state.stepId != null) {
+    lines.push(`  分配: #${state.assignmentId ?? '-'}  运行: #${state.runId ?? '-'}  步骤: #${state.stepId ?? '-'}  节点: ${state.nodeCode ?? '-'}`);
+  }
+  if (state.stopRequestedAt) lines.push(`  ! 后端已于 ${state.stopRequestedAt} 要求停止该步骤（服务端已释放，本地不再退回）`);
+  return lines.join('\n');
+}
+
+/** A sleep that `wake()` can cut short, so SIGINT ends both loops of `listen` at once. */
+function makeSleeper() {
+  const wakers = new Set<() => void>();
+  return {
+    sleep: (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          wakers.delete(wake);
+          resolve();
+        }, ms);
+        const wake = () => {
+          clearTimeout(timer);
+          wakers.delete(wake);
+          resolve();
+        };
+        wakers.add(wake);
+      }),
+    wakeAll: () => wakers.forEach((w) => w()),
+  };
+}
+
+/** `POST /api/v1/me/runners`, retried on transient errors (rp-auto-sched-0014); a rejected key ends the command. */
+async function registerRunner(
+  opts: RunnerOptions,
+  store: AgentStateStore,
+  log: (m: string) => void,
+  retry: { once: boolean; intervalMs: number; sleep: (ms: number) => Promise<void>; stopping: () => boolean },
+  onKeyRejected: () => never
+): Promise<RunnerRegistration | null> {
+  for (;;) {
+    try {
+      const data = await apiClient.post(REGISTER_PATH, registerPayload(opts));
+      const reg = toRegistration(data, opts);
+      await store.withLock(async () => store.writeRunner(reg));
+      return reg;
+    } catch (e) {
+      if (isKeyRejected(e)) onKeyRejected();
+      if (isFatalAuth(e)) fail('注册 Runner 失败（需要 AI 员工 Key）', e);
+      if (e instanceof InputError) fail('注册 Runner 失败', e);
+      if (retry.once) fail('注册 Runner 失败', e);
+      log(`注册 Runner 失败，${retry.intervalMs / 1000}s 后重试: ${msgOf(e)}`);
+      await retry.sleep(retry.intervalMs);
+      if (retry.stopping()) return null;
+    }
+  }
+}
+
+/** Heartbeat said stop: the backend already released those steps, so only the local slot is marked (no release). */
+async function handleStopSteps(stepIds: number[], store: AgentStateStore, log: (m: string) => void): Promise<void> {
+  log(`! 后端要求停止步骤: ${stepIds.join(', ')}`);
+  await store.withLock(async () => {
+    const cur = store.read();
+    if (cur.status === 'idle' || cur.stepId == null || !stepIds.includes(cur.stepId) || cur.stopRequestedAt) return;
+    store.write({ ...cur, stopRequestedAt: new Date().toISOString() });
+    log(`本地任务 #${cur.taskId}（步骤 #${cur.stepId}）已标记停止：本机 agent 请终止执行，槽位在后端状态变化后自动释放`);
+  });
+}
+
+export function registerAgentCommands(program: Command) {
+  const agent = program
+    .command('agent')
+    .description('Let a local AI agent pull good7ob AI tasks (single work slot per machine)');
+
+  agent
+    .command('listen')
+    .description('Register this machine as a Runner, keep its heartbeat, poll the AI task queue (assigned items first), claim one task at a time and hand it to the local agent')
+    .option('--interval <seconds>', 'Polling interval in seconds (overrides agent.intervalSeconds)')
+    .option('--once', 'Run a single round and exit')
+    .option('--slots <n>', 'Runner slots announced to the scheduler, 1-8 (default: agent.slots or 1)')
+    .option('--env <tags>', 'Runner env tags, comma separated subset of dev,test,prod (default: agent.envTags or none)')
+    .option('--agent-kind <code>', 'Agent kind, e.g. CLAUDE_CODE / CODEX (default: agent.agentKind or CLAUDE_CODE)')
+    .option('--host-id <id>', 'Host identity the runner is registered under (default: agent.hostId or the hostname)')
+    .option('--model <id>', 'Model id reported when claiming a task, checked by the backend model policy (default: env GOOD7OB_RUNNER_MODEL, then agent.model; none = not reported)')
+    .action(async (opts) => {
+      let cfg: AgentConfig;
+      let runnerOpts: RunnerOptions;
+      try {
+        cfg = loadConfig();
+        if (opts.interval !== undefined) cfg = resolveAgentConfig({ ...configService.get('agent'), intervalSeconds: opts.interval });
+        requireForward(cfg);
+        runnerOpts = resolveRunnerOptions(opts, cfg);
+      } catch (e) {
+        fail('agent 配置无效', e);
+      }
+      // g7b #3632: with a profile, the forward command gets the profile's env file (model keys) and every log line
+      // also goes to <profile>/runner.log. Without one nothing changes.
+      // g7b #3633: plus GOOD7OB_MCP_KEY (the profile's own key), which the MCP entry `setup` writes refers to as
+      // ${GOOD7OB_MCP_KEY}, so no MCP config file ever holds the key and a re-enrolled key reaches it at once.
+      const profile = activeProfile();
+      let childEnv: Record<string, string> | undefined;
+      try {
+        const profileKey = profile ? String(configService.get('apiKey') ?? '') : '';
+        childEnv = profile ? { ...readEnvFile(dataDir()), ...(profileKey ? { GOOD7OB_MCP_KEY: profileKey } : {}) } : undefined;
+      } catch (e) {
+        fail('读取配置档 env 文件失败', e);
+      }
+      const statusDir = dataDir();
+      const logFile = profile ? runnerLogFile() : undefined;
+      const toLogFile = (line: string) => {
+        if (!logFile) return;
+        try {
+          fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
+          fs.appendFileSync(logFile, `${line}\n`, { mode: 0o600 });
+        } catch {
+          /* the terminal / service log still has it */
+        }
+      };
+      const { url, secret, command } = cfg.forward;
+      const forward = url
+        ? (t: ForwardTask) => forwardWebhook(url, secret as string, t)
+        : (t: ForwardTask) => forwardCommand(command as string, t, undefined, childEnv);
+      const log = (m: string) => {
+        const line = stamp(m);
+        console.log(line);
+        toLogFile(line);
+      };
+      const logError = (m: string) => {
+        const line = stamp(m);
+        console.error(line);
+        toLogFile(line);
+      };
+      const store = new AgentStateStore();
+      const { sleep, wakeAll } = makeSleeper();
+
+      let stopping = false;
+      let exitCode = 0;
+      const stop = (why = '收到退出信号') => {
+        if (stopping) return;
+        stopping = true;
+        log(`${why}，退出（当前任务不退回；未开始的分配由后端收回）`);
+        wakeAll();
+      };
+      process.once('SIGINT', () => stop());
+      process.once('SIGTERM', () => stop());
+      // 401 anywhere (register, heartbeat, queue, claim): stop claiming, say so, exit non-zero (design 7.7-5)
+      let keyInvalid = false;
+      const onKeyInvalid = () => {
+        if (keyInvalid) return;
+        keyInvalid = true;
+        exitCode = EXIT_KEY_INVALID;
+        updateListenStatus(statusDir, { keyInvalidAt: new Date().toISOString() });
+        logError(KEY_INVALID_MESSAGE);
+        stop('停止领取任务');
+      };
+      if (profile) log(`配置档 ${profile}（${dataDir()}）${childEnv && Object.keys(childEnv).length ? `，转交命令附带环境变量: ${Object.keys(childEnv).join(', ')}` : ''}`);
+
+      // 1. register (idempotent on employee + host id)
+      const reg = await registerRunner(runnerOpts, store, log, {
+        once: !!opts.once,
+        intervalMs: cfg.intervalSeconds * 1000,
+        sleep,
+        stopping: () => stopping,
+      }, () => {
+        updateListenStatus(statusDir, { keyInvalidAt: new Date().toISOString() });
+        logError(KEY_INVALID_MESSAGE);
+        process.exit(EXIT_KEY_INVALID);
+      });
+      if (!reg) return;
+      updateListenStatus(statusDir, { pid: process.pid, runnerId: reg.runnerId, keyInvalidAt: undefined });
+      log(`Runner 已注册: #${reg.runnerId} ${reg.hostLabel}（hostId ${reg.runnerKey}，slots ${reg.slots}，env ${reg.envTags.join(',') || '无'}，${reg.agentKind}）`);
+      if (reg.slots > 1) log(`提示: 本机仍按单工作槽执行，slots=${reg.slots} 只用于向调度器申报容量`);
+
+      // 2. heartbeat loop (same loop as `good7ob heartbeat`), in-process so stopStepIds reach the local slot
+      const hbRunner: HeartbeatRunner = { runnerId: reg.runnerId, runnerKey: reg.runnerKey };
+      writeHeartbeatEntry({
+        agentPid: process.pid,
+        loopPid: process.pid,
+        startedAt: new Date().toISOString(),
+        runner: { ...hbRunner, slots: reg.slots, envTags: reg.envTags },
+      });
+      let lastBeatFailure = '';
+      let beatKeyRejected = false;
+      const beat = async () => {
+        const r = await sendBeat(hbRunner);
+        beatKeyRejected = !!r.keyRejected;
+        if (r.result === 'ok') updateListenStatus(statusDir, { lastBeatAt: new Date().toISOString() });
+        if (r.result === 'retry' && r.message !== lastBeatFailure) log(`心跳失败，继续重试: ${r.message}`);
+        lastBeatFailure = r.result === 'retry' ? r.message ?? '' : '';
+        if (r.stopStepIds.length) await handleStopSteps(r.stopStepIds, store, log);
+        return r.result;
+      };
+      const heartbeat = opts.once
+        ? beat().then((r) => (r === 'fatal' ? 'fatal' : 'agent-gone'))
+        : runLoop({ beat, agentAlive: () => !stopping, sleep, intervalMs: HEARTBEAT_INTERVAL_MS });
+      const heartbeatDone = heartbeat.then((end) => {
+        if (end === 'fatal' && beatKeyRejected) {
+          onKeyInvalid();
+        } else if (end === 'fatal') {
+          exitCode = 1;
+          stop('心跳被后端拒绝（Key 无效或非 AI 员工 Key）');
+        }
+      });
+
+      // 3. poll → claim (assigned first) → forward
+      const model = resolveModel(opts.model, cfg);
+      const d = deps(cfg, store, log, reg.runnerId, model);
+      log(`开始监听 AI 任务队列（间隔 ${cfg.intervalSeconds}s，转交: ${url ? `webhook ${url}` : 'command'}${cfg.projectId ? `，项目 ${cfg.projectId}` : ''}，runnerId ${reg.runnerId}，模型 ${model ?? '未上报'}）`);
+      let lastKind = '';
+      while (!stopping) {
+        try {
+          const r = await runRound(d, forward);
+          // busy / empty repeat every round; only say so when it changes.
+          if (r.kind !== lastKind && (r.kind === 'busy' || r.kind === 'empty' || r.kind === 'assigned_elsewhere')) {
+            log(
+              r.kind === 'busy'
+                ? describeSlot(r.state)
+                : r.kind === 'assigned_elsewhere'
+                ? `队列中的任务 #${r.refused.join(', #')} 已分配给其他 Runner，等待分配给本 Runner 的工作项`
+                : '队列为空，等待新任务'
+            );
+          }
+          if (r.kind === 'claimed') {
+            const ctx = describeAssignment(r.task);
+            if (ctx) console.log(ctx);
+          }
+          lastKind = r.kind;
+        } catch (e) {
+          if (isKeyRejected(e)) {
+            onKeyInvalid();
+            break;
+          }
+          log(`本轮失败: ${msgOf(e)}`);
+          lastKind = '';
+        }
+        if (opts.once || stopping) break;
+        await sleep(cfg.intervalSeconds * 1000);
+      }
+      stopping = true;
+      wakeAll();
+      await heartbeatDone;
+      // rp-auto-sched-0013: clean exit frees the runner's unclaimed leases
+      await finishHeartbeat(process.pid, hbRunner);
+      if (exitCode) process.exit(exitCode);
+    });
+
+  agent
+    .command('enroll <token>')
+    .description('Redeem a one-time enrollment token (g7e_…): writes the AI employee key, API address and model keys into a configuration profile, never printing them')
+    .option('--profile <name>', 'Profile to write (default: the global --profile / GOOD7OB_PROFILE, else the name in the answer, e.g. org115-emp41)')
+    .option('--api-url <url>', 'API address to redeem at and store in the profile (default: the profile\'s, else this install\'s)')
+    .option('--agent-kind <code>', 'Agent kind sent with the redeem and stored as agent.agentKind (default: CLAUDE_CODE)')
+    .option('--no-forward', 'Do not write the default Claude Code forward command (written only for agentKind CLAUDE_CODE when the profile has no forward yet)')
+    .option('--json', 'Output as JSON (no key in it)')
+    .action(async (token, opts) => {
+      let r: EnrollResult;
+      try {
+        r = await enroll({ token, profile: opts.profile, apiUrl: opts.apiUrl, agentKind: opts.agentKind, forward: opts.forward });
+      } catch (e) {
+        return fail('接入失败', e);
+      }
+      console.log(opts.json ? JSON.stringify(r, null, 2) : describeEnroll(r));
+    });
+
+  agent
+    .command('next')
+    .description(`Claim the next task for the calling agent (exit ${EXIT_BUSY}: slot busy, ${EXIT_EMPTY}: queue empty, ${EXIT_ASSIGNED_ELSEWHERE}: only tasks assigned to other runners)`)
+    .option('--model <id>', 'Model id reported on claim (default: env GOOD7OB_RUNNER_MODEL, then agent.model; none = not reported)')
+    .option('--json', 'Output as JSON')
+    .action(async (opts) => {
+      let r;
+      let runner: RunnerRegistration | null = null;
+      try {
+        const store = new AgentStateStore();
+        runner = store.readRunner();
+        const cfg = loadConfig();
+        r = await runRound(deps(cfg, store, (m) => console.error(m), runner?.runnerId, resolveModel(opts.model, cfg)));
+      } catch (e) {
+        fail('领取任务失败', e);
+      }
+      if (r.kind === 'empty') {
+        console.log(opts.json ? JSON.stringify({ status: 'empty' }) : '队列为空，没有可领取的任务');
+        process.exit(EXIT_EMPTY);
+      }
+      if (r.kind === 'assigned_elsewhere') {
+        console.log(
+          opts.json
+            ? JSON.stringify({ status: 'assigned_elsewhere', refused: r.refused })
+            : `队列中的任务 #${r.refused.join(', #')} 已分配给其他 Runner（409），本 Runner${runner ? ` #${runner.runnerId}` : '（未注册）'} 无可领取的任务`
+        );
+        process.exit(EXIT_ASSIGNED_ELSEWHERE);
+      }
+      if (r.kind === 'busy') {
+        console.log(opts.json ? JSON.stringify(r.state, null, 2) : `本机已有任务在处理，不领取新任务:\n${describeSlot(r.state)}`);
+        process.exit(EXIT_BUSY);
+      }
+      if (r.kind === 'claimed') {
+        if (opts.json) return console.log(JSON.stringify({ slot: r.state, task: r.task, runner }, null, 2));
+        const ctx = describeAssignment(r.task);
+        console.log(`✓ 已领取:\n${describeSlot(r.state)}${ctx ? `\n${ctx}` : ''}`);
+      }
+    });
+
+  agent
+    .command('done <taskId>')
+    .description('Finish the task and free the local slot. A slot holding a run step reports `run step done` (the run engine moves the task); otherwise the task status is set directly')
+    .option('--status <status>', 'Target status (e.g. awaiting_completion_approval for gated tasks); for a run step only `blocked` is used: the step fails as BLOCKED (waiting on a person)', 'completed')
+    .option('--summary <text>', 'Run step: completion summary (≤ 500 chars)')
+    .option('--pr <url>', 'Run step: PR link (repeatable)', collect, [])
+    .option('--no-step', 'Even when the slot holds a run step, set the task status directly (old path; the run engine follows the task status)')
+    .action(async (taskId, opts, cmd: Command) => {
+      let id: number;
+      let store: AgentStateStore;
+      let slot: AgentState;
+      try {
+        id = parseId(taskId, 'taskId');
+        store = new AgentStateStore();
+        slot = store.read();
+      } catch (e) {
+        return fail('更新任务状态失败', e);
+      }
+      // prd-0137 / design n3 §7: a slot claimed from a scheduler assignment carries its step → report the step.
+      if (opts.step !== false && slot.status !== 'idle' && slot.taskId === id && slot.stepId != null && slot.runId != null) {
+        try {
+          // --status blocked = waiting on a person (e.g. an open Question, rp-pm-wf-0058): the step fails as BLOCKED so
+          // the run stops and a person can retry it after answering; reporting it done would let the run move on.
+          const blocked = cmd.getOptionValueSource('status') === 'cli' && String(opts.status).trim().toLowerCase() === 'blocked';
+          if (cmd.getOptionValueSource('status') === 'cli' && !blocked) {
+            console.error(`! 本地工作槽持有运行 #${slot.runId} 的步骤 #${slot.stepId}：任务状态由运行引擎推进，--status ${opts.status} 未使用（需要直接改任务状态请加 --no-step）`);
+          }
+          const target = { runId: slot.runId, stepId: slot.stepId, fromSlot: true };
+          const orgId = await resolveOrg(apiClient, undefined, slot.orgId ?? undefined);
+          const kind = blocked ? 'fail' : 'done';
+          const body = blocked
+            ? failBody({ reason: 'BLOCKED', message: opts.summary?.trim() || BLOCKED_DEFAULT_MESSAGE })
+            : doneBody({ summary: opts.summary, pr: opts.pr });
+          const r = await finishStep(apiClient, store, orgId, target, kind, body);
+          console.log(describeFinish(kind, target, r));
+        } catch (e) {
+          console.error(e instanceof InputError ? `✗ 参数错误: ${e.message}` : `✗ 回报步骤完成失败: ${describeRunError(e)}`);
+          if (stepLost(e)) console.error('  该步骤已不属于本机：确认后用 good7ob agent reset --keep-runner 清空本地槽，或加 --no-step 直接改任务状态');
+          process.exit(1);
+        }
+        return;
+      }
+      try {
+        // Backend state machine errors (e.g. gated tasks) are surfaced verbatim by ApiClient.
+        await apiClient.put(`/progress/tasks/${id}`, { status: opts.status });
+        await store.withLock(async () => {
+          const cur = store.read();
+          if (cur.status !== 'idle' && cur.taskId !== id) {
+            console.error(`! 本地记录的任务是 #${cur.taskId}，与 #${id} 不一致；本地工作槽仍按要求清空`);
+          }
+          store.write(IDLE);
+        });
+        console.log(`✓ 任务 #${id} 已更新为 ${opts.status}，本地工作槽已空闲`);
+      } catch (e) {
+        fail('更新任务状态失败', e);
+      }
+    });
+
+  agent
+    .command('start <taskId>')
+    .description(`Mark the task as executed by this agent session (agent-exec lease; exit ${EXIT_HELD}: another session holds it). The task must be in_progress; same session again = renew`)
+    .option('--session <uuid>', 'Session id of this agent window (default: env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID)')
+    .option('--json', 'Output as JSON')
+    .action(async (taskId, opts) => {
+      let r;
+      try {
+        const id = parseId(taskId, 'taskId');
+        r = await apiClient.post(execPath(id, 'start'), startBody(requireSessionId(opts.session)));
+      } catch (e) {
+        return failExec('开始执行失败', e, opts.json, false);
+      }
+      console.log(opts.json ? JSON.stringify(r, null, 2) : describeStart(r));
+    });
+
+  agent
+    .command('end <taskId>')
+    .description(`End this session's execution of the task (nothing held = no-op; exit ${EXIT_HELD}: another session holds it)`)
+    .option('--session <uuid>', 'Session id of this agent window (default: env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID; none = match on user + AI employee)')
+    .option('--force', 'End somebody else\'s execution (task owner or project admin only)')
+    .option('--json', 'Output as JSON')
+    .action(async (taskId, opts) => {
+      let r;
+      try {
+        const id = parseId(taskId, 'taskId');
+        r = await apiClient.post(execPath(id, 'end'), endBody(resolveSessionId(opts.session), !!opts.force));
+      } catch (e) {
+        return failExec('结束执行失败', e, opts.json, !opts.force);
+      }
+      console.log(opts.json ? JSON.stringify(r, null, 2) : describeEnd(r));
+    });
+
+  agent
+    .command('status')
+    .description('Show the local work slot, the runner registration and the effective agent config')
+    .option('--json', 'Output as JSON')
+    .action((opts) => {
+      try {
+        const cfg = loadConfig();
+        const store = new AgentStateStore();
+        const slot = store.read();
+        const runner = store.readRunner();
+        if (opts.json) return console.log(JSON.stringify({ slot, runner, config: { ...cfg, forward: { ...cfg.forward, secret: cfg.forward.secret ? '(set)' : undefined } } }, null, 2));
+        const { url, secret, command } = cfg.forward;
+        if (activeProfile()) console.log(`配置档: ${activeProfile()}（${dataDir()}）`);
+        console.log(`工作槽: ${describeSlot(slot)}`);
+        console.log(`Runner: ${describeRunner(runner)}`);
+        console.log('配置:');
+        console.log(`  intervalSeconds: ${cfg.intervalSeconds}`);
+        console.log(`  expectedMinutes: ${cfg.expectedMinutes}`);
+        console.log(`  graceMinutes:    ${cfg.graceMinutes}`);
+        console.log(`  projectId:       ${cfg.projectId ?? '(全部)'}`);
+        console.log(`  slots:           ${cfg.slots ?? '(默认 1)'}`);
+        console.log(`  envTags:         ${cfg.envTags?.length ? cfg.envTags.join(',') : '(无)'}`);
+        console.log(`  agentKind:       ${cfg.agentKind ?? '(默认 CLAUDE_CODE)'}`);
+        console.log(`  hostId:          ${cfg.hostId ?? '(默认 hostname)'}`);
+        console.log(`  model:           ${resolveModel(undefined, cfg) ?? '(未设置，领取时不上报)'}`);
+        console.log(`  forward.url:     ${url || '(not set)'}`);
+        console.log(`  forward.secret:  ${secret ? '(set)' : '(not set)'}`);
+        console.log(`  forward.command: ${command || '(not set)'}`);
+      } catch (e) {
+        fail('读取 agent 状态失败', e);
+      }
+    });
+
+  agent
+    .command('reset')
+    .description('Force the local slot back to idle and forget the runner registration (listen re-registers)')
+    .option('--release', 'Release the current task back to the queue first')
+    .option('--keep-runner', 'Keep the runner registration, only reset the slot')
+    .action(async (opts) => {
+      try {
+        const store = new AgentStateStore();
+        let hadRunner = false;
+        await store.withLock(async () => {
+          // A corrupt state file must still be resettable, so don't let read() block a plain reset.
+          let cur: AgentState = IDLE;
+          let runner: RunnerRegistration | null = null;
+          try {
+            cur = store.read();
+            runner = store.readRunner();
+          } catch (e) {
+            if (opts.release) throw e;
+          }
+          if (opts.release && cur.status !== 'idle') {
+            const r = await releaseTask(apiClient, cur.taskId, '本机 agent 手动 reset 退回');
+            console.log(`✓ 任务 #${cur.taskId} 已退回（${r?.status ?? '-'}）`);
+          }
+          hadRunner = !!runner;
+          store.write(IDLE);
+          if (!opts.keepRunner) store.writeRunner(null);
+        });
+        console.log(`✓ 本地工作槽已重置为 idle${opts.keepRunner ? '' : hadRunner ? '，Runner 注册记录已清除' : ''}`);
+      } catch (e) {
+        fail('重置失败', e);
+      }
+    });
+
+  registerUsageCommands(agent);
+
+  return agent;
+}
