@@ -13,9 +13,7 @@ import * as tty from 'tty';
 import { Readable, Writable } from 'stream';
 import { enroll } from '../agent/enroll';
 import { buildSpec, install, realSys, which } from '../service/service';
-import { installTaskSync } from '../agent/hooks/install';
 import { ExecOptions, ExecResult, SetupDeps, SetupError, SetupIo, parseAgent, runSetup } from './wizard';
-import { readStdinLine, tokenArg } from '../../utils/secretInput';
 
 const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -100,17 +98,6 @@ export function terminalIo(): SetupIo {
   };
 }
 
-/** A secret: typed on the terminal without echo, else read from stdin (arc-0015 §4). Empty = nothing given. */
-export async function readSecret(question: string): Promise<string> {
-  if (!process.stdin.isTTY) return readStdinLine();
-  const io = terminalIo();
-  try {
-    return ((await io.askSecret(question)) ?? '').trim();
-  } finally {
-    io.close?.();
-  }
-}
-
 export function realSetupDeps(): SetupDeps {
   const sys = realSys();
   return {
@@ -126,35 +113,31 @@ export function realSetupDeps(): SetupDeps {
     env: process.env,
     home: os.homedir(),
     nodeDir: path.dirname(process.execPath),
-    installHooks: (o) => installTaskSync(o),
   };
 }
 
 export function registerSetupCommands(program: Command, deps: () => SetupDeps = realSetupDeps) {
   program
-    .command('setup [token]')
+    .command('setup <token>')
     .description('Set this machine up as a runner from a one-time enrollment token: AI tool, login check, enroll, forward command, MCP, background service')
     .option('--api-url <url>', 'API address to enroll at (the install script passes its site\'s)')
-    .option('--token-stdin', 'Read the token from stdin instead of the command line (the desktop app uses this)')
     .option('--profile <name>', 'Profile to write (default: the name in the enrollment answer, e.g. org115-emp41)')
     .option('--yes', 'Take every default without asking (installs Claude Code if no AI tool is found; fails instead of waiting for a login)')
     .option('--agent <tool>', 'AI tool to use: claude | gemini | codex (default: the first found in that order)')
     .option('--no-mcp', 'Skip adding the good7ob MCP to the AI tool')
     .option('--no-service', 'Configure only; do not install the background service (run `agent listen` yourself)')
-    .option('--no-hooks', 'Skip the task status sync hooks (agent hooks install --scope project in the profile\'s work dir)')
     .action(async (token, opts) => {
       const d = deps();
       try {
         await runSetup(
           {
-            token: await tokenArg(token, opts.tokenStdin),
+            token,
             apiUrl: opts.apiUrl,
             profile: opts.profile,
             yes: !!opts.yes,
             agent: opts.agent !== undefined ? parseAgent(opts.agent) : undefined,
             mcp: opts.mcp,
             service: opts.service,
-            hooks: opts.hooks,
           },
           d
         );

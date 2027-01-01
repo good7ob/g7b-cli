@@ -18,7 +18,7 @@ import { extractRecords } from '../../utils/extractRecords';
 import { AgentStateStore } from '../agent/state';
 import {
   FILES_MAX, FileItem, OPERATIONS, Operation, RUN_STATUSES, StepTarget, artifactItem, batches, describeRunError, doneBody,
-  failBody, httpsLink, operationBody, parseFilesJson, prLinks, versionOf, parseSeq, parseToolCallsJsonl, resolveTarget, runBase, stepBase, stepLost,
+  failBody, operationBody, parseFilesJson, versionOf, parseSeq, parseToolCallsJsonl, resolveTarget, runBase, stepBase, stepLost,
 } from './input';
 import { pickStep, renderEvent, renderRunDetail, renderRunList, renderSegments } from './render';
 import { Git, LogUploadError, appendLog, describeFinish, finishStep, gitDiffSummary, realGit, resolveOrg } from './steps';
@@ -237,8 +237,8 @@ export function registerRunCommands(program: Command) {
       .description('Report the step finished (AI employee key holding the step); frees the local slot when it held the step')
       .option('--summary <text>', '完成摘要（≤ 500 字）')
       .option('--result <result>', '完成程度 completed|partial（partial 以 "[partial] " 前缀写入摘要）', 'completed')
-      .option('--pr <url>', 'PR 链接，https:// 开头（可重复）', collect, [])
-      .option('--artifact <type:ref>', '产物 <type>:<id|https 链接>，如 TEST_RUN:7（可重复）', collect, [])
+      .option('--pr <url>', 'PR 链接（可重复）', collect, [])
+      .option('--artifact <type:ref>', '产物 <type>:<id|url>，如 TEST_RUN:7（可重复）', collect, [])
       .option('--tokens <n|json>', '自报 token：总数，或 {"input","output","cacheRead","cacheWrite"}')
       .option('--from-git <base>', '同时上报 git diff <base>...HEAD 的修改文件摘要（只发路径与行数）')
       .option('--files <json|@file>', '同时上报修改文件摘要 JSON 数组')
@@ -246,8 +246,7 @@ export function registerRunCommands(program: Command) {
       .option('--commit-range <range>', 'commit 范围，如 abc..def')
   ).action((o) =>
     guard('回报步骤完成失败', async () => {
-      // fix: #174 https://github.com/good7ob/g7b-cli/issues/174
-      const files = collectFiles(o, prLinks(o.pr)[0]);
+      const files = collectFiles(o, o.pr?.[0]);
       const body = doneBody({ ...o, branch: o.branch ?? files.branch, commitRange: o.commitRange ?? files.commitRange }, files.files);
       warnFilesCap(files.files);
       const { t, orgId, store } = await target(o);
@@ -264,7 +263,7 @@ export function registerRunCommands(program: Command) {
       .option('--message <text>', '补充说明（≤ 500 字）')
       .option('--code <code>', '失败码 TEST_FAILED|REVIEW_FAILED|AGENT_ERROR|BLOCKED|OTHER（TEST_FAILED / REVIEW_FAILED 触发返工）')
       .option('--retryable', '暂时性失败（未给失败码时记为 AGENT_ERROR，否则 OTHER），便于人工 run step retry')
-      .option('--artifact <type:ref>', '产物 <type>:<id|https 链接>（可重复）', collect, [])
+      .option('--artifact <type:ref>', '产物 <type>:<id|url>（可重复）', collect, [])
       .option('--tokens <n|json>', '自报 token')
   ).action((o) =>
     guard('回报步骤失败失败', async () => {
@@ -334,22 +333,20 @@ export function registerRunCommands(program: Command) {
       .description('Report changed files: paths and added / deleted line counts only, never contents')
       .option('--from-git <base>', '用 git diff --numstat <base>...HEAD 计算（已提交的改动）')
       .option('--files <json|@file>', '直接给出 JSON 数组 [{path, changeType, linesAdded, linesDeleted}]')
-      .option('--pr <url>', 'PR 链接，https:// 开头（写入每条记录）')
+      .option('--pr <url>', 'PR 链接（写入每条记录）')
       .option('--branch <name>', '分支名（--from-git 时默认当前分支）')
       .option('--commit-range <range>', 'commit 范围（--from-git 时默认 merge-base..HEAD）')
   ).action((o) =>
     guard('上报修改文件失败', async () => {
       if (o.fromGit === undefined && o.files === undefined) throw new InputError('需要 --from-git <base> 或 --files <json|@file>');
-      // fix: #174 https://github.com/good7ob/g7b-cli/issues/174
-      const pr = httpsLink(o.pr, '--pr');
-      const f = collectFiles(o, pr);
+      const f = collectFiles(o, o.pr);
       if (!f.files?.length) {
         emit(o.json, { stored: 0 }, () => '没有修改文件，未上报');
         return;
       }
       warnFilesCap(f.files);
       const body: Record<string, unknown> = { files: f.files };
-      if (pr) body.prUrl = pr;
+      if (o.pr) body.prUrl = o.pr;
       const branch = o.branch ?? f.branch;
       const commitRange = o.commitRange ?? f.commitRange;
       if (branch) body.branch = branch;
@@ -368,7 +365,7 @@ export function registerRunCommands(program: Command) {
       .command('add')
       .description('Attach an artifact reference to the step (idempotent)')
       .requiredOption('--type <type>', 'PR | REVIEW_REPORT | TEST_RUN | EXTERNAL（以及 TEST_CASE / SCREENSHOT / BUG / REPORT / PRD / DESIGN / DOC / DELIVERABLE_PACKAGE / GATE_RESULT / ACCEPTANCE_RECORD / RELEASE / DEPLOY_RECORD）')
-      .requiredOption('--ref <id|url>', '对象 id 或 https:// 链接')
+      .requiredOption('--ref <id|url>', '对象 id 或链接')
       .option('--title <text>', '标题')
   ).action((o) =>
     guard('添加产物失败', async () => {

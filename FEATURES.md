@@ -32,7 +32,6 @@
 - [org ai-employee — AI 员工 Key 与档案](#org-ai-employee--ai-员工-key-与档案)
 - [heartbeat — 本地 Agent 在线心跳](#heartbeat--本地-agent-在线心跳)
 - [run — 自动化运行与步骤回报](#run--自动化运行与步骤回报)
-- [agent hooks — 任务状态同步](#agent-hooks--任务状态同步)
 - [worktree — 本机 worktree 占用登记](#worktree--本机-worktree-占用登记)
 - [test-run — 测试运行上传](#test-run--测试运行上传)
 - [uc — 用户用例](#uc--用户用例)
@@ -501,12 +500,12 @@ API 端点前缀：`/progress/projects`
 | 命令 | 说明 |
 |------|------|
 | `pm project list` | 列出项目，支持状态/关键词过滤、分页 |
-| `pm project get <id>` | 查看项目详情（进度及其口径和明细：已完成 / 计入、待验收、按状态估算、人工填写、缺工时；全部任务数、剩余天数等） |
+| `pm project get <id>` | 查看项目详情（进度、任务数、剩余天数等） |
 | `pm project create` | 创建项目（名称必填） |
 | `pm project update <id>` | 更新项目信息 |
 | `pm project delete <id>` | 软删除项目（需 `-f` 确认） |
 | `pm project archive <id>` | 归档项目（`--unarchive` 取消归档） |
-| `pm project recalculate <id>` | 按任务的有效进度重新计算项目进度，输出「重算前 → 重算后（按任务数 / 按预估工时）」 |
+| `pm project recalculate <id>` | 根据任务完成度重新计算项目进度 |
 | `pm project gantt <id>` | 获取 Gantt 图表数据 |
 | `pm project participants <id>` | 列出项目参与者 |
 | `pm project add-participant <project-id>` | 添加参与者（需 `--user-id`） |
@@ -617,12 +616,6 @@ good7ob pm task list 4 --tag AI员工二期
 「已提交验收（完成待验收），等待在成果验证中通过」。任务负责人可 `--status completed --skip-acceptance --reason <理由>`
 跳过验收直接完成（写任务动态与审计）；AI 员工不能跳过（2000）。`pm task submit-acceptance <id> [--summary <说明>]`
 显式提交验收（仅进行中的任务，否则 1007）。
-
-**AI 执行改为人工执行（backend #1960，prd-0071 `rp-pm-task-0110`）：** 任务离开过「未开始」以后，把执行人从 AI 改成人工
-（如 `--executor-type HUMAN`），服务端要求理由：`pm task update <id> --executor-type HUMAN --executor-id <用户 ID>
---executor-change-reason <理由>`（1–500 字，请求字段 `executorChangeReason`）。只有任务创建人、负责人、属主、项目属主或项目创建人、
-组织 owner / 管理员能改（靠认领得来的属主、负责人不算，2000）；不带理由时服务端回 1000「把 AI 执行改为人工执行须填写理由」，
-命令行原样打出来、退出码 1。`--executor-change-reason` 要和 `--executor-type` 一起用，空或超过 500 字在本地先拒绝。
 
 **`pm task move` 选项：**
 
@@ -1154,14 +1147,14 @@ API 端点前缀：`/approvals`（需登录 + 组织成员）。没有"创建审
 |------|------|
 | `approval list` | 我所在组织的审批（新的在前，分页）；`--status` `--target-type`（如 RELEASE、PRD，不区分大小写）`--target-id` `--product` `--mine` `-p/--page` `--page-size`（≤100，默认 20） |
 | `approval get <id>` | 详情；显示我能否决定 / 撤销、决定人与意见、是否自批 |
-| `approval approve <id> [--ack-blockers <判定 id>]` | 批准；`--comment` 可选。PRD 评审、修改提议的被审版本最新有效判定有未忽略的阻塞时，服务端拒绝（`1007`），命令行列出全部阻塞项（带证据）和判定 id；已知晓仍要批准（提议即合并）的，加 `--ack-blockers <判定 id>` 再批，审批记录写「带阻塞批准」/「带阻塞合并」（prd-0020 rp-forge-prd-0196，backend B3 #1786）。id 不是最新判定（期间有人补做或重新分析）时同样拒绝并给出新 id |
+| `approval approve <id>` | 批准；`--comment` 可选 |
 | `approval reject <id> --comment <text>` | 驳回；`--comment` 必填 |
 | `approval cancel <id>` | 撤销（申请人或 owner/admin） |
 
 `--mine`：只列**我能决定的** pending 申请（我是 owner/admin 且不是申请人；若我是唯一审批人，自己的申请也算），后端会忽略 `--status`，所以 `--mine` 不能与 pending 以外的 `--status` 同用。
 `--product` 只是过滤条件，**不**读 `GOOD7OB_PRODUCT_ID`（否则会悄悄缩小"待我决定"的范围）。
 决定权限：仅组织 owner/admin；申请人不能批准/驳回自己的申请，唯一例外是组织里没有其他审批人，此时批准会标记 `selfApproved`（CLI 会提示）。
-业务错误码：`1000` 缺参（驳回没写意见）、`1001` 值非法、`1002` 不存在、`1007` 当前不能批准（PRD 有要确认的阻塞判定，见 `--ack-blockers`；或修改提议提交时的判定有阻塞，不能合并）、`1009` 已被处理（含并发的第二个决定者，用 `approval get` 看结果）、`2000` 无权限、`999/401` 未登录。所有命令支持 `--json`，无二次确认。
+业务错误码：`1000` 缺参（驳回没写意见）、`1001` 值非法、`1002` 不存在、`1009` 已被处理（含并发的第二个决定者，用 `approval get` 看结果）、`2000` 无权限、`999/401` 未登录。所有命令支持 `--json`，无二次确认。
 
 ### PRD 审批（g7b #1061-D）
 
@@ -1169,17 +1162,11 @@ API 端点前缀：`/approvals`（需登录 + 组织成员）。没有"创建审
 
 | 命令 | 说明 |
 |------|------|
-| `prd request-approval <document-id> [--description <text>] [--analyze-first]` | 提交该文档审批（仅会话所有者）；`--description` ≤2000 字。**默认不做 AI 分析、不扣 Credits**：草稿、待澄清、待评审都能直接提交，评审页标「未做 AI 分析」。`--analyze-first`：先做一次 AI 分析（扣 Credits，模型最长约 300 秒，超时后轮询审批状态），无阻塞才提交；结果未知时读当前版本的有效判定，说明下一步怎么做：当前版本已有有效判定时，再加 `--analyze-first` 重跑会复用它、不再扣费（backend #1794），没有时会分析一次、扣一次；超时后靠轮询确认已提交时，看不出这次是否复用，所以不说扣没扣费；输出分三种——「先做了 AI 分析并已提交」「已做 AI 分析，有阻塞，未提交」（PRD 退回待澄清，退出码 1）、额度不足（`4015 / 4031 / 4032`，没分析、没扣费、没提交，提示去掉 `--analyze-first` 直接提交） |
+| `prd request-approval <document-id> [--description <text>]` | 提交该文档审批（仅会话所有者）；`--description` ≤2000 字 |
 | `prd approval-status <document-id>` | 该文档最新一次审批状态（`none｜pending｜approved｜rejected｜cancelled`，仅所有者可查） |
 | `prd approval-document <approval-id>` | 通过审批 id 只读查看 PRD 内容（申请人 / 该组织 owner-admin），显示 `⚠ 这不是最新版本`（当后端返回 `isLatest: false` 时） |
-| `prd supplement-analyze <approval-id> [--dry-run] [--yes]` | 评审中对被审版本**补做** AI 分析（PRD 评审、修改提议审批都可以）。**扣点的人（或其组织额度）的 Credits，不扣发起人**；AI 员工的 Key 按现有归属记在签发人名下。只有发起人和有资格的评审人能做，AI 员工只能作为发起人；被审版本已有判定（不需要补做，退出码 0）、有人正在分析、审批不在待处理时不做；判定因改交付等级过期的算没有有效判定，可以补做（rp-forge-prd-0193）。须确认扣费：终端里会问，非交互环境加 `--yes`。`--dry-run` 只读：资格、有没有已有判定、会扣谁。同步等待（模型最长约 300 秒），超时后轮询评审页。不改 PRD 状态、不撤销审批单；补做出阻塞评审人仍可批准，但评审被撤回或打回后不改内容再提交，这条阻塞照样拦（rp-forge-prd-0196）。发起人自己补做时付费的就是发起人 |
 
-业务错误码：`request-approval` — `1001` 说明超 2000 字、`1002` 文档不存在或不属于你、`1006` 已有待处理审批或该 PRD 正在做 AI 分析、`1007` 当前不能提交（PRD 不是草稿 / 待澄清 / 待评审、该版本最新的 AI 分析有阻塞、非最新版本 / 已锁定等，方括号里是服务端原因）、`2000` 非组织成员；`approval-document` — `1002` 审批不存在或不是 PRD 审批、`2000` 无权查看；`supplement-analyze` — `1001` 没带确认扣费、`1002` 不是 PRD 评审或修改提议审批、`1006` 已有判定或有人在分析、`1007` 审批已结束、`2000` 无权（审批不存在也是这条）、`4015 / 4031 / 4032` 额度不足（没扣费，评审照常）、`7101 / 7102` 模型不可用或超时（没扣费）。
-
-提交评审和 AI 分析是两个独立动作（prd-0020 rp-forge-prd-0187～0196）：
-- `prd analyze` 想提前知道质量时用：草稿、待澄清、待评审都能做。待评审只在当前版本没有**有效判定**时做（不进「AI 分析中」，无阻塞留在待评审，有阻塞退回待澄清），已有有效判定的跳过、不重复扣费。「有效判定」按后端 readiness 的 `gateFresh` / `staleReason`：判定针对当前版本，且之后没有出新版本、没有改交付等级（`DELIVERY_LEVEL_CHANGED`，改回原等级重新有效）、没有被评审打回（prd-0020 1.0.29 rp-forge-prd-0092、0190）。打回后的旧阻塞判定不再挡分析，但不改内容再提交时照样拦（rp-forge-prd-0098）。评审中要补做用 `prd supplement-analyze`。
-- `prd proposal submit` 同一套规则：默认不做 AI 分析、不扣 Credits（审查页标「未做 AI 分析」，可以合并）；`--analyze-first` 提交时先判定（扣 Credits），有阻塞的提议不能合并。审查中补做的结论不拦合并。提议撤销后不带分析重提、被审版本已有以前的判定时，审查页显示那条判定（上次提交时做的），只作提醒，不拦合并，也不能再补做（rp-forge-prd-0121）。
-- **AI 员工怎么选**：① 默认直接提交（不分析），省钱，由评审人判断；② 想提前知道质量，先 `prd analyze`（或 MCP `prd_analyze`），或提交时加 `--analyze-first`（MCP `analyzeFirst=true`），都扣该 Key 签发人（或其组织额度）的 Credits；③ AI 员工不能用 `approval approve` 批准评审，也不能作为评审人补做分析（只能作为发起人补做自己提交的那张）。
+业务错误码：`request-approval` — `1001` 说明超 2000 字、`1002` 文档不存在或不属于你、`1006` 已有待处理审批、`1007` 当前状态不允许（会话已归档 / 非最新版本 / 已锁定 / 有未解决的补充问题 / 会话未关联产品）、`2000` 非组织成员；`approval-document` — `1002` 审批不存在或不是 PRD 审批、`2000` 无权查看。
 
 ```bash
 good7ob approval list --mine
@@ -1531,28 +1518,9 @@ prd-0137（想法 #188，任务 #2226），后端 #992：`/api/v1/orgs/{orgId}/r
 **与既有命令的衔接**
 
 - `agent done <taskId>`：槽是该任务且带 `stepId` 时改为 `run step done`（可带 `--summary` / `--pr`），不再 `PUT /progress/tasks/{id}`（任务状态由运行引擎推进；`--status` 此时不使用并提示）；`--no-step` 保留旧路径（后端按任务状态兜底推进步骤）。回报失败时不清槽。
-- `agent end <task> --done [--summary] / --blocked <原因>`（prd-0192 DD13）：槽持有该任务的步骤时先回报步骤（`--done` → `run step done`，`--blocked` → `run step fail` `BLOCKED`，原因作说明），再发不带结果的 `agent-exec/end` 释放占用；回报失败退出 1，不发 end。槽里没有步骤时照旧发带结果的 end，并清空同一任务的工作槽。Runner 默认提示词改用 `agent end`。
 - `log save`：新增 `--run-id / --step-id / --node-code`；都不给时，若槽带步骤且 `--task-id` 未给或等于槽里的任务，自动带上槽里的 `runId / stepId / nodeCode`（未给 `--task-id` 时同时带 `taskId`），stderr 提示；`--no-run-link` 关闭。后端校验步骤属于该任务（否则 `1001`）。
 
 **错误码**：`2718` 步骤回报只接受 AI 员工 Key；`2000 STEP_NOT_HELD` 步骤不是本员工持有（已改派 / 租约收回，提示 `agent reset --keep-runner`）；`2000 RUN_NOT_VISIBLE` 无权查看；`2719` 步骤结束超过 10 分钟；`2722` 单步日志超过 50 MB；`2703` AI 员工 Key 不能操作运行；`2723` version 冲突；`2720 / 2721` 不能重跑 / 达到重试上限；`2725` 只有已暂停的运行可放弃；`2727` 产物类型不在闭集。
-
-## agent hooks — 任务状态同步
-
-prd-0192（arc-0008 / api-0004 §6.6）：AI 会话开工、续期、结束时自动给平台任务发信号。
-
-| 命令 | 说明 |
-|---|---|
-| `agent hooks install [--scope user\|project] [--no-claude] [--no-codex] [--no-skill] [--no-git] [--git-template] [--project <id>] [--cli <name>] [--dry-run] [--json]` | 安装各部件：`claude`（settings.json 的 `SessionStart` / `UserPromptSubmit` / `SessionEnd` hook，timeout 5，加上用量 `Stop` hook，timeout 30）、`skill`（`.claude/skills/good7ob-task-sync/SKILL.md`）、`codex`（`AGENTS.md` 区块 `<!-- good7ob:task-sync:begin v1 -->`）、`project-map`（`git config --local good7ob.projectId`）、`git`（已关联仓库的 `<git-common-dir>/hooks/pre-push`，见下）、`git-template`（仅 `--git-template`：`~/.good7ob/git-template`（hook 和 git 默认的 `info/exclude`）加全局 `init.templateDir`，已指向别处时不改）。user 级写 `~/.claude`、`~/.codex/AGENTS.md`，project 级写 `./.claude`、`./AGENTS.md`，会话 hook 命令带 ` --scope project`。幂等；别人的 hook 保持原值和顺序；settings 不是合法 JSON 时该部件失败、文件不动，其余照装，退出 1。每个部件一行 `<部件>  <动作>  <路径>`；`--json` 为 `[{part, path, action, version, note, snippet}]`（后三项没有时省略）。user 级且仓库未关联时末尾提示如何关联 |
-| `agent hooks uninstall [同上]` | 只删安装加上的内容；安装时新建的文件和目录一并删除（清单 `~/.good7ob/task-sync/install-manifest.json`），原有文件逐字节还原 |
-| git pre-push（`git` 部件） | 只装在已关联的仓库，Runner 的工作目录不装。已有 `pre-push` 时：① pre-commit / prek 生成的，我们的脚本放到它们会调用的 `pre-push.legacy`，它们重装、换 venv、卸载都照常（它们先跑 `pre-push.legacy`，检查没通过而被拦下的推送也可能已经上报）；② 能确认改名后照常工作的 shell 脚本，改名为 `pre-push.good7ob-prev` 并先运行，参数、stdin、退出码原样，它失败时推送照常被拦；③ 其他一律不动，只打印要手动加的内容：设置了 `core.hooksPath`、`.git/hooks` 是指向 `.git` 外面的链接、用到自己的文件名或路径、引入 `nvm.sh`、`~/.profile` 这类环境文件以外的文件、非 shell、husky 4、overcommit、lefthook，以及 pre-commit / prek 下面已有你自己的 `pre-push.legacy`。sh hook 给 sh 片段，husky 4 给配置片段，其他工具只说明怎么调用；加好之后认得。脚本带版本号和自校验：旧版本不靠安装记录也能升级和卸载，被人改过时不覆盖也不删除。卸载还原原 hook，安装记录丢失也可以；模板总会一并清理，已带进其他仓库的副本要在那里卸载 |
-| `agent hooks status [--scope] [--json]` | 每个部件 已安装 / 未装 / 版本落后；末行 CLI 版本与平台规则版本（`GET /progress/task-sync/rules`，3 秒，不可达写「未知（平台不可达）」） |
-| `agent hook session-start \| prompt \| session-end [--scope user\|project]` | Claude Code 调用，stdin 为其 JSON。总预算 3 秒（自进程启动 2.8 秒），永远退出 0，没有 Key 直接退出。任务号：env `GOOD7OB_TASK_ID` → 提示词（`#41-5` 显示号、链接 `taskId=`，仅 prompt）→ 分支名；多个任务时提示确认。开始 / 续期 `POST /progress/tasks/{id}/agent-exec/start` `{sessionId: <前 10 位>, source: HOOK, trigger, client}`；session-end 发不带结果的 end。user 级只在已关联仓库发信号，未关联时不调任何接口，同一仓库一天最多提示一次。会话状态 `<dataDir>/task-sync/sessions/<session10>.json`（与 `agent start / end` 共用），日志 `<dataDir>/task-sync/hook.log`（不记提示词和 Key，1 MB 滚动）；session-start 比对平台规则版本（缓存 24 小时），过低时提示升级 |
-| `agent hook git-pre-push <remote> <url>` | 由 git pre-push 调用，stdin 为 git 的 ref 行，同一个 3 秒预算，永远退出 0。每个可能带任务号的分支发一次 `POST /progress/code-events` `{kind: PUSHED, projectId, repo: {name}, branch, pushedAt, commits, client}`：只传仓库名不传 URL；`commits` 是所有远端都还没有、且标题带 `g7b #` 号的提交（sha、标题、时间），从旧到新；本地最多看最近 500 条，最多发 50 条，每个号最早的那条一定在内。不带号的标题不上传（从 main 或 upstream 合进来的不算；同一批提交推到第二个远端时只按分支名报）。任务号由服务端解析，每个任务在 stderr 打一行（`good7ob：#41-5 已转进行中`）。没有任务号时不调接口，提示一次「本次推送未关联任务，可在分支名或提交信息中写 g7b #编号」。tag、删除分支、未关联的仓库、没有 Key：不发也不打印。平台故障只记 hook.log。限制：命令不在 git 的 PATH 里或启动不了时不发也不提示；没有其他远端的仓库第一次推到全新远端，会上报最近提交里的旧任务号；推送时平台出错，只写在提交标题里的号之后不会补报（分支名里的号下次推送会再报） |
-| `agent install-hook` | 兼容别名：只装 `Stop` hook，并提示「已并入 good7ob agent hooks install」 |
-
-`agent start / end <task>`：`<task>` 接受内部 id 与显示号（`41-5` / `#41-5`，作用域 `git config good7ob.projectId` → `GOOD7OB_PROJECT_ID` → `pm project use` → 组织，没有作用域时不发请求）；请求体加 `source: SKILL`、`trigger {type: MANUAL_CMD, idSource: EXPLICIT, ref}`、`client`；响应里的 `signal` 打印一行，`IGNORED`（如无编辑权限、非开发席位）退出 1；HTTP 403 `SEAT_PERMISSION_DENIED` 说明是席位问题。
-
-Runner：注册过的 Runner 领取时带 `sessionId=rnr<runnerId>t<taskId>`，槽位记下会话号；转交的子进程有 `GOOD7OB_TASK_ID` 与 `G7B_SESSION_ID`；`agent listen` 在工作槽忙时每 20 分钟随心跳续期一次（`source: SKILL`，失败只记日志）。`setup` 在 MCP 之后把 hooks 装进配置档 work 目录（`--scope project`，`--no-hooks` 跳过，失败只警告）；`whoami` 在未安装时末尾提示一行（`--json` 不提示）。
 
 ## worktree — 本机 worktree 占用登记
 

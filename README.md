@@ -72,9 +72,8 @@ A dev clone prints `[good7ob] 使用 dev 环境：<地址>` on stderr for every 
 ### Common config commands
 
 ```bash
-# Set API key: without a value it is typed without echo (or read from stdin), so it never sits in the shell history
-good7ob config set api-key
-printf %s "$KEY" | good7ob config set api-key
+# Set API key
+good7ob config set api-key g7b_sk_your_api_key_here
 
 # Read one value
 good7ob config get api-key
@@ -90,39 +89,6 @@ good7ob config reset
 ```
 
 > Note: the supported config keys are `api-url`, `api-key`, `user-id`, and `theme`.
-
-### Where credentials are stored (0600 files, or the system keychain)
-
-The key (`api-key`), the webhook secret (`agent.forward.secret`) and a profile's model keys (`ANTHROPIC_API_KEY`,
-`CLAUDE_CODE_OAUTH_TOKEN`, …) live in one of these stores (arc-0015):
-
-- **0600 files** (the default): `config.json` and the profile's `env` file.
-- **System keychain** (only when asked for): macOS Keychain, Windows Credential Manager, Linux Secret Service (via
-  `@napi-rs/keyring`). Service `good7ob-cli`, one entry per credential, account `<scope>/<name>` (scope `default`,
-  `flavor:<name>` or `profile:<name>`). `config.json` then keeps only `credentials: { store, apiKeyHint, names }`,
-  never the key.
-- **Environment (read only)**: `GOOD7OB_API_KEY` (CI: nothing touches the keychain or the disk), and in a Runner child
-  `GOOD7OB_MCP_KEY` (see the profile lock below).
-
-New credentials (`config set api-key`, `agent enroll`, `setup`) go to the 0600 files; the keychain is not touched. To use
-the keychain, move a data dir with `credentials migrate --to keychain`, or set `GOOD7OB_CREDENTIAL_STORE=keychain` before
-a new data dir gets its first credential (keychain without a keychain is an error, never a silent file). A data dir
-already in the keychain (e.g. from 0.5.1) keeps reading and writing there. Nothing moves by itself.
-
-```bash
-good7ob credentials status [--json]                 # each data dir: store, readable now, …abcd
-good7ob credentials migrate [--profile <n> | --all] --to keychain [--dry-run]   # opt in: written + read back, then the plaintext goes
-good7ob credentials migrate --to file               # back to the files — do this before downgrading to an older CLI
-good7ob credentials repair [--profile <n>]          # in a terminal: re-write entries the Runner cannot read (exit 7)
-```
-
-`service install` and `setup` do not offer the keychain; for a profile in the keychain they check that the service's own
-environment can read the key, and stop if it cannot. A Runner (`agent listen`) reads its credentials once at start,
-within 10 s; if the keychain is locked, an entry is gone or a permission prompt nobody answers blocks it, it exits
-**7**, the service does not restart (like exit 6), and `service status` says to run `credentials repair`. macOS: a node from another build (e.g. after an nvm upgrade) may be asked for permission on
-read, which is what `repair` fixes; a Mac reached only over SSH (keychain locked) should use the files.
-The keychain keeps keys out of `cat`, an agent's Read / Grep, backups and synced folders; it does not stop a program written to
-read the keychain as the same OS user.
 
 ## Version and forced upgrade
 
@@ -145,14 +111,13 @@ The backend can also say what the latest release is: normal responses then carry
 (stdout, `--json` output and the exit code are untouched):
 
 ```text
-提示：good7ob CLI 有新版本 0.4.0（当前 0.3.0），升级：good7ob update
+提示：good7ob CLI 有新版本 0.4.0（当前 0.3.0），升级：cd "/path/to/g7b-cli" && git pull && npm install && npm run build
 ```
 
 At most one line per run, for the highest version seen. Nothing is printed when the header is missing or malformed, the
 versions are equal, this CLI is newer, or the version is a pre-release (`0.4.0-rc.1` is never advertised; a pre-release
-CLI counts as older than its own release), or the run stopped on the forced-upgrade notice above (it already says how
-to upgrade). `--version` and `--help` make no request, so they never remind. A non-git install is pointed at the
-reinstall command instead of `good7ob update`.
+CLI counts as older than its own release). `--version` and `--help` make no request, so they never remind. A non-git install is
+pointed at the reinstall command instead of `good7ob update`.
 
 ### `good7ob update`
 
@@ -370,7 +335,7 @@ Template Center: browse the catalog, manage personal / organization templates an
 good7ob org --help
 good7ob org ai-employee capabilities 58
 good7ob org ai-employee profile 58 7 --role DEVELOPER --tools task_read,comment --products 10
-good7ob org ai-employee key issue 58 7                    # raw key printed once; then `good7ob config set api-key` (paste it)
+good7ob org ai-employee key issue 58 7                    # raw key printed once; then `good7ob config set api-key <key>`
 good7ob org ai-employee key disable 58 7                  # or: enable, regenerate
 ```
 
@@ -434,26 +399,21 @@ good7ob config set agent.forward.secret <secret>
 good7ob agent listen [--interval 15] [--once] [--slots 2] [--env dev,test] [--agent-kind CLAUDE_CODE] [--host-id <id>] [--model <id>]
                                                 # register runner → heartbeat → poll (assigned first) → claim → forward
 good7ob agent next [--model <id>] [--json]                   # for agents that pull: exit 3 = busy, 4 = queue empty, 5 = only tasks assigned to other runners
-good7ob agent done <taskId> [--status completed] [--summary …] [--pr <url>] [--no-step]   # slot with a run step → run step done (kept; agent end --done does the same)
-good7ob agent start <task> [--session <uuid>] [--estimate <h>] [--json]   # <task> = internal id or display number (41-5 / #41-5); occupy the task for this session (env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID, by default); exit 3 = another session holds it
-good7ob agent end <task> [--session <uuid>] [--done [--summary …] | --blocked <reason>] [--force] [--json]   # release it; nothing held = no-op; exit 3 = held by another session
-good7ob agent hooks install|uninstall|status [--scope user|project] …   # task status sync, see below
-good7ob agent status [--json]                   # slot + runner registration + pause + config
+good7ob agent done <taskId> [--status completed] [--summary …] [--pr <url>] [--no-step]   # slot with a run step → run step done
+good7ob agent start <taskId> [--session <uuid>] [--json]    # occupy the task for this session (env G7B_SESSION_ID, then CLAUDE_CODE_SESSION_ID, by default); exit 3 = another session holds it
+good7ob agent end <taskId> [--session <uuid>] [--force] [--json]   # release it; nothing held = no-op; exit 3 = held by another session
+good7ob agent status [--json]                   # slot + runner registration + config
 good7ob agent reset [--release] [--keep-runner] # slot back to idle; forgets the runner registration unless --keep-runner
-good7ob agent pause [--reason <text>] [--json]  # listen takes no new task from its next round; a running task carries on
-good7ob agent resume [--json]                   # listen takes tasks again
 ```
 
-`agent pause / resume` (DF-36, for the desktop's resource gate) are local only: no request, no credential read. `pause` writes `<data dir>/agent-pause.json` (`{pausedAt, reason?}`, per profile) and `listen` checks it every round and every heartbeat. While paused it still reconciles the slot (a finished task frees it, a timed-out one is released) but claims nothing. A running task keeps its leases. Every runner heartbeat while paused carries `paused: true` and the reason (`pauseReason`); a backend that answers `paused: true` (backend #1878) leases nothing to the runner, hands its unclaimed assignments back and shows it as paused, so the runner stays online. An older backend (no `paused` in the answer) gets the previous fallback: once the slot is idle, listen takes the runner offline once (`DELETE /api/v1/me/heartbeat?runnerId=…`, so the scheduler stops leasing to it and its unclaimed assignments go back to the pool) and then sends only the plain employee heartbeat; the platform shows it offline. `resume` deletes the flag; the next heartbeat carries no `paused` (the backend clears it) and brings the runner back online. A second `pause` keeps the first one's time and reason; a corrupt flag file still counts as paused. `agent status --json` and `service status --json` carry `paused: {pausedAt, reason?} | null`. `agent next` (manual claim) is not affected.
-
-`agent start / end` (task #2759, backend `POST /progress/tasks/{id}/agent-exec/start|end`, api-agent-exec-lease) keep two windows of the same user off one task and add up the execution time: the task must be `in_progress`, the session id comes from `--session`, else `G7B_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID` (Claude Code already sets the last one in its Bash environment; none of the three = error, no request; shape `[A-Za-z0-9_-]{1,128}`), starting again with the same session renews. When another session holds the task the backend answers HTTP 200 with `code 409` and `data.holder {display, startedAt}`; the CLI prints the holder (`--json`: `{status:"conflict", message, holder}` on stdout) and exits 3. `agent end` with nothing held succeeds (`endReason: null`); `--force` ends somebody else's execution and is answered `403` unless you are the task owner or project admin. With the backend switch off, `start` reports `enforced: false` (a notice, exit 0). A plain `agent end` (no result) never touches the local work slot; `agent end --done / --blocked` on the task in the slot frees it, and when the slot holds a run step of that task it reports the step instead (`run step done`, or `run step fail` `BLOCKED` with the reason; the run engine moves the task) and then releases the lease without a result (prd-0192 DD13). A failed step report exits 1 and sends no `agent-exec/end`. Whenever `G7B_SESSION_ID` (else `CLAUDE_CODE_SESSION_ID`) holds a valid id, every API request also carries the header `X-G7B-Session: <first 10 chars of the id, dashes removed first - the backend's own rule>` (the full id is never sent; `--session` is per command and does not change the header); the backend reads it as the default session id of `agent start / end` when the body has none, and ignores it elsewhere.
+`agent start / end` (task #2759, backend `POST /progress/tasks/{id}/agent-exec/start|end`, api-agent-exec-lease) keep two windows of the same user off one task and add up the execution time: the task must be `in_progress`, the session id comes from `--session`, else `G7B_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID` (Claude Code already sets the last one in its Bash environment; none of the three = error, no request; shape `[A-Za-z0-9_-]{1,128}`), starting again with the same session renews. When another session holds the task the backend answers HTTP 200 with `code 409` and `data.holder {display, startedAt}`; the CLI prints the holder (`--json`: `{status:"conflict", message, holder}` on stdout) and exits 3. `agent end` with nothing held succeeds (`endReason: null`); `--force` ends somebody else's execution and is answered `403` unless you are the task owner or project admin. With the backend switch off, `start` reports `enforced: false` (a notice, exit 0). `agent end` never touches the local work slot. Whenever `G7B_SESSION_ID` (else `CLAUDE_CODE_SESSION_ID`) holds a valid id, every API request also carries the header `X-G7B-Session: <first 10 chars of the id, dashes removed first - the backend's own rule>` (the full id is never sent; `--session` is per command and does not change the header); the backend reads it as the default session id of `agent start / end` when the body has none, and ignores it elsewhere.
 
 Runner flags default to `agent.slots` (1), `agent.envTags` (none; subset of `dev,test,prod`), `agent.agentKind` (`CLAUDE_CODE`), `agent.hostId` (the hostname; the backend `runnerKey`). `--model <id>` (also on `agent next`) is the model this runner will use: flag, then env `GOOD7OB_RUNNER_MODEL`, then `agent.model`; it is sent as `&model=<id>` on `POST /progress/tasks/{id}/claim` so the backend model policy can check it (unset = param omitted, and a policy that requires a model rejects the claim). `agent status` and the listen start line show the effective model. An assigned item is claimed with `?runnerId=`; a `409 ASSIGNED_TO_OTHER` (another runner's assignment) is skipped, never fought over, and `400 JOB_MISMATCH` (employee lacks the node's job) likewise. The claimed task's run context (`assignmentId / runId / stepId / nodeCode` and the node prompt / expected output / exit checklist) is printed and sent to the webhook as `assignment_id / run_id / step_id / node_code`. When the heartbeat answers `stopStepIds`, the matching local step is marked stopped (the backend already released it, so the CLI never releases it again). `--slots` above 1 is announced to the scheduler as capacity; the local executor still runs one task at a time.
 
 Token usage upload (Claude Code): a `Stop` hook sums the session transcript and reports it to the task in the local work slot as a `hook_trace` effort (idempotent per session + task, so every turn just overwrites the cumulative value; only messages since the task was claimed are counted).
 
 ```bash
-good7ob agent install-hook [--project] [--cli good7ob-dev]   # compatibility alias: only the Stop hook `<cli> agent report-usage --hook` in ~/.claude/settings.json (or ./.claude/settings.json); `agent hooks install` now installs it together with the task sync hooks
+good7ob agent install-hook [--project] [--cli good7ob-dev]   # add `<cli> agent report-usage --hook` to ~/.claude/settings.json (or ./.claude/settings.json); a dev install passes its own command name
 good7ob agent report-usage [--task <id>] [--dry-run]   # manual fallback when the hook did not fire / failed
 good7ob agent report-usage --transcript <file.jsonl> --task <id> --since <time>   # replay a specific session
 ```
@@ -464,43 +424,9 @@ The hook never fails the agent; failures are appended to `usage-hook/hook.log` i
 
 Other settings: `agent.intervalSeconds` (15), `agent.expectedMinutes` (60), `agent.graceMinutes` (30), `agent.projectId`.
 
-#### Task status sync (`agent hooks`, `agent hook`)
-
-prd-0192: the platform's task status follows what the AI session actually does. One command puts it in place:
-
-```bash
-good7ob agent hooks install [--scope user|project] [--no-claude] [--no-codex] [--no-skill] [--no-git] [--git-template] [--project <id>] [--cli good7ob-dev] [--dry-run] [--json]
-good7ob agent hooks uninstall [same options except --git-template]   # removes only what install added; files / directories it created are deleted again
-good7ob agent hooks status [--scope user|project] [--json]   # each part (已安装 / 未装 / 版本落后), the CLI version and the platform rules version
-```
-
-| Part | `--scope user` (default) | `--scope project` |
-|---|---|---|
-| `claude` — Claude Code hooks `SessionStart` / `UserPromptSubmit` / `SessionEnd` (timeout 5 s) + the usage `Stop` hook (30 s) | `~/.claude/settings.json` | `./.claude/settings.json` (session hooks carry `--scope project`) |
-| `skill` — the rules (`assets/skills/good7ob-task-sync/SKILL.md`, `version` = backend rules version) | `~/.claude/skills/good7ob-task-sync/SKILL.md` | `./.claude/skills/good7ob-task-sync/SKILL.md` |
-| `codex` — the same rules as a block `<!-- good7ob:task-sync:begin v1 -->` … `<!-- good7ob:task-sync:end -->` | `~/.codex/AGENTS.md` | `./AGENTS.md` |
-| `project-map` — links the repository to a platform project | `git config --local good7ob.projectId <id>` (`--project`, else the `pm project use` project; not a repository / no project = skipped) | same |
-| `git` — the `pre-push` hook of this repository, shared by its worktrees (only when it is linked) | `$(git rev-parse --git-common-dir)/hooks/pre-push` | same |
-| `git-template` — the same hook for repositories created or cloned later (only with `--git-template`) | `~/.good7ob/git-template/hooks/pre-push` + `git config --global init.templateDir` | same |
-
-Install is idempotent (a second run reports 无需改动); other hooks in `settings.json` keep their values and order, its indentation and trailing newline are kept, and an invalid JSON file is left alone (that part fails, exit 1, the other parts still run). Uninstall restores the files byte for byte, using a manifest in `~/.good7ob/task-sync/install-manifest.json` (one per user, whatever the profile; without it uninstall still removes our session hooks and leaves at most the usage `Stop` hook). `--scope project` needs the repository's link (`git config --local good7ob.projectId`) or `--project <id>`, which writes it; otherwise it refuses (exit 1). Nothing written contains a key: the hooks read the CLI's current profile at run time. `good7ob setup` installs it into the profile's work dir (`--scope project`; `--no-hooks` skips it) and `whoami` reminds you while it is not installed.
-
-An existing `pre-push` keeps working. When `pre-commit` or `prek` wrote it, ours goes to `pre-push.legacy`, which they run themselves, so installing them again, from another virtualenv, or uninstalling them works as usual. A shell script (`sh`, `bash`, `dash`, `zsh`, `ksh`) that surely does the same under another name is renamed to `pre-push.good7ob-prev`; our script runs it first with the same arguments and stdin, and when it fails, the push is refused with its exit code. Uninstall puts it back, also when the manifest is lost. In every other case nothing is changed and what to add by hand is printed (`note` and `snippet` with `--json`): `core.hooksPath` is set (husky 5+), `.git/hooks` is a link out of `.git`, the hook uses its own file name or path, sources a file other than the usual environment ones (`nvm.sh`, `~/.profile`, `~/.bashrc`, `~/.cargo/env`, …), is not a shell script, belongs to husky 4, overcommit or lefthook, or `pre-commit` / `prek` already run a `pre-push.legacy` of your own. The snippet fits the hook: shell lines, the husky 4 config entry, or only the command to call from the tool's own config. Together with `pre-commit` or `prek`, a push their checks refuse may have been reported already, as they run `pre-push.legacy` first. The script carries a version and a hash of itself: one from an older version is updated or removed without the manifest, one that somebody edited is neither overwritten nor deleted. `--git-template` leaves an `init.templateDir` that points elsewhere alone; uninstall always removes the template, but not the copies already in other repositories (run uninstall there; they send nothing until the repository is linked). Repositories a runner clones get no git hook.
-
-The hooks run `good7ob agent hook session-start | prompt | session-end` with Claude Code's JSON on stdin. They always exit 0 within 3 s (2.8 s budget from process start; no key = exit at once): the task comes from env `GOOD7OB_TASK_ID`, then the prompt (`#41-5` display number, a task link's `taskId=`; only on prompts), then the branch name; several different tasks = ask, no signal. A found task is started (`agent-exec/start`, `source: HOOK`), a held one is renewed on every prompt, `SessionEnd` releases it without a result (no status change). A hook, user- or project-level, only signals in linked repositories (`good7ob.projectId` in the repository's local git config, not the global `GOOD7OB_PROJECT_ID`; or `GOOD7OB_TASK_ID` from a runner); elsewhere it calls no API, logs `UNLINKED` and at most once a day per repository says how to link it. When both levels are installed for an event only the project-level one runs (the user-level one logs `DEFER_PROJECT`). The session's task is kept in `<dataDir>/task-sync/sessions/<session10>.json` (shared with `agent start / end`), the log is `<dataDir>/task-sync/hook.log` (one line per event: task, outcome, ms, error; never the prompt or a key; rolled at 1 MB). On session start the platform's rules (`GET /progress/task-sync/rules`, cached 24 h) are compared with the CLI and skill versions and an upgrade line is shown when they are too old. An old server without the signal fields just ignores `source / trigger / client`; nothing is injected then.
-
-The git `pre-push` hook runs `good7ob agent hook git-pre-push <remote> <url>` with git's ref lines on stdin, under the same 3 s budget and log. It sends one `POST /progress/code-events` (`kind: PUSHED`) per pushed branch whose name or new commit subjects may name a task (`feat/165-x`, `feat/41-5-x`, `g7b #165`): branch name, repository name (never the URL), push time, CLI and rules version, and of the commits that no remote has yet those whose subject has a `g7b #` number (sha, subject, time; at most 50, always with the first one naming each task, out of the latest 500). Other subjects, commit bodies, authors and file names stay on the machine. Commits merged from `main` or an upstream are not reported as yours; pushing the same commits to a second remote reports only the task in the branch name. The server finds the task numbers; each task gets one line on stderr (`good7ob：#41-5 已转进行中`). Branches without a task number are not sent and the push says so once. Tags, deletions, unlinked repositories and a missing key: nothing sent, nothing printed. It always exits 0; a failure of the platform only reaches `hook.log`. Three limits: when the command is not on the `PATH` git runs with (some GUI clients) or cannot start, nothing is sent and nothing says so; the first push to a brand-new remote in a repository without any other remote reports the old task numbers in its latest commits; and when the platform fails during a push, a number written only in a commit subject is not sent again later (one in the branch name is, with the next push). git runs pre-push before the push itself, also for `git push --dry-run`, so a push the remote refuses has been reported too; `git push --no-verify` skips it.
-
-A registered runner (`agent listen`) claims with `sessionId=r<runnerId base36>_<taskId base36>` (at most 10 characters) (the server opens the lease for that session), the forwarded command gets `GOOD7OB_TASK_ID` and `G7B_SESSION_ID`, and `agent listen` renews the lease every 20 minutes while the slot is busy.
-
 #### Profiles and enrollment (`--profile`, `agent enroll`)
 
-A **profile** is a separate identity on one machine: its own key, API address, work slot, heartbeat entries, `runner.log`, `runs/`, cache, sync and worktree state, all under `~/.good7ob-profiles/<name>/`. Select it with the global `--profile <name>` (before the command) or env `GOOD7OB_PROFILE`; child processes (the heartbeat loop, the forward command and every `good7ob` it runs) inherit it. Without a profile nothing changes: `~/.good7ob` (`~/.good7ob-<flavor>` for a dev clone, e.g. `~/.good7ob-net`). Each profile has its own work slot, so `agent listen` of two profiles can run side by side, one per AI employee. A profile's own key wins over `GOOD7OB_API_KEY`; its API address is the one stored by `agent enroll` (else the install's default). The forward command of `agent listen` also gets `GOOD7OB_PROFILE_LOCK=<profile>` (`-` for a listen without a profile): in it, and in every `good7ob` it runs, a `--profile` (global, or that of `agent enroll` / `setup` / `service`) or a `GOOD7OB_PROFILE` naming anything but the locked profile is refused with exit 1 before any request; with neither, the locked profile is used (a cleared `GOOD7OB_PROFILE` never falls back to `~/.good7ob`), and `GOOD7OB_MCP_KEY` is the key it uses. So an agent on a Runner cannot casually switch to another AI employee's profile and key (#160).
-
-Known limits of the profile lock (it stops casual switching and misuse, it is not isolation; real isolation needs the Runner under its own system user, arc-0015 D4):
-
-- A process that clears or rewrites `GOOD7OB_PROFILE_LOCK` itself is not stopped (an agent allowed to run `npx` can run any code).
-- The lock `-` (a listen without a profile) does not name the install: a child that runs another install's `good7ob` (e.g. a dev clone) uses that install's own data dir, `~/.good7ob-<flavor>`, which may hold another key.
+A **profile** is a separate identity on one machine: its own key, API address, work slot, heartbeat entries, `runner.log`, `runs/`, cache, sync and worktree state, all under `~/.good7ob-profiles/<name>/`. Select it with the global `--profile <name>` (before the command) or env `GOOD7OB_PROFILE`; child processes (the heartbeat loop, the forward command and every `good7ob` it runs) inherit it. Without a profile nothing changes: `~/.good7ob` (`~/.good7ob-<flavor>` for a dev clone, e.g. `~/.good7ob-net`). Each profile has its own work slot, so `agent listen` of two profiles can run side by side, one per AI employee. A profile's own key wins over `GOOD7OB_API_KEY`; its API address is the one stored by `agent enroll` (else the install's default).
 
 ```bash
 # Redeem a one-time enrollment token (g7e_…, from the admin console or "run on my computer"; valid 24 h, single use)
@@ -514,7 +440,7 @@ good7ob --profile org115-emp41 agent status
 ```
 
 - **Host id**: one per machine data root (`~/.good7ob-profiles/host-id`, `<hostname>-<8 hex>`), created before the first redeem and copied to the profile's `agent.hostId`, so `agent listen` registers the runner under the same id. A retry after a lost answer sends the same id: the backend allows one re-redeem from the same host within 15 minutes (it issues a new key and revokes the previous one). A failed redeem always reads `接入令牌无效或已过期，请重新生成`; HTTP 429 = more than 10 tries a minute.
-- **Default forward command**: when the agent kind is `CLAUDE_CODE` (default), the profile has no `agent.forward.command` / `agent.forward.url` yet and `--no-forward` is not given, enroll writes one, so `agent listen` works right away: `cd <profile>/work && claude -p "<prompt>" --allowedTools "Bash(good7ob *)" "Bash(git *)" "Bash(gh *)" "Bash(npm *)" "Bash(npx *)" Read Edit Write Glob Grep > <profile>/runs/task-{taskId}.log 2>&1`. The prompt: read `good7ob pm task get {taskId} --json` and do what the task and run step ask; work in the repo the task / project dev info names, on a new branch, PR titled `g7b #{taskId}`; a decision that belongs to a person (work on an RP the task is not linked to, delivery level, scope, cost, deleting data, release, accept / reject; prd-0104 rp-pm-wf-0058 / 0059) goes to the task owner with `good7ob question create --task {taskId}` (never `--assignee-employee self`, never answered by the AI), the parts that depend on it are left undone and the run stops with `good7ob agent end {taskId} --blocked '等待 Question #<id> 答复…'`; otherwise run `good7ob agent end {taskId} --done --summary '<交付了什么>'` once, after everything is delivered (`agent end` reports the slot's run step and releases the lease). HOME is not changed (Claude's login stays in the real HOME); the `good7ob` calls inside stay on the profile via `GOOD7OB_PROFILE`. Without `claude` on PATH the command is still written and enroll reminds you to install Claude Code. Change it with `good7ob --profile <name> config set agent.forward.command '…'`.
+- **Default forward command**: when the agent kind is `CLAUDE_CODE` (default), the profile has no `agent.forward.command` / `agent.forward.url` yet and `--no-forward` is not given, enroll writes one, so `agent listen` works right away: `cd <profile>/work && claude -p "<prompt>" --allowedTools "Bash(good7ob *)" "Bash(git *)" "Bash(gh *)" "Bash(npm *)" "Bash(npx *)" Read Edit Write Glob Grep > <profile>/runs/task-{taskId}.log 2>&1`. The prompt: read `good7ob pm task get {taskId} --json` and do what the task and run step ask; work in the repo the task / project dev info names, on a new branch, PR titled `g7b #{taskId}`; a decision that belongs to a person (work on an RP the task is not linked to, delivery level, scope, cost, deleting data, release, accept / reject; prd-0104 rp-pm-wf-0058 / 0059) goes to the task owner with `good7ob question create --task {taskId}` (never `--assignee-employee self`, never answered by the AI), the parts that depend on it are left undone and the run stops with `good7ob agent done {taskId} --status blocked --summary '等待 Question #<id> 答复…'`; otherwise run `good7ob agent done {taskId}` once at the end. HOME is not changed (Claude's login stays in the real HOME); the `good7ob` calls inside stay on the profile via `GOOD7OB_PROFILE`. Without `claude` on PATH the command is still written and enroll reminds you to install Claude Code. Change it with `good7ob --profile <name> config set agent.forward.command '…'`.
 - **Re-enrolling** an existing profile overwrites its key; entries of `<profile>/env` that the answer does not carry (e.g. a token `setup` stored) are kept.
 - **Key revoked / rotated**: when the backend answers 401 (registering, heartbeat, polling or claiming), `agent listen` stops claiming, prints and logs `这台设备的 Key 已失效，请重新接入` and exits **6**, so a service manager can tell it apart from other failures (1). Generate a new token and enroll again.
 - **Hosted in Docker**: `ghcr.io/good7ob/runner` (built from `docker/runner/`, pushed on `v*` tags) runs `agent enroll` on first start (`-e G7B_ENROLL=<token>`) and `agent listen` after that, one AI employee per container. Operator guide: [docker/runner/README.md](docker/runner/README.md).
@@ -525,7 +451,6 @@ good7ob --profile org115-emp41 agent status
 
 ```bash
 good7ob setup g7e_… [--api-url https://api.good7ob.com] [--profile <name>] [--yes] [--agent claude|gemini|codex] [--no-mcp] [--no-service]
-printf %s "$TOKEN" | good7ob setup --token-stdin …   # same, the token kept out of the process arguments (also agent enroll --token-stdin)
 ```
 
 1. **AI tool**: the first of `claude` → `gemini` → `codex` that answers `--version` (PATH and `~/.local/bin`), or the one `--agent` names. None: asks, then runs the official installer `curl -fsSL https://claude.ai/install.sh | bash` (Windows: `irm https://claude.ai/install.ps1 | iex`); `--yes` installs without asking. Gemini CLI / Codex are never installed, only used when present.
@@ -536,7 +461,7 @@ printf %s "$TOKEN" | good7ob setup --token-stdin …   # same, the token kept ou
 6. **Service**: first the test prompt again **in the service's environment** (its PATH and HOME plus `<profile>/env`, nothing from your shell). If Claude's login is not visible there (e.g. the macOS keychain), a `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` of your shell is copied into `<profile>/env`, else setup asks you to run `claude setup-token` and paste the token. Then `service install`, a wait of at most 60 s for the first accepted heartbeat, and `已上线` with the status / stop / uninstall commands. `--no-service` stops before this step (run `good7ob --profile <name> agent listen` yourself, e.g. in a container).
 
 ```bash
-good7ob service install   [--profile <name>] [--dry-run]   # write + start, then wait ≤ 60 s for the first heartbeat; --dry-run prints the files and commands only
+good7ob service install   [--profile <name>] [--dry-run]   # write + start; --dry-run prints the files and commands only
 good7ob service status    [--profile <name>] [--lines 10] [--json]
 good7ob service uninstall [--profile <name>] [--dry-run]   # stop + remove; the profile and its key stay
 ```
@@ -547,7 +472,6 @@ good7ob service uninstall [--profile <name>] [--dry-run]   # stop + remove; the 
 | Linux | `~/.config/systemd/user/good7ob-runner-<profile>.service` | `Restart=on-failure`, 30 s | `RestartPreventExitStatus=6` |
 | Windows (trial) | scheduled task `good7ob-runner-<profile>` at logon → `<profile>\service\run.cmd` | the script loops, 30 s apart | the script stops |
 
-- `install` waits at most 60 s for the service's first accepted heartbeat and prints `已上线`. No heartbeat in time, a rejected key (listen exit 6) or credentials it cannot read (exit 7): it says why and how to go on, and exits **1** — the service stays installed (it may still come up a little later; `service status` shows it, `service uninstall` removes it).
 - The service runs `node <this install>/dist/index.js --profile <name> agent listen` with the real `HOME`, `GOOD7OB_PROFILE` and a fixed `PATH`: node's dir, the dirs of `claude` / `gemini` / `codex` / `git` / `gh` found at install time, `~/.local/bin`, then the system dirs. Secrets are not in these files; listen reads `<profile>/env` itself. Output goes to `<profile>/service.log`. Reinstall after moving node (e.g. an nvm version change).
 - Linux: `loginctl enable-linger $USER` keeps a user service running while you are logged out.
 - `status` shows whether it runs (pid / last exit code), the last accepted heartbeat (`<profile>/listen-status.json`, written by listen), `这台设备的 Key 已失效，请重新接入` once listen got a 401, and the last log lines. After re-enrolling (`good7ob setup <new token>`) the service is reinstalled and the mark cleared.
@@ -561,11 +485,11 @@ Automation runs and their steps (prd-0137, idea #188; backend `/api/v1/orgs/{org
 ```bash
 # runner side (AI employee key)
 good7ob run log append (--file out.log | --stdin | --text "…") [--seq N]   # masked locally, ≤ 1 MB segments, seq idempotent
-good7ob run step done --summary "…" [--result completed|partial] [--pr <https url>]... [--tokens N|json] [--artifact TEST_RUN:7]... [--from-git origin/dev]
+good7ob run step done --summary "…" [--result completed|partial] [--pr <url>]... [--tokens N|json] [--artifact TEST_RUN:7]... [--from-git origin/dev]
 good7ob run step fail --reason "…" [--retryable] [--code TEST_FAILED|REVIEW_FAILED|AGENT_ERROR|BLOCKED|OTHER] [--message …]
 good7ob run tool-calls append --file calls.jsonl        # {tool, startedAt, durationMs, ok, note} per line
-good7ob run files report --from-git origin/dev [--pr <https url>]   # git diff --numstat base...HEAD: paths + counts, never contents
-good7ob run artifacts add --type PR|REVIEW_REPORT|TEST_RUN|EXTERNAL --ref <https url|id> [--title …]
+good7ob run files report --from-git origin/dev [--pr <url>]   # git diff --numstat base...HEAD: paths + counts, never contents
+good7ob run artifacts add --type PR|REVIEW_REPORT|TEST_RUN|EXTERNAL --ref <url|id> [--title …]
 good7ob log save … [--run-id --step-id --node-code | --no-run-link]   # defaults from the slot's step
 
 # human side
@@ -576,11 +500,7 @@ good7ob run pause|resume <runId>;  good7ob run halt|cancel|abandon <runId> --rea
 good7ob run step retry <runId> <stepId>;  good7ob run step reassign <runId> <stepId> [--employee <id>]
 ```
 
-Links (`--pr`, the url of `--artifact <type>:<url>` / `artifacts add --ref`, `prUrl` in `--files`) must start with a lowercase `https://` (any host; trimmed; the server keeps the first 1000 characters). `http://`, `HTTPS://` and the like are refused locally with a zh / en / ja message and nothing is sent (backend #2109 answers the whole report `1001` for them, #174). PR links from `gh` are `https://github.com/…` and pass.
-
 `step done / fail` on the slot's step frees the slot; `agent done <taskId>` on a slot that carries a step reports `run step done` instead of setting the task status (the run engine moves the task; `--no-step` keeps the old path); with `--status blocked` it reports `run step fail` with code `BLOCKED` and the `--summary` as the message instead (waiting on a person, e.g. an open Question; retry the step after answering). Errors: `2718` human key on a runner report, `2000 STEP_NOT_HELD` step not held by this employee, `2719` step ended > 10 min ago, `2722` step log over 50 MB, `2703` AI key on a human operation, `2723` version conflict (re-run the command).
-
-**Step tokens (BUG-634).** When `step done / fail` or `agent done` reports the slot's step without `--tokens` from the Claude Code session `agent listen` forwarded that step (the forward command gets `GOOD7OB_SLOT_STEP_ID=<stepId>`), the CLI reads that session's transcript (`~/.claude/projects/*/<CLAUDE_CODE_SESSION_ID>.jsonl` plus `<session>/subagents/*.jsonl`; the Stop hook is not needed), counts the four token kinds since the slot was claimed, writes one work record on the step (`stepId`, model, four kinds; once per held step, a re-run after a failed report does not write it again) and sends the same tokens with the report. Reporting the step from any other session (a person's own Claude Code, no or another `GOOD7OB_SLOT_STEP_ID`) charges nothing and says so; pass `--tokens` there, or `GOOD7OB_SLOT_STEP_ID=<stepId>` when that session really did the work. `--tokens` wins; `GOOD7OB_STEP_USAGE=off` turns it off. Cost: the record is priced ACTUAL only when its model (the transcript's, e.g. `claude-sonnet-4-6`) is an `ai_model` code with a price in force; otherwise the automation's estimate (ESTIMATED) or no cost (tokens still count). With the Stop hook also installed in the same session, the task-level effort ledger gets the usage from both (step pages are not affected).
 
 ### `qc`
 
@@ -628,24 +548,6 @@ good7ob schema import --org 58 --file schema.json
 
 A table already registered under a different module is skipped and listed: table names are unique per org, and the API can't move a table between modules.
 
-### `design`
-
-Design documents of a product (`/forge/products/{productId}/designs`): upload Markdown, read it back, send it to review, and propose changes to a published document. `--product <id>` defaults to `GOOD7OB_PRODUCT_ID`. A document number is `<type>-<4+ digits>` (`arc-0003`, `api-0012`, `db-0001`, `other-0002`); the platform assigns it on `create`. There is **no delete command**.
-
-```bash
-good7ob design list --product 10 [--type arc|api|db|other] [--status draft|reviewing|published|archived] [-k <text>] [--page n] [--limit n]
-good7ob design get arc-0003 --product 10 [--out arc-0003.md] [--json]   # body included; --out saves it byte for byte
-good7ob design create --product 10 --type arc --title "总体架构" --file arc.md   # draft; prints the number
-good7ob design update arc-0003 --product 10 --file arc.md [--title "新标题"]       # drafts only
-good7ob design submit-review arc-0003 --product 10 [--note "请评审"]             # prints the approval ID
-good7ob design propose api-0001 --product 10 --file api.md [--note "补充错误码"]   # published documents only
-good7ob design versions api-0001 --product 10
-```
-
-Life cycle: `create` makes a draft → `update` edits it in place → `submit-review` opens a `DESIGN_DOC` approval, and approving it publishes version 1.0.z. A published document changes only through `propose` (a `DESIGN_PROPOSAL` approval; approving it merges the change as a new version). `update` on a published document is refused (code 1007) with a hint to use `propose`.
-
-The file is sent exactly as it is on disk (UTF-8, no trimming, no newline conversion, BOM kept). An empty file, invalid UTF-8 or a NUL character is refused before any request. After `create` and `update` the CLI fetches the document again and compares the body with the local file character by character; a difference prints the document number (it **is** saved) and exits 1. If the `create` request itself times out (client timeout, any 502 / 503 / 504 whether the body is HTML or JSON, connection reset) the draft may or may not exist, and the platform assigns numbers with no idempotency key: the error tells you to run `good7ob design list --product <id>` first, because a blind retry can create a duplicate draft. `--note` is the approver note (max 2000 characters) on `submit-review` and the change summary (max 500) on `propose`.
-
 ## Quick examples
 
 ### Project management
@@ -654,11 +556,8 @@ The file is sent exactly as it is on disk (UTF-8, no trimming, no newline conver
 # List projects
 good7ob pm project list
 
-# Show one project: progress with its basis and breakdown (completed / counted, awaiting acceptance, estimated, manual, missing hours)
+# Show one project
 good7ob pm project get 123
-
-# Recalculate a project's progress from its tasks' effective progress: prints before → after and the basis
-good7ob pm project recalculate 123
 
 # List tasks in a project
 good7ob pm task list 123

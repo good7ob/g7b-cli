@@ -212,9 +212,7 @@ export function parseFilesJson(text: string, label = '--files'): FileItem[] {
       linesDeleted: nonNegative(f.linesDeleted ?? f.deleted, `${label}[${i}].linesDeleted`),
     };
     if (f.oldPath) item.oldPath = String(f.oldPath);
-    // fix: #174 https://github.com/good7ob/g7b-cli/issues/174
-    const prUrl = httpsLink(f.prUrl, `${label}[${i}].prUrl`);
-    if (prUrl) item.prUrl = prUrl;
+    if (f.prUrl) item.prUrl = String(f.prUrl);
     return item;
   });
 }
@@ -305,15 +303,14 @@ export function parseArtifactType(raw: string): string {
   return type;
 }
 
-/** `--ref`: a positive integer = the object id, an https link = an external link. */
-export function artifactItem(type: string, ref: string, title?: string, label = '--ref'): ArtifactItem {
+/** `--ref`: a positive integer = the object id, an http(s) URL = an external link. */
+export function artifactItem(type: string, ref: string, title?: string): ArtifactItem {
   const t = parseArtifactType(type);
   const r = String(ref ?? '').trim();
   const item: ArtifactItem = { type: t };
-  if (/^[1-9][0-9]*$/.test(r)) item.id = parseId(r, label);
-  // fix: #174 https://github.com/good7ob/g7b-cli/issues/174
-  else if (HTTPS_LINK.test(r)) item.url = r;
-  else throw notHttps(label, r, true);
+  if (/^[1-9][0-9]*$/.test(r)) item.id = parseId(r, '--ref');
+  else if (/^https?:\/\/\S+$/i.test(r)) item.url = r;
+  else throw new InputError(`--ref 必须是对象 id（正整数）或 http(s) 链接，收到: ${ref}`);
   if (title !== undefined && title.trim()) item.title = title.trim().slice(0, 200);
   return item;
 }
@@ -322,37 +319,7 @@ export function artifactItem(type: string, ref: string, title?: string, label = 
 export function parseArtifactSpec(spec: string): ArtifactItem {
   const i = spec.indexOf(':');
   if (i <= 0) throw new InputError(`--artifact 格式为 <type>:<id|url>，收到: ${spec}`);
-  return artifactItem(spec.slice(0, i), spec.slice(i + 1), undefined, '--artifact');
-}
-
-// ── links on the run pages (#174; backend #2109 `RunDataService.httpsLink`, else the whole report is 1001) ──
-
-/**
- * The server trims, then needs a lowercase `https://` start (any host; it keeps the first 1000 characters). The CLI
- * also wants something after it and no whitespace, as before.
- */
-const HTTPS_LINK = /^https:\/\/\S+$/;
-
-function notHttps(label: string, got: string, orId = false): InputError {
-  return new InputError([
-    `${label} 只接受${orId ? '对象 id（正整数）或' : ''} https:// 开头的链接（https 须小写），收到: ${got}`,
-    `  ${label} accepts ${orId ? 'an object id (positive integer) or ' : ''}https:// links only (lowercase https)`,
-    `  ${label} は${orId ? 'オブジェクト id（正の整数）か' : ''} https://（小文字）で始まるリンクのみ受け付けます`,
-  ].join('\n'));
-}
-
-/** A link field (`--pr`, `files[].prUrl`): trimmed; blank = no link; otherwise it must be an https link. */
-// fix: #174 https://github.com/good7ob/g7b-cli/issues/174
-export function httpsLink(raw: unknown, label: string): string | undefined {
-  const link = String(raw ?? '').trim();
-  if (!link) return undefined;
-  if (!HTTPS_LINK.test(link)) throw notHttps(label, link);
-  return link;
-}
-
-/** Repeated `--pr`: blanks dropped, each one an https link. */
-export function prLinks(urls: string[] = []): string[] {
-  return urls.map((u) => httpsLink(u, '--pr')).filter((u): u is string => u !== undefined);
+  return artifactItem(spec.slice(0, i), spec.slice(i + 1));
 }
 
 // ── done / fail bodies (backend `RunDtos.DoneReport` / `FailReport`) ──
@@ -416,8 +383,10 @@ export function doneBody(f: DoneFlags, files?: FileItem[]): Record<string, unkno
     if (summary.length > SUMMARY_MAX) throw new InputError(`--summary 最多 ${SUMMARY_MAX} 个字符，当前 ${summary.length} 个`);
     body.summary = maskSecrets(summary);
   }
-  // fix: #174 https://github.com/good7ob/g7b-cli/issues/174
-  const prs = prLinks(f.pr);
+  const prs = (f.pr ?? []).map((u) => u.trim()).filter(Boolean);
+  prs.forEach((u) => {
+    if (!/^https?:\/\/\S+$/i.test(u)) throw new InputError(`--pr 必须是 http(s) 链接，收到: ${u}`);
+  });
   if (prs.length) body.prUrls = prs;
   const artifacts = (f.artifact ?? []).map(parseArtifactSpec);
   if (artifacts.length) body.artifacts = artifacts;

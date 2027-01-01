@@ -18,8 +18,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { ConfigService } from '../../services/ConfigService';
 import { currentFlavor } from '../../services/flavor';
-import { API_KEY, CredentialVault, StoreKind } from '../../services/credentials';
-import { PROFILES_DIR, normalizeProfile, profileDir, profileOption } from '../../services/profile';
+import { PROFILES_DIR, activeProfile, normalizeProfile, profileDir, writeEnvFile } from '../../services/profile';
 import { USER_AGENT } from '../../services/version';
 import { InputError } from '../../utils/cliHelpers';
 import { validateCommandTemplate } from './forward';
@@ -197,8 +196,6 @@ export interface EnrollResult {
   aiEmployeeName: string;
   /** Names of the env file entries written (values never leave the file). */
   modelKeyEnvs: string[];
-  /** Where the key and the model keys went (arc-0015). */
-  credentialStore?: StoreKind;
   skippedModelKeys: string[];
   forwardConfigured: boolean;
   /** This enroll wrote the default Claude Code forward command. */
@@ -238,10 +235,9 @@ export function onPath(cmd: string, pathEnv = process.env.PATH ?? ''): boolean {
 
 /**
  * Prompt of the default forward command: the generic version of the self-hosted runner prompt (read the task,
- * report steps, one `agent end --done`). A decision that belongs to a person (scope beyond the linked RPs, delivery
- * level, cost, deleting data, release, accept / reject: prd-0104 rp-pm-wf-0058 / 0059) goes to the task owner as a
- * Question and the run stops as blocked (`agent end --blocked`); the AI never answers it itself. `agent end` reports
- * the slot's run step and releases the lease in one command (prd-0192 DD13).
+ * report steps, one `agent done`). A decision that belongs to a person (scope beyond the linked RPs, delivery level,
+ * cost, deleting data, release, accept / reject: prd-0104 rp-pm-wf-0058 / 0059) goes to the task owner as a Question
+ * and the run stops as blocked (`agent done --status blocked`); the AI never answers it itself.
  * Double-quoted in the shell line, so it uses no `"`, `$`, backquote or backslash, and only the {taskId} placeholder.
  * The PR title carries {taskId}, the internal id: the platform links PRs by `g7b #<internal id>`, a taskNo mislinks.
  */
@@ -252,8 +248,8 @@ export const DEFAULT_PROMPT = [
   '【进度】每完成一小步用 good7ob run 相关命令上报；PR、文档、测试运行等成果按要求上报。',
   '【不替人决定】只做任务关联的需求（RP）范围内的事。遇到这些情况不要自己决定，也不要先做：要做任务没有关联的需求（扩大范围）；交付等级、范围取舍、费用、删除数据、发布、接受或驳回。',
   "这时用 good7ob question create --type choice --source ai --task {taskId} --title '<要决定什么>' --option a=<方案A> --option b=<方案B> --description '<背景、各方案代价、你的建议和依据>' 向任务负责人提问（不要加 --assignee-employee，不要自己回答），记下问题 ID。",
-  "不依赖这个决定的部分照常完成并上报；依赖它的部分不做，运行 good7ob agent end {taskId} --blocked '等待 Question #<问题ID> 答复：<还差什么>' 后结束本次执行，不再继续。纯实现细节自己定，不用提问。",
-  "【结束】全部完成并提交后只运行一次 good7ob agent end {taskId} --done --summary '<交付了什么>'。",
+  "不依赖这个决定的部分照常完成并上报；依赖它的部分不做，运行 good7ob agent done {taskId} --status blocked --summary '等待 Question #<问题ID> 答复：<还差什么>' 后结束本次执行，不再继续。纯实现细节自己定，不用提问。",
+  '【结束】全部完成后只运行一次 good7ob agent done {taskId}。',
 ].join('');
 
 const ALLOWED_TOOLS = '"Bash(good7ob *)" "Bash(git *)" "Bash(gh *)" "Bash(npm *)" "Bash(npx *)" Read Edit Write Glob Grep';
@@ -300,8 +296,7 @@ export function defaultForwardCommand(dir: string): string {
 export async function enroll(o: EnrollOptions): Promise<EnrollResult> {
   const home = o.home ?? os.homedir();
   const token = validateToken(o.token);
-  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160
-  const explicit = profileOption(o.profile);
+  const explicit = o.profile !== undefined ? normalizeProfile(o.profile) : activeProfile();
   const existing = explicit ? new ConfigService({ profile: explicit, homeDir: home }) : undefined;
   const apiUrl = validateApiUrl(o.apiUrl ?? existing?.get('apiUrl') ?? currentFlavor.apiUrl);
   const existingAgent = existing?.get('agent') ?? {};
@@ -311,7 +306,7 @@ export async function enroll(o: EnrollOptions): Promise<EnrollResult> {
   const r = await redeem(apiUrl, { token, hostId, hostName: os.hostname(), agentKind }, o.http);
 
   try {
-    return await save(r, {
+    return save(r, {
       token,
       explicit,
       existing,
@@ -338,7 +333,7 @@ export function profileOf(r: Redeemed): string {
   return `org${r.orgId}-emp${r.aiEmployeeId}`;
 }
 
-async function save(
+function save(
   r: Redeemed,
   c: {
     token: string;
@@ -351,7 +346,7 @@ async function save(
     forward: boolean;
     pathEnv?: string;
   }
-): Promise<EnrollResult> {
+): EnrollResult {
   const { home, apiUrl, hostId, agentKind } = c;
   const profile = c.explicit ?? profileOf(r);
   const target = c.existing ?? new ConfigService({ profile, homeDir: home });
@@ -376,6 +371,7 @@ async function save(
   }
   target.update({
     apiUrl,
+    apiKey: r.key,
     orgId: r.orgId,
     agent,
     enrollment: {
@@ -389,13 +385,10 @@ async function save(
       hostProvidesModel: r.hostProvidesModel,
     },
   });
-  // arc-0015 §3: the key and the model keys go straight to the credential store (the 0600 files unless the keychain
-  // was asked for). ConfigService.saveConfig only warns on a failed write: read it back so a lost key is never
-  // reported as success.
+  // ConfigService.saveConfig only warns on a failed write: read it back so a lost key is never reported as success
+  if (new ConfigService({ profile, homeDir: home }).get('apiKey') !== r.key) throw new Error(`${target.directory()}/config.json 未写入`);
   const { values, skipped } = modelKeyEnv(r.modelKeys);
-  const credentialStore = await new CredentialVault(target).write({ apiKey: r.key, env: values });
-  const again = new CredentialVault(new ConfigService({ profile, homeDir: home }));
-  if ((await again.get(API_KEY)) !== r.key) throw new Error(`${target.directory()} 的 Key 未写入`);
+  if (Object.keys(values).length) writeEnvFile(dir, values);
   const forward = agent.forward ?? {};
   return {
     profile,
@@ -407,7 +400,6 @@ async function save(
     aiEmployeeId: r.aiEmployeeId,
     aiEmployeeName: r.aiEmployeeName,
     modelKeyEnvs: Object.keys(values),
-    credentialStore,
     skippedModelKeys: skipped,
     forwardConfigured: !!(forward.url || forward.command),
     forwardDefaulted,
@@ -423,10 +415,9 @@ export function describeEnroll(r: EnrollResult): string {
     `✓ 已接入：${r.aiEmployeeName || `AI 员工 #${r.aiEmployeeId}`}（组织 ${r.orgName || `#${r.orgId}`}）`,
     `  配置档: ${r.profile}（${r.profileDir}）`,
     `  API: ${r.apiUrl}  hostId: ${r.hostId}`,
-    `  Key: 已写入${r.credentialStore === 'keychain' ? '系统钥匙串' : '配置档'}（不显示）`,
+    `  Key: 已写入配置档（不显示）`,
   ];
-  const modelKeysAt = r.credentialStore === 'keychain' ? '系统钥匙串' : path.join(r.profileDir, 'env');
-  if (r.modelKeyEnvs.length) lines.push(`  模型 Key: 已写入${r.credentialStore === 'keychain' ? '' : ' '}${modelKeysAt}（${r.modelKeyEnvs.join(', ')}，不显示）`);
+  if (r.modelKeyEnvs.length) lines.push(`  模型 Key: 已写入 ${path.join(r.profileDir, 'env')}（${r.modelKeyEnvs.join(', ')}，不显示）`);
   if (r.skippedModelKeys.length) lines.push(`  ! 无法识别的模型 Key 已跳过: ${r.skippedModelKeys.join(', ')}`);
   if (r.hostProvidesModel) lines.push(`  ! ${HOST_PROVIDES_MODEL}`);
   if (r.forwardDefaulted) {

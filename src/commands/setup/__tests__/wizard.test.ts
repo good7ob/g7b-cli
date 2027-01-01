@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { Readable } from 'stream';
 import { ConfigService } from '../../../services/ConfigService';
 import { PROFILE_ENV, readEnvFile, writeEnvFile } from '../../../services/profile';
 import { EnrollOptions, RedeemHttp, defaultForwardCommand, enroll, forwardCommandFor, tokenFingerprint } from '../../agent/enroll';
@@ -29,9 +28,7 @@ import {
   waitForHeartbeat,
 } from '../wizard';
 import { registerSetupCommands } from '../index';
-import { HooksOptions, PartResult } from '../../agent/hooks/install';
 import { runCli } from '../../../utils/__tests__/cliHarness';
-import { fakeEntries, resetFakeKeyring } from '../../../__tests__/fakeKeyring';
 
 vi.mock('os', async () => {
   const actual = (await vi.importActual('os')) as typeof import('os');
@@ -67,7 +64,6 @@ interface Harness extends SetupDeps {
   answers: (string | null)[];
   sysCalls: string[];
   installed: number;
-  hookCalls: HooksOptions[];
 }
 
 /**
@@ -99,11 +95,6 @@ function harness(o: { tools?: string[]; exec?: ExecFn; answers?: (string | null)
     answers,
     sysCalls,
     installed: 0,
-    hookCalls: [],
-    installHooks: (ho: HooksOptions): PartResult[] => {
-      (h as Harness).hookCalls.push(ho);
-      return [{ part: 'claude', path: path.join(ho.cwd, '.claude', 'settings.json'), action: 'installed' }];
-    },
     io: {
       interactive: o.interactive ?? true,
       ask: async () => (answers.length ? answers.shift()! : null),
@@ -227,29 +218,6 @@ describe('step 2: enrollment', () => {
     fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ apiKey: 'k', enrollment: { tokenSha256: tokenFingerprint(TOKEN), hostProvidesModel: true } }));
     expect(findEnrolledProfile(home, TOKEN)).toMatchObject({ profile: 'x1', hostProvidesModel: true });
     expect(findEnrolledProfile(home, TOKEN, 'other')).toBeUndefined();
-  });
-
-  // fix: #160 https://github.com/good7ob/g7b-cli/issues/160 — review M1 of #161
-  it('in a Runner child (GOOD7OB_PROFILE_LOCK) a token another profile used never reuses that profile', async () => {
-    const dir = profileDir('x1');
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ apiKey: 'k', enrollment: { tokenSha256: tokenFingerprint(TOKEN) } }));
-    const locked = async (lock: string, profile?: string) => {
-      let redeems = 0;
-      const h = harness({ http: async () => (redeems++, answer()) });
-      h.env = { PATH: '/bin', GOOD7OB_PROFILE_LOCK: lock, ...(profile ? { GOOD7OB_PROFILE: profile } : {}) };
-      const e = await ensureEnrollment(h, opts(), 'claude');
-      return { e, redeems };
-    };
-    // lock - (a listen on the default data dir): no profile is reused, the token goes to the backend again
-    const none = await locked('-');
-    expect(none.e.profile).not.toBe('x1');
-    expect(none.redeems).toBe(1);
-    // locked to another profile: x1 is not reused either
-    const other = await locked('org115-emp41', 'org115-emp41');
-    expect(other.e.profile).not.toBe('x1');
-    // locked to x1 itself: reusing it is fine
-    expect(await locked('x1', 'x1')).toMatchObject({ e: { profile: 'x1', reused: true }, redeems: 0 });
   });
 
   it('sends the tool\'s agentKind; gemini gets no Claude default from enroll', async () => {
@@ -451,7 +419,7 @@ describe('runSetup', () => {
       updateListenStatus(profileDir(), { lastBeatAt: new Date(h.now() + 1).toISOString() });
     };
     const r = await runSetup(opts(), h);
-    expect(r).toEqual({ tool: 'claude', profile: 'org115-emp41', profileDir: profileDir(), reused: false, mcp: 'configured', hooks: 'installed', online: true });
+    expect(r).toEqual({ tool: 'claude', profile: 'org115-emp41', profileDir: profileDir(), reused: false, mcp: 'configured', online: true });
     expect(h.installed).toBe(1);
     const out = h.out.join('\n');
     expect(out).toContain('✓ 已上线：开发助理（组织 远见科技），配置档 org115-emp41');
@@ -462,67 +430,12 @@ describe('runSetup', () => {
     expect(h.calls.map((c) => c.cmd)).toEqual(['/bin/claude', '/bin/claude', 'npx', '/bin/claude']);
   });
 
-  it('0.6.0: the key goes to the 0600 config.json, nothing asks about the keychain, even with one that works', async () => {
-    process.env.GOOD7OB_CREDENTIAL_STORE = ''; // the default store, not the tests' forced file (setup.ts)
-    resetFakeKeyring();
-    const h = harness();
-    const asked: string[] = [];
-    h.io = { ...h.io, ask: async (q) => (asked.push(q), null) };
-    h.installService = () => {
-      h.installed++;
-      updateListenStatus(profileDir(), { lastBeatAt: new Date(h.now() + 1).toISOString() });
-    };
-    try {
-      expect((await runSetup(opts(), h)).online).toBe(true);
-    } finally {
-      process.env.GOOD7OB_CREDENTIAL_STORE = 'file';
-    }
-    const file = path.join(profileDir(), 'config.json');
-    const disk = JSON.parse(fs.readFileSync(file, 'utf-8'));
-    expect(disk.apiKey).toBe(EMPLOYEE_KEY);
-    expect(disk.credentials).toBeUndefined();
-    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
-    expect(fakeEntries.size).toBe(0);
-    expect(asked).toEqual([]);
-    expect([...h.out, ...h.err].join('\n')).not.toContain('钥匙串');
-  });
-
   it('--no-service --no-mcp stops after the forward command', async () => {
     const h = harness();
     const r = await runSetup(opts({ service: false, mcp: false }), h);
     expect(r).toMatchObject({ online: false, mcp: 'skipped' });
     expect(h.installed).toBe(0);
     expect(h.out.join('\n')).toContain('good7ob --profile org115-emp41 agent listen');
-  });
-
-  it('TS-30 MCP 之后安装任务同步 hooks（--scope project，目录为配置档 work）', async () => {
-    const h = harness();
-    const r = await runSetup(opts({ service: false }), h);
-    expect(h.hookCalls).toEqual([expect.objectContaining({ scope: 'project', cwd: path.join(r.profileDir, 'work'), home, cli: 'good7ob', claude: true, skill: true, codex: true, dryRun: false, runnerWorkDir: true })]);
-    expect(r.hooks).toBe('installed');
-    const out = h.out.join('\n');
-    expect(out).toContain(`✓ 已安装任务同步 hooks（${path.join(r.profileDir, 'work')}，--scope project）`);
-    expect(out.indexOf('任务同步 hooks')).toBeGreaterThan(out.indexOf('MCP'));
-  });
-
-  it('--no-hooks 不安装', async () => {
-    const h = harness();
-    expect((await runSetup(opts({ service: false, hooks: false }), h)).hooks).toBe('skipped');
-    expect(h.hookCalls).toEqual([]);
-  });
-
-  it('安装失败只警告，setup 照常完成', async () => {
-    const h = harness();
-    h.installHooks = () => {
-      throw new Error('EACCES');
-    };
-    const r = await runSetup(opts({ service: false }), h);
-    expect(r.hooks).toBe('failed');
-    expect(h.err.join('\n')).toContain('! 任务同步 hooks 安装失败（不影响执行任务）: EACCES');
-    const h2 = harness();
-    h2.installHooks = () => [{ part: 'claude', path: '/x/.claude/settings.json', action: 'failed', note: '不是合法 JSON' }];
-    expect((await runSetup(opts({ service: false }), h2)).hooks).toBe('failed');
-    expect(h2.err.join('\n')).toContain('不是合法 JSON');
   });
 
   it('no heartbeat within the limit fails with the status command', async () => {
@@ -546,30 +459,6 @@ describe('good7ob setup (command)', () => {
     expect(h.out.join('\n')).toContain('✓ 已上线');
     expect(new ConfigService({ profile: 'mine', homeDir: home }).get('agent').agentKind).toBe('GEMINI_CLI');
     expect(h.calls.some((c) => c.cmd === 'npx')).toBe(false);
-  });
-
-  it('--token-stdin reads the token from stdin (not the arguments) and enrolls with it', async () => {
-    const seen: string[] = [];
-    const h = harness({ http: async (_url, body) => (seen.push(body.token), answer()) });
-    const stdin = Object.getOwnPropertyDescriptor(process, 'stdin')!;
-    Object.defineProperty(process, 'stdin', { configurable: true, value: Readable.from([`${TOKEN}\n`]) });
-    let r;
-    try {
-      r = await runCli((p) => registerSetupCommands(p, () => h), ['setup', '--token-stdin', '--api-url', 'http://127.0.0.1:9', '--yes', '--no-mcp', '--no-service', '--no-hooks']);
-    } finally {
-      Object.defineProperty(process, 'stdin', stdin);
-    }
-    expect(r.exitCode).toBeUndefined();
-    expect(seen).toEqual([TOKEN]);
-    expect(new ConfigService({ profile: 'org115-emp41', homeDir: home }).get('enrollment').tokenSha256).toBe(tokenFingerprint(TOKEN));
-    expect([...h.out, ...h.err, r.stdout, r.stderr].join('\n')).not.toContain(TOKEN);
-  });
-
-  it('--no-hooks 传给向导', async () => {
-    const h = harness();
-    const r = await runCli((p) => registerSetupCommands(p, () => h), ['setup', TOKEN, '--api-url', 'https://api-dev.good7ob.net', '--yes', '--no-mcp', '--no-service', '--no-hooks']);
-    expect(r.exitCode).toBeUndefined();
-    expect(h.hookCalls).toEqual([]);
   });
 
   it('a wizard failure prints ✗ and exits 1', async () => {

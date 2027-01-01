@@ -30,8 +30,6 @@ export interface BeatOutcome {
   stopStepIds: number[];
   /** The key was rejected with 401 (revoked / rotated), as opposed to another fatal answer. */
   keyRejected?: boolean;
-  /** backend #1878: the answer says the runner is recorded as paused (an older backend has no `paused` key). */
-  paused?: boolean;
 }
 
 /**
@@ -42,7 +40,7 @@ export interface BeatOutcome {
 export async function sendBeat(runner?: HeartbeatRunner): Promise<BeatOutcome> {
   try {
     const data = await apiClient.post(PATH, heartbeatPayload(runner));
-    return { result: 'ok', stopStepIds: stopStepIdsOf(data), ...((data as { paused?: unknown } | null)?.paused === true ? { paused: true } : {}) };
+    return { result: 'ok', stopStepIds: stopStepIdsOf(data) };
   } catch (e) {
     const message = msgOf(e);
     return { result: isFatalAuth(e) ? 'fatal' : 'retry', message, stopStepIds: [], ...(isKeyRejected(e) ? { keyRejected: true } : {}) };

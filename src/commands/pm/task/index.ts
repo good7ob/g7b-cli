@@ -7,7 +7,6 @@ import { registerDepCommands } from './dep';
 import { registerTimeCommands } from './time';
 import { describeSpawnContextError, linkFields, renderSpawnResult, runContextHeaders } from './spawn';
 import { describeTemplateReject, printWarnings, templateFields } from './templateReject';
-import { fmtProgress, printHints, progressFields } from './progress';
 import { prdOption, registerRequirementCommands, resolveSources, upsertSources } from './requirement';
 import { describeResolved, resolveTaskRef } from './ref';
 import { fmtDate, fmtDateTime, InputError, parseDate, parseId } from '../../../utils/cliHelpers';
@@ -41,8 +40,6 @@ function plannedDates(options: { plannedStartDate?: string; plannedEndDate?: str
 }
 
 const EXECUTOR_TYPES = ['HUMAN', 'AGENT'];
-
-const DEADLINE_HELP = 'Deadline: YYYY-MM-DD (date only = 23:59) or "YYYY-MM-DD HH:mm:ss"';
 
 /** Statuses shown in `--status` help (idea #210 adds awaiting_completion_approval = 完成待验收). */
 const STATUS_HELP =
@@ -116,24 +113,6 @@ export function executorFields(options: {
   return { executorType, executorId: raw };
 }
 
-/**
- * backend #1960 (prd-0071 rp-pm-task-0110): turning a task that has left 未开始 from an AI over to a person needs a
- * reason (1-500 chars); the server decides when (1000 without it, 2000 for whoever may not), so the CLI only checks it.
- */
-export function executorChangeReasonFields(options: {
-  executorChangeReason?: string;
-  executorType?: string;
-}): Record<string, string> {
-  if (options.executorChangeReason === undefined) return {};
-  if (options.executorType === undefined) {
-    throw new InputError('--executor-change-reason 只能与 --executor-type 一起使用');
-  }
-  const reason = options.executorChangeReason.trim();
-  if (!reason) throw new InputError('--executor-change-reason 不能为空');
-  if (reason.length > MAX_REASON) throw new InputError(`--executor-change-reason 不能超过 ${MAX_REASON} 字`);
-  return { executorChangeReason: reason };
-}
-
 export function registerTaskCommands(pmCommand: Command) {
   const taskCommand = pmCommand
     .command('task')
@@ -174,9 +153,9 @@ export function registerTaskCommands(pmCommand: Command) {
         }
 
         if (options.csv) {
-          console.log('ID,Name,Status,Priority,Owner,Deadline,Progress,ProgressSource');
+          console.log('ID,Name,Status,Priority,Owner,Deadline');
           records.forEach((t: any) => {
-            console.log(`${t.id},${t.name},${t.status},${t.priority || ''},${t.ownerName || ''},${fmtDate(t.deadline, '')},${t.progress ?? ''},${t.progressSource ?? ''}`);
+            console.log(`${t.id},${t.name},${t.status},${t.priority || ''},${t.ownerName || ''},${fmtDate(t.deadline, '')}`);
           });
           return;
         }
@@ -187,17 +166,16 @@ export function registerTaskCommands(pmCommand: Command) {
         }
 
         console.log(`\n任务列表 — 项目 ${projectId}`);
-        console.log('─'.repeat(109));
+        console.log('─'.repeat(95));
         console.log(
           'ID'.padEnd(8) +
           '任务名称'.padEnd(30) +
           '状态'.padEnd(14) +
           '优先级'.padEnd(10) +
           '负责人'.padEnd(16) +
-          '进度'.padEnd(14) +
           '截止日期'
         );
-        console.log('─'.repeat(109));
+        console.log('─'.repeat(95));
         records.forEach((t: any) => {
           console.log(
             String(t.id).padEnd(8) +
@@ -205,11 +183,10 @@ export function registerTaskCommands(pmCommand: Command) {
             (t.status || '').padEnd(14) +
             (t.priority || '-').padEnd(10) +
             (t.ownerName || '-').padEnd(16) +
-            fmtProgress(t).padEnd(14) +
             fmtDate(t.deadline, '-')
           );
         });
-        console.log('─'.repeat(109));
+        console.log('─'.repeat(95));
         console.log(`共 ${records.length} 条任务`);
       } catch (error) {
         console.error('✗ 获取任务列表失败:', error instanceof Error ? error.message : String(error));
@@ -236,7 +213,6 @@ export function registerTaskCommands(pmCommand: Command) {
         console.log(`名称:       ${task.name}`);
         console.log(`状态:       ${task.status}`);
         console.log(`优先级:     ${task.priority || '-'}`);
-        console.log(`进度:       ${fmtProgress(task)}`);
         console.log(`描述:       ${task.description || '-'}`);
         console.log(`负责人:     ${task.ownerName || task.ownerId || '-'}`);
         console.log(`截止日期:   ${fmtDate(task.deadline, '-')}`);
@@ -281,13 +257,12 @@ export function registerTaskCommands(pmCommand: Command) {
     .option(...prdOption)
     .option('--priority <priority>', 'Priority (high|medium|low)', 'medium')
     .option('--status <status>', 'Initial status', 'not_started')
-    .option('--deadline <date>', DEADLINE_HELP)
-    .option('--planned-start-date <date>', 'Planned start date: YYYY-MM-DD only')
-    .option('--planned-end-date <date>', 'Expected completion / planned end date: YYYY-MM-DD only')
+    .option('--deadline <date>', 'Deadline (YYYY-MM-DD)')
+    .option('--planned-start-date <date>', 'Planned start date (YYYY-MM-DD)')
+    .option('--planned-end-date <date>', 'Expected completion / planned end date (YYYY-MM-DD)')
     .option('--owner-id <id>', 'Owner user ID')
     .option('--parent-task-id <id>', 'Parent task ID (for sub-tasks)')
     .option('--estimated-hours <hours>', 'Estimated hours')
-    .option('--progress <0-100>', 'Manual progress, an integer 0-100 (without it the progress follows the status)')
     .option('--ai-employee <id>', 'Hand the task to this AI employee (executor AGENT, emp:<id>)')
     .option('--executor-type <type>', 'Executor type (HUMAN|AGENT)')
     .option('--executor-id <id>', 'Executor: user ID for HUMAN; AI employee ID / emp:<id> or agent id for AGENT')
@@ -313,7 +288,6 @@ export function registerTaskCommands(pmCommand: Command) {
           status: options.status,
           ...plannedDates(options),
           ...executorFields(options),
-          ...progressFields(options, false),
         };
         if (options.description) body.description = options.description;
         if (options.prd?.length) body.description = upsertSources(options.description, await resolveSources(options.prd));
@@ -334,13 +308,11 @@ export function registerTaskCommands(pmCommand: Command) {
         if (spawned) {
           console.log(spawned);
           printWarnings(task);
-          printHints(task);
           return;
         }
         const tagNames = currentTagNames(task);
         console.log(`✓ 任务已创建: [${task?.id || ''}] ${options.name}${tagNames.length ? `（标签: ${tagNames.join(', ')}）` : ''}`);
         printWarnings(task);
-        printHints(task);
       } catch (error) {
         const rejected = describeTemplateReject(error);
         if (rejected) {
@@ -370,22 +342,17 @@ export function registerTaskCommands(pmCommand: Command) {
     .option('--skip-acceptance', 'With --status completed: complete without acceptance (task owner only, needs --reason)')
     .option('--reason <text>', 'Why acceptance is skipped (1-500 chars, e.g. 已人工验证)')
     .option('--json', 'Output the updated task as JSON')
-    .option('--deadline <date>', DEADLINE_HELP)
-    .option('--planned-start-date <date>', 'Planned start date: YYYY-MM-DD only')
-    .option('--planned-end-date <date>', 'Expected completion / planned end date: YYYY-MM-DD only')
+    .option('--deadline <date>', 'Deadline (YYYY-MM-DD)')
+    .option('--planned-start-date <date>', 'Planned start date (YYYY-MM-DD)')
+    .option('--planned-end-date <date>', 'Expected completion / planned end date (YYYY-MM-DD)')
     .option('--owner-id <id>', 'Owner user ID')
     .option('--parent-task-id <id>', 'Parent task ID')
     .option('--project-id <id>', 'Move the task to another project (no pre-flight checks — prefer `pm task move`)')
     .option('--estimated-hours <hours>', 'Estimated hours')
     .option('--actual-hours <hours>', 'Actual hours spent')
-    .option('--progress <0-100|auto>', 'Manual progress, an integer 0-100; auto clears it so the progress follows the status again')
     .option('--ai-employee <id>', 'Hand the task to this AI employee (executor AGENT, emp:<id>)')
     .option('--executor-type <type>', 'Executor type (HUMAN|AGENT)')
     .option('--executor-id <id>', 'Executor: user ID for HUMAN; AI employee ID / emp:<id> or agent id for AGENT')
-    .option(
-      '--executor-change-reason <text>',
-      'With --executor-type: why a started AI task is turned over to a person (1-500 chars; the server requires it then)'
-    )
     .option('--tag <name>', 'Replace ALL tags with these names (repeatable or comma-separated; missing ones are created)', collectTagList, [])
     .option('--tag-id <id>', 'Replace ALL tags with these tag IDs (repeatable or comma-separated)', collectTagList, [])
     .option('--add-tag <name>', 'Add a tag, keeping the others (repeatable or comma-separated; created if missing)', collectTagList, [])
@@ -394,13 +361,7 @@ export function registerTaskCommands(pmCommand: Command) {
     .action(async (ref, options) => {
       try {
         checkUpdateTagOptions(options);
-        const body: any = {
-          ...plannedDates(options),
-          ...executorFields(options),
-          ...executorChangeReasonFields(options),
-          ...skipAcceptanceFields(options),
-          ...progressFields(options, true),
-        };
+        const body: any = { ...plannedDates(options), ...executorFields(options), ...skipAcceptanceFields(options) };
         // a display number is turned into the internal id first, and the task is named before anything is written
         const resolved = await resolveTaskRef(ref, options);
         const id = resolved.id;
